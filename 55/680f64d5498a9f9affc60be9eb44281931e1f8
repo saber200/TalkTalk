@@ -1,0 +1,14 @@
+README.md
+  h_6b6f2372d0e692 1-2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "55680f64d5498a9f9affc60be9eb44281931e1f8",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
