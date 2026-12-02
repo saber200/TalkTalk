@@ -1,0 +1,42 @@
+.env.example
+  h_6b6f2372d0e692 1-3
+.gitignore
+  h_6b6f2372d0e692 1-4
+README.md
+  h_6b6f2372d0e692 3-32
+package-lock.json
+  h_6b6f2372d0e692 1-874
+package.json
+  h_6b6f2372d0e692 1-17
+src/app.css
+  h_6b6f2372d0e692 1-48
+src/app.js
+  h_6b6f2372d0e692 1-96
+src/gates.js
+  h_6b6f2372d0e692 1-13
+src/index.html
+  h_6b6f2372d0e692 1-31
+src/main.js
+  h_6b6f2372d0e692 1-90
+src/model.js
+  h_6b6f2372d0e692 1-49
+src/preload.cjs
+  h_6b6f2372d0e692 1-8
+src/prompt.js
+  h_6b6f2372d0e692 1-24
+src/spine.js
+  h_6b6f2372d0e692 1-17
+src/state.js
+  h_6b6f2372d0e692 1-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a4eb4e9dbafba3ede61def49bcad9b7a9f034d7d",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
