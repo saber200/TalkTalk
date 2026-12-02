@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'" />
+  <title>TalkTalk</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <header>
+    <div>
+      <div id="who">TalkTalk</div>
+      <div id="meta"></div>
+    </div>
+    <button id="end" type="button" hidden>这场结束</button>
+  </header>
+  <main id="log"></main>
+  <form id="setup" hidden>
+    <p>第一次见面。名字和语气由你定，定完就留在这。</p>
+    <label>他叫什么<input id="name" maxlength="24" required /></label>
+    <label>初始语气<input id="tone" maxlength="80" required /></label>
+    <button type="submit">就他了</button>
+  </form>
+  <form id="composer">
+    <textarea id="draft" rows="2" placeholder="跟他说一句"></textarea>
+    <button id="send" type="submit">发送</button>
+  </form>
+  <p id="error"></p>
+  <script src="app.js"></script>
+</body>
+</html>

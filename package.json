@@ -1,0 +1,17 @@
+{
+  "name": "talktalk",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "TalkTalk stage 0: one person, a Mac window.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1"
+  }
+}
