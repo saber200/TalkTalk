@@ -1,5 +1,9 @@
+import { useState } from "react";
 import { Bot, Layers, Orbit, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+const EDITH_AVATAR_VIDEO = "./avatars/edith-idle.mp4";
+const EDITH_AVATAR_POSTER = "./avatars/edith-poster.jpg";
 
 interface AvatarOrbProps {
   botId?: string | null;
@@ -71,10 +75,17 @@ export function AvatarOrb({
   online = false,
   className,
 }: AvatarOrbProps) {
+  const [videoFailed, setVideoFailed] = useState(false);
   const key = botId || "workspace";
   const theme = ORB_THEMES[key] || FALLBACK_THEME;
   const Icon = theme.icon;
   const dim = SIZE_MAP[size];
+  const isEdith = key === "edith";
+  const useLiveVideo =
+    isEdith &&
+    !videoFailed &&
+    (size === "xl" || size === "lg" || size === "md" || breathing);
+  const boxClass = isEdith && size === "xl" ? "h-24 w-24" : dim.box;
 
   return (
     <div className={cn("relative inline-flex shrink-0 items-center justify-center", className)}>
@@ -86,16 +97,41 @@ export function AvatarOrb({
       )}
       <div
         className={cn(
-          "relative flex items-center justify-center rounded-full text-white shadow-sm",
-          dim.box,
-          breathing && "animate-muse-breathe"
+          "relative flex items-center justify-center overflow-hidden rounded-full text-white shadow-sm",
+          boxClass,
+          breathing && "animate-muse-breathe",
+          isEdith && "ring-1 ring-white/45 dark:ring-violet-300/30"
         )}
         style={{
           background: theme.bg,
           boxShadow: `0 6px 16px -4px ${theme.glow}, inset 0 1px 1.5px rgba(255,255,255,0.45)`,
         }}
       >
-        <Icon size={dim.icon} strokeWidth={1.85} />
+        {isEdith ? (
+          useLiveVideo ? (
+            <video
+              src={EDITH_AVATAR_VIDEO}
+              poster={EDITH_AVATAR_POSTER}
+              autoPlay
+              loop
+              muted
+              playsInline
+              preload="auto"
+              onError={() => setVideoFailed(true)}
+              className="h-full w-full scale-[1.06] object-cover pointer-events-none select-none"
+            />
+          ) : (
+            <img
+              src={EDITH_AVATAR_POSTER}
+              alt="伊迪丝"
+              loading="lazy"
+              draggable={false}
+              className="h-full w-full scale-[1.06] object-cover pointer-events-none select-none"
+            />
+          )
+        ) : (
+          <Icon size={dim.icon} strokeWidth={1.85} />
+        )}
       </div>
       {online && (
         <span
