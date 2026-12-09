@@ -1161,8 +1161,97 @@ function runTask(msg) {
   let textAcc = "";
   let doneSent = false;
 
+  // Live transcript.jsonl tailer for streaming model thinking steps
+  let trackedConvId = existingConvId || null;
+  let transcriptPath = trackedConvId
+    ? path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", trackedConvId, ".system_generated", "logs", "transcript.jsonl")
+    : "";
+  let transcriptOffset = 0;
+  if (transcriptPath && fs.existsSync(transcriptPath)) {
+    try {
+      transcriptOffset = fs.statSync(transcriptPath).size || 0;
+    } catch {}
+  }
+  let transcriptLineRem = "";
+  const seenThinkingSteps = new Set();
+
+  const pollTranscriptThinking = () => {
+    if (!trackedConvId) return;
+    if (!transcriptPath) {
+      transcriptPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", trackedConvId, ".system_generated", "logs", "transcript.jsonl");
+    }
+    if (!fs.existsSync(transcriptPath)) return;
+    let statSize = 0;
+    try {
+      statSize = fs.statSync(transcriptPath).size || 0;
+    } catch {
+      return;
+    }
+    if (statSize <= transcriptOffset) return;
+    const toRead = Math.min(statSize - transcriptOffset, 256 * 1024);
+    const buf = Buffer.alloc(toRead);
+    let fd = null;
+    try {
+      fd = fs.openSync(transcriptPath, "r");
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, transcriptOffset);
+      transcriptOffset += bytesRead;
+      const chunkStr = transcriptLineRem + buf.toString("utf8", 0, bytesRead);
+      const lines = chunkStr.split(/\r?\n/);
+      transcriptLineRem = lines.pop() || "";
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || !trimmed.startsWith("{")) continue;
+        let obj;
+        try {
+          obj = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        const stepKey = `${obj.step_index ?? ""}:${obj.created_at ?? ""}`;
+        if (typeof obj.thinking === "string" && obj.thinking.trim() && !seenThinkingSteps.has(stepKey)) {
+          seenThinkingSteps.add(stepKey);
+          const parts = [obj.thinking.trim()];
+          if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+            const toolNames = obj.tool_calls
+              .map((t) => t?.name || t?.tool_name || "")
+              .filter(Boolean)
+              .slice(0, 4);
+            if (toolNames.length > 0) {
+              parts.push(`→ 执行动作：${toolNames.join("、")}`);
+            }
+          }
+          sendJson({
+            type: "task_thinking",
+            taskId,
+            delta: parts.join("\n") + "\n\n",
+          });
+        }
+      }
+    } catch {
+      // ignore transient read lock
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  };
+
+  let thinkingPollTimer = setInterval(pollTranscriptThinking, 600);
+  const stopThinkingTail = () => {
+    try { pollTranscriptThinking(); } catch {}
+    if (thinkingPollTimer) {
+      clearInterval(thinkingPollTimer);
+      thinkingPollTimer = null;
+    }
+  };
+
   const saveConvId = (cid) => {
     if (!cid) return;
+    if (!trackedConvId) {
+      trackedConvId = cid;
+      transcriptPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs", "transcript.jsonl");
+      transcriptOffset = 0;
+    }
     if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: cid, lastSeenSeq: 0 };
     if (sessions[sessionKey].conversationId !== cid) {
       sessions[sessionKey].conversationId = cid;
@@ -1173,6 +1262,7 @@ function runTask(msg) {
   const finishDone = (finalText, durationSec) => {
     if (doneSent) return;
     doneSent = true;
+    stopThinkingTail();
     runningChildren.delete(taskId);
     if (!sessions[sessionKey]) {
       sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null, turnsSinceCompact: 0, lastCompactAt: 0 };
@@ -1199,6 +1289,7 @@ function runTask(msg) {
   const finishError = (errText) => {
     if (doneSent) return;
     doneSent = true;
+    stopThinkingTail();
     runningChildren.delete(taskId);
     sendJson({
       type: "task_error",

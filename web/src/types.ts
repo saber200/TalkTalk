@@ -129,6 +129,7 @@ export interface ChatMessage {
   model?: string;
   syncedCount?: number;
   text: string;
+  thinking?: string;
   attachments?: ChatAttachment[];
   statusText?: string;
   streaming?: boolean;

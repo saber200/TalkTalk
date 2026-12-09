@@ -1,7 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  Brain,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Cpu,
@@ -42,6 +45,59 @@ const ASSISTANT_PROMPTS: Record<string, string[]> = {
     "如果把周期压缩到十分之一，应该怎么重新设计？",
   ],
 };
+
+function ThinkingPanel({
+  thinking,
+  isLive,
+}: {
+  thinking: string;
+  isLive: boolean;
+}) {
+  const [userToggled, setUserToggled] = useState(false);
+  const [expanded, setExpanded] = useState(isLive);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!userToggled) {
+      setExpanded(isLive);
+    }
+  }, [isLive, userToggled]);
+
+  useEffect(() => {
+    if (isLive && expanded && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [thinking, isLive, expanded]);
+
+  return (
+    <div className="mb-2 overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/80">
+      <button
+        type="button"
+        onClick={() => {
+          setUserToggled(true);
+          setExpanded((v) => !v);
+        }}
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+      >
+        <Brain size={13} strokeWidth={1.8} className={cn("shrink-0", isLive ? "text-violet-500 animate-pulse" : "text-[var(--text-muted)]")} />
+        <span className="font-medium">
+          {isLive ? "正在深度思考..." : "思考过程"}
+        </span>
+        <span className="ml-auto text-[var(--text-muted)]">
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+      </button>
+      {expanded && (
+        <div
+          ref={scrollRef}
+          className="max-h-48 overflow-y-auto border-t border-[var(--border-subtle)]/70 px-3.5 py-2.5 text-[12.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-muted)]"
+        >
+          {thinking}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function LiveStatusPill({
   statusText,
@@ -350,6 +406,14 @@ export function MessageList({
                 {/* Layer 2 Process Status Pill */}
                 {msg.streaming && msg.statusText && (
                   <LiveStatusPill statusText={msg.statusText} startedAt={msg.createdAt} />
+                )}
+
+                {/* Collapsible Thinking Process Panel */}
+                {msg.thinking && (
+                  <ThinkingPanel
+                    thinking={msg.thinking}
+                    isLive={Boolean(msg.streaming && !msg.text)}
+                  />
                 )}
 
                 {/* Response Surface */}

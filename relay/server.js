@@ -1479,6 +1479,22 @@ function handleRunnerEvent(runner, msg) {
     return;
   }
 
+  if (msg.type === "task_thinking") {
+    const delta = String(msg.delta || "");
+    if (!delta) return;
+    task.thinkingAcc = ((task.thinkingAcc || "") + delta).slice(-20000);
+    broadcastClients({
+      type: "message_thinking",
+      sessionId: task.sessionId,
+      roomId: task.sessionId,
+      messageId: task.messageId,
+      taskId: task.taskId,
+      delta,
+      thinking: task.thinkingAcc,
+    });
+    return;
+  }
+
   if (msg.type === "task_delta") {
     task.textAcc += msg.delta || "";
     broadcastClients({
@@ -1515,6 +1531,7 @@ function handleRunnerEvent(runner, msg) {
       sessionId: task.sessionId,
       roomId: task.sessionId,
       text: finalText,
+      thinking: task.thinkingAcc || undefined,
       streaming: false,
       statusText: msg.type === "task_done" ? "" : "执行失败",
       durationSec: msg.durationSec || null,
@@ -1534,6 +1551,7 @@ function handleRunnerEvent(runner, msg) {
       messageId: task.messageId,
       taskId: task.taskId,
       text: finalText,
+      thinking: task.thinkingAcc || undefined,
       durationSec: msg.durationSec || null,
       error: msg.type === "task_error",
     });

@@ -445,6 +445,29 @@ export default function App() {
           return;
         }
 
+        if (msg.type === "message_thinking") {
+          const sid = msg.sessionId || msg.roomId || "";
+          setHistory((prev) => {
+            const list = prev[sid];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [sid]: list.map((m) =>
+                m.id === msg.messageId
+                  ? {
+                      ...m,
+                      thinking:
+                        typeof msg.thinking === "string"
+                          ? msg.thinking
+                          : (m.thinking || "") + (msg.delta || ""),
+                    }
+                  : m
+              ),
+            };
+          });
+          return;
+        }
+
         if (msg.type === "message_delta") {
           const sid = msg.sessionId || msg.roomId || "";
           setHistory((prev) => {
@@ -479,6 +502,7 @@ export default function App() {
                   ? {
                       ...m,
                       text: msg.text ?? m.text,
+                      thinking: msg.thinking ?? m.thinking,
                       streaming: false,
                       statusText: "",
                       durationSec: msg.durationSec ?? m.durationSec,
