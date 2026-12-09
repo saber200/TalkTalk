@@ -1219,6 +1219,16 @@ async function waitForCloudApproval() {
   }
 }
 
+let reconnectTimer = null;
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectRelay();
+  }, delayMs);
+}
+
 async function connectRelay() {
   if (!activeToken) {
     await waitForCloudApproval();
@@ -1234,29 +1244,75 @@ async function connectRelay() {
   console.log(`[runner] connecting to ${url.origin}${url.pathname} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
   let opened = false;
   let authRejected = false;
-  ws = new WebSocket(url.toString());
+  let lastHeardAt = Date.now();
+  let watchdogTimer = null;
+  let handshakeTimer = null;
 
-  ws.on("open", () => {
+  const currentWs = new WebSocket(url.toString());
+  ws = currentWs;
+
+  const clearTimers = () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+  };
+
+  // Guard against hung TCP handshake (e.g. waking from sleep before network is ready)
+  handshakeTimer = setTimeout(() => {
+    if (!opened && currentWs.readyState === WebSocket.CONNECTING) {
+      console.warn("[runner] ws handshake timeout (20s), terminating to retry...");
+      try { currentWs.terminate(); } catch {}
+    }
+  }, 20_000);
+
+  currentWs.on("open", () => {
     opened = true;
     reconnectDelay = 1500;
+    lastHeardAt = Date.now();
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
+
+    // Client-side heartbeat watchdog: relay pings every 20s and times out at 65s;
+    // if silent > 55s, terminate stale half-open socket to force immediate reconnect.
+    watchdogTimer = setInterval(() => {
+      const silentMs = Date.now() - lastHeardAt;
+      if (silentMs > 55_000) {
+        console.warn(`[runner] heartbeat watchdog timeout (${Math.round(silentMs / 1000)}s silent), terminating stale socket to reconnect...`);
+        clearTimers();
+        try { currentWs.terminate(); } catch {}
+      }
+    }, 15_000);
   });
 
-  ws.on("unexpected-response", (_req, res) => {
+  currentWs.on("pong", () => {
+    lastHeardAt = Date.now();
+  });
+
+  currentWs.on("unexpected-response", (_req, res) => {
     if (res.statusCode === 401 || res.statusCode === 403) {
       authRejected = true;
       console.warn(`[runner] 设备工牌已失效或被吊销 (HTTP ${res.statusCode})，清理旧工牌并重新发起云端配对...`);
       activeToken = "";
       clearStoredDeviceToken();
-      try { ws.terminate(); } catch {}
+      clearTimers();
+      try { currentWs.terminate(); } catch {}
     }
   });
 
-  ws.on("message", (buf) => {
+  currentWs.on("message", (buf) => {
+    lastHeardAt = Date.now();
     let msg;
     try {
       msg = JSON.parse(buf.toString("utf8"));
@@ -1340,13 +1396,14 @@ async function connectRelay() {
     }
   });
 
-  ws.on("close", (code, reason) => {
+  currentWs.on("close", (code, reason) => {
+    clearTimers();
     const reasonStr = reason?.toString() || "";
     if (code === 4003 || authRejected) {
       console.warn(`[runner] 本设备已被云端吊销 (code=${code})，清除本地工牌并重新等待审批...`);
       activeToken = "";
       clearStoredDeviceToken();
-      setTimeout(() => { connectRelay(); }, 1500);
+      scheduleReconnect(1500);
       return;
     }
     if (!opened) {
@@ -1354,11 +1411,11 @@ async function connectRelay() {
     } else {
       console.warn(`[runner] disconnected (code=${code}, reason=${reasonStr}), retrying in ${reconnectDelay}ms...`);
     }
-    setTimeout(() => { connectRelay(); }, reconnectDelay);
+    scheduleReconnect(reconnectDelay);
     reconnectDelay = Math.min(reconnectDelay * 1.5, 10000);
   });
 
-  ws.on("error", (err) => {
+  currentWs.on("error", (err) => {
     if (!authRejected) {
       console.warn(`[runner] ws error: ${err.message}`);
     }
