@@ -7,7 +7,7 @@ const EDITH_AVATAR_POSTER = "./avatars/edith-poster.jpg";
 
 interface AvatarOrbProps {
   botId?: string | null;
-  size?: "xs" | "sm" | "md" | "lg" | "xl";
+  size?: "xs" | "sm" | "md" | "lg" | "xl" | "hero";
   breathing?: boolean;
   online?: boolean;
   className?: string;
@@ -50,6 +50,7 @@ const SIZE_MAP = {
   md: { box: "h-9 w-9", icon: 16, dot: "h-2.5 w-2.5" },
   lg: { box: "h-11 w-11", icon: 20, dot: "h-2.5 w-2.5" },
   xl: { box: "h-16 w-16", icon: 28, dot: "h-3 w-3" },
+  hero: { box: "h-[84px] w-[84px] md:h-[118px] md:w-[118px]", icon: 36, dot: "h-3.5 w-3.5" },
 };
 
 export function getAmbientHalo(botId?: string | null): string {
@@ -84,7 +85,7 @@ export function AvatarOrb({
   const useLiveVideo =
     isEdith &&
     !videoFailed &&
-    (size === "xl" || size === "lg" || size === "md" || breathing);
+    (size === "hero" || size === "xl" || size === "lg" || size === "md" || breathing);
   const boxClass = isEdith && size === "xl" ? "h-24 w-24" : dim.box;
 
   return (

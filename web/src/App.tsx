@@ -99,6 +99,7 @@ export default function App() {
   });
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [mainView, setMainView] = useState<MainViewMode>("chat");
+  const [edithHeroCompact, setEdithHeroCompact] = useState(false);
   const [inputText, setInputText] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -779,6 +780,30 @@ export default function App() {
           style={{ background: getAmbientHalo(haloBotId) }}
         />
 
+        {/* Top-Center Floating Muse Hero Avatar for Edith */}
+        {haloBotId === "edith" && (
+          <div className="pointer-events-none absolute top-2 left-1/2 z-30 -translate-x-1/2 md:top-2.5">
+            <button
+              type="button"
+              onClick={() => setEdithHeroCompact((v) => !v)}
+              title={edithHeroCompact ? "点击放大伊迪丝动态形象" : "点击缩小伊迪丝动态形象"}
+              aria-label="切换伊迪丝动态形象大小"
+              className="group pointer-events-auto relative flex items-center justify-center rounded-full p-1 transition-transform duration-300 hover:scale-[1.04] active:scale-[0.97]"
+              style={{
+                background:
+                  "radial-gradient(circle, rgba(168,139,255,0.28) 0%, rgba(242,168,208,0.12) 56%, transparent 74%)",
+              }}
+            >
+              <AvatarOrb
+                botId="edith"
+                size={edithHeroCompact ? "lg" : "hero"}
+                breathing={Boolean(activeTaskId)}
+                className="drop-shadow-[0_12px_28px_rgba(139,124,255,0.38)]"
+              />
+            </button>
+          </div>
+        )}
+
         {/* Glass Top Header */}
         <header
           className="relative z-20 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3 backdrop-blur-md md:px-6"
@@ -812,11 +837,13 @@ export default function App() {
               </button>
             )}
 
-            <AvatarOrb
-              botId={haloBotId}
-              size="md"
-              breathing={Boolean(activeTaskId)}
-            />
+            {haloBotId !== "edith" && (
+              <AvatarOrb
+                botId={haloBotId}
+                size="md"
+                breathing={Boolean(activeTaskId)}
+              />
+            )}
 
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -953,7 +980,12 @@ export default function App() {
         )}
 
         {/* Messages Stream */}
-        <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+        <div
+          className={cn(
+            "relative z-10 flex min-h-0 flex-1 flex-col transition-[padding] duration-300",
+            haloBotId === "edith" && !edithHeroCompact && activeMessages.length > 0 && "pt-8 md:pt-12"
+          )}
+        >
           <MessageList
             session={activeSession}
             messages={activeMessages}
