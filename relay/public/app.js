@@ -290,6 +290,7 @@
 
     const tagParts = [];
     if (msg.nodeName) tagParts.push(msg.nodeName);
+    if (msg.syncedCount > 0) tagParts.push(`🔄 接力${msg.syncedCount}条`);
     if (msg.durationSec) tagParts.push(`${msg.durationSec.toFixed(1)}s`);
 
     row.innerHTML = `

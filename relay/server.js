@@ -199,6 +199,26 @@ function loadHistory() {
 }
 
 const historyByRoom = loadHistory();
+// Ensure every room has monotonic seq numbers for cross-device incremental handoff
+const roomSeq = {};
+for (const [rId, arr] of Object.entries(historyByRoom)) {
+  let maxSeq = 0;
+  for (const m of arr) {
+    if (typeof m.seq === "number" && m.seq > maxSeq) {
+      maxSeq = m.seq;
+    } else {
+      maxSeq += 1;
+      m.seq = maxSeq;
+    }
+  }
+  roomSeq[rId] = maxSeq;
+}
+
+function nextSeq(roomId) {
+  roomSeq[roomId] = (roomSeq[roomId] || 0) + 1;
+  return roomSeq[roomId];
+}
+
 let saveTimer = null;
 
 function scheduleSaveHistory() {
@@ -221,11 +241,14 @@ function appendMessage(roomId, msg) {
   const idx = arr.findIndex((m) => m.id === msg.id);
   if (idx >= 0) {
     arr[idx] = { ...arr[idx], ...msg };
-  } else {
-    arr.push(msg);
-    if (arr.length > 200) arr.splice(0, arr.length - 200);
+    scheduleSaveHistory();
+    return arr[idx];
   }
+  const withSeq = { ...msg, seq: typeof msg.seq === "number" ? msg.seq : nextSeq(roomId) };
+  arr.push(withSeq);
+  if (arr.length > 1000) arr.splice(0, arr.length - 1000);
   scheduleSaveHistory();
+  return withSeq;
 }
 
 function getRoomMessages(roomId) {
@@ -290,27 +313,47 @@ function detectTargetBot(room, text) {
   return commander.id;
 }
 
-function dispatchBotTurn({ roomId, botId, nodeId, model, userText, senderLabel = "老板", chainDepth = 0 }) {
+function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = null, senderLabel = "老板", chainDepth = 0 }) {
   const runner = pickRunner(nodeId);
   const bot = BOTS.find((b) => b.id === botId) || BOTS[0];
   const room = ROOMS.find((r) => r.id === roomId) || ROOMS[0];
 
   if (!runner) {
-    const errMsg = {
+    const errMsg = appendMessage(roomId, {
       id: crypto.randomUUID(),
       roomId,
       role: "system",
       text: "当前没有在线的执行机器（家里掌机或 Mac 都未连接）。请先在掌机或 Mac 启动 TalkTalk Runner。",
       createdAt: Date.now(),
-    };
-    appendMessage(roomId, errMsg);
+    });
     broadcastClients({ type: "message_new", message: errMsg });
     return;
   }
 
   const taskId = crypto.randomUUID();
   const messageId = crypto.randomUUID();
-  const botMsg = {
+  const sessionKey = `${roomId}::${bot.id}`;
+  const cursorInfo = runner.cursors?.get(sessionKey) || { lastSeenSeq: 0, hasConv: false };
+  const cutoffSeq = userSeq || (roomSeq[roomId] || 0) + 1;
+
+  // Compute missed messages since this runner last saw this (room, bot) session
+  const allValid = getRoomMessages(roomId).filter(
+    (m) =>
+      m.id !== messageId &&
+      typeof m.seq === "number" &&
+      m.seq > (cursorInfo.lastSeenSeq || 0) &&
+      m.seq < cutoffSeq &&
+      (m.role === "user" || (m.role === "assistant" && m.text))
+  );
+  const missedMessages = allValid.slice(-30).map((m) => ({
+    seq: m.seq,
+    role: m.role,
+    speaker: m.role === "user" ? "老板" : m.botName || m.botId,
+    nodeName: m.nodeName || "",
+    text: m.text,
+  }));
+
+  const botMsg = appendMessage(roomId, {
     id: messageId,
     roomId,
     role: "assistant",
@@ -320,24 +363,18 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, senderLabel =
     nodeId: runner.nodeId,
     nodeName: runner.nodeName,
     model: model || bot.defaultModel,
+    syncedCount: missedMessages.length,
     text: "",
-    statusText: `正在连接 ${runner.nodeName}...`,
+    statusText:
+      missedMessages.length > 0
+        ? `${runner.nodeName} 正在接力同步 ${missedMessages.length} 条跨机上下文...`
+        : `正在连接 ${runner.nodeName}...`,
     streaming: true,
     taskId,
     createdAt: Date.now(),
-  };
+  });
 
-  appendMessage(roomId, botMsg);
   broadcastClients({ type: "message_new", message: botMsg });
-
-  const recentContext = getRoomMessages(roomId)
-    .filter((m) => m.id !== messageId && (m.role === "user" || (m.role === "assistant" && m.text)))
-    .slice(-10)
-    .map((m) => ({
-      role: m.role,
-      speaker: m.role === "user" ? "老板" : m.botName || m.botId,
-      text: m.text,
-    }));
 
   activeTasks.set(taskId, {
     taskId,
@@ -345,6 +382,7 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, senderLabel =
     botId: bot.id,
     nodeId: runner.nodeId,
     messageId,
+    replySeq: botMsg.seq,
     model: botMsg.model,
     chainDepth,
     textAcc: "",
@@ -361,13 +399,25 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, senderLabel =
     model: botMsg.model,
     userText,
     senderLabel,
-    recentContext,
+    targetSeq: botMsg.seq,
+    missedMessages,
+    totalMissedCount: allValid.length,
   });
 }
 
 function handleRunnerEvent(runner, msg) {
   if (msg.type === "pong") {
     runner.lastPong = Date.now();
+    return;
+  }
+
+  if (msg.type === "sync_cursors" && msg.cursors && typeof msg.cursors === "object") {
+    for (const [key, info] of Object.entries(msg.cursors)) {
+      runner.cursors.set(key, {
+        lastSeenSeq: Number(info?.lastSeenSeq || 0),
+        hasConv: Boolean(info?.hasConv),
+      });
+    }
     return;
   }
 
@@ -422,6 +472,13 @@ function handleRunnerEvent(runner, msg) {
       }
     }
 
+    if (msg.type === "task_done") {
+      runner.cursors.set(`${task.roomId}::${task.botId}`, {
+        lastSeenSeq: task.replySeq,
+        hasConv: true,
+      });
+    }
+
     const donePatch = {
       id: task.messageId,
       roomId: task.roomId,
@@ -450,6 +507,7 @@ function handleRunnerEvent(runner, msg) {
         nodeId: task.nodeId,
         model: task.model,
         userText: `（总指挥 ${caller?.name || "伊迪丝"} 在群里邀请你接力拆解）\n${followUpCall.promptForTarget}`,
+        userSeq: task.replySeq + 1,
         senderLabel: caller?.name || "伊迪丝",
         chainDepth: task.chainDepth + 1,
       });
@@ -463,14 +521,13 @@ function handleClientEvent(ws, msg) {
     const text = String(msg.text || "").trim();
     if (!room || !text) return;
 
-    const userMsg = {
+    const userMsg = appendMessage(room.id, {
       id: crypto.randomUUID(),
       roomId: room.id,
       role: "user",
       text,
       createdAt: Date.now(),
-    };
-    appendMessage(room.id, userMsg);
+    });
     broadcastClients({ type: "message_new", message: userMsg });
 
     const botId = detectTargetBot(room, text);
@@ -480,6 +537,7 @@ function handleClientEvent(ws, msg) {
       nodeId: msg.nodeId || null,
       model: msg.model || null,
       userText: text,
+      userSeq: userMsg.seq,
       senderLabel: "老板",
       chainDepth: 0,
     });
@@ -498,8 +556,12 @@ function handleClientEvent(ws, msg) {
     const room = ROOMS.find((r) => r.id === msg.roomId);
     if (!room) return;
     historyByRoom[room.id] = [];
+    roomSeq[room.id] = 0;
     scheduleSaveHistory();
     for (const r of runners.values()) {
+      for (const k of Array.from(r.cursors.keys())) {
+        if (k.startsWith(`${room.id}::`)) r.cursors.delete(k);
+      }
       safeSend(r.ws, { type: "reset_room", roomId: room.id });
     }
     broadcastClients({ type: "room_reset", roomId: room.id });
@@ -688,6 +750,7 @@ server.on("upgrade", (req, socket, head) => {
         connectedAt: Date.now(),
         lastPong: Date.now(),
         busyTasks: new Set(),
+        cursors: new Map(),
       };
       runners.set(nodeId, runner);
       console.log(`[relay] runner online: ${nodeName} (${nodeId}, ${platform})`);

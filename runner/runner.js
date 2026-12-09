@@ -11,7 +11,6 @@ const BOTS_DIR = path.join(ROOT_DIR, "bots");
 const DATA_DIR = path.join(ROOT_DIR, "data");
 const SESSIONS_FILE = path.join(DATA_DIR, "runner_sessions.json");
 
-// Load optional .env in project root without external dotenv dependency
 function loadEnvFile() {
   const envPath = path.join(ROOT_DIR, ".env");
   if (!fs.existsSync(envPath)) return;
@@ -40,6 +39,7 @@ const NODE_NAME = (
   process.env.TALKTALK_NODE_NAME ||
   (os.platform() === "win32" ? "🏠 家里掌机" : os.platform() === "darwin" ? "💻 公司 Mac" : `🖥️ ${os.hostname()}`)
 ).trim();
+
 function resolveAgyBin() {
   if (process.env.TALKTALK_AGY_BIN) return process.env.TALKTALK_AGY_BIN;
   const candidate =
@@ -83,10 +83,23 @@ function loadBots() {
 
 const BOTS = loadBots();
 
+// sessions[roomId::botId] = { conversationId: string | null, lastSeenSeq: number }
 function loadSessions() {
   try {
     if (fs.existsSync(SESSIONS_FILE)) {
-      return JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")) || {};
+      const raw = JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")) || {};
+      const normalized = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "string") {
+          normalized[k] = { conversationId: v, lastSeenSeq: 0 };
+        } else if (v && typeof v === "object") {
+          normalized[k] = {
+            conversationId: v.conversationId || null,
+            lastSeenSeq: Number(v.lastSeenSeq || 0),
+          };
+        }
+      }
+      return normalized;
     }
   } catch {}
   return {};
@@ -104,7 +117,42 @@ function saveSessions() {
   }
 }
 
-function buildPrompt({ bot, roomId, roomType, userText, senderLabel, recentContext, hasExistingConversation }) {
+function exportCursors() {
+  const out = {};
+  for (const [k, v] of Object.entries(sessions)) {
+    out[k] = {
+      hasConv: Boolean(v.conversationId),
+      lastSeenSeq: Number(v.lastSeenSeq || 0),
+    };
+  }
+  return out;
+}
+
+function formatMissedMessages(missedMessages, totalMissedCount) {
+  if (!Array.isArray(missedMessages) || missedMessages.length === 0) return "";
+  // Keep prompt safely within Windows 32KB CreateProcess arg limit
+  const MAX_CHARS = 9500;
+  const lines = [];
+  let used = 0;
+  // Walk backwards so most recent messages are always preserved
+  for (let i = missedMessages.length - 1; i >= 0; i--) {
+    const m = missedMessages[i];
+    const fromTag = m.nodeName ? `(${m.nodeName})` : "";
+    const text = String(m.text || "").trim().slice(0, 900);
+    const line = `- ${m.speaker}${fromTag}: ${text}`;
+    if (used + line.length > MAX_CHARS && lines.length > 0) break;
+    lines.unshift(line);
+    used += line.length + 1;
+  }
+  const omitted = (totalMissedCount || missedMessages.length) - lines.length;
+  const header =
+    omitted > 0
+      ? `[跨设备上下文接力：以下为你在本机缺席期间，老板在其他设备/节点上已发生的最新 ${lines.length} 条对话（更早省略 ${omitted} 条），请无缝衔接上下文继续回答，不要重复自我介绍]`
+      : `[跨设备上下文接力：以下为你在本机缺席期间，老板在其他设备/节点上已发生的 ${lines.length} 条对话，请无缝衔接上下文继续回答，不要重复自我介绍]`;
+  return `${header}\n${lines.join("\n")}`;
+}
+
+function buildPrompt({ bot, roomType, userText, senderLabel, missedMessages, totalMissedCount, hasExistingConversation }) {
   const parts = [];
 
   if (!hasExistingConversation) {
@@ -115,7 +163,7 @@ function buildPrompt({ bot, roomId, roomType, userText, senderLabel, recentConte
       const resolved = expandHome(bot.skillPath);
       if (resolved && fs.existsSync(resolved)) {
         try {
-          const skillContent = fs.readFileSync(resolved, "utf8").slice(0, 14000);
+          const skillContent = fs.readFileSync(resolved, "utf8").slice(0, 10000);
           parts.push(`[专属思维技能文件: ${path.basename(path.dirname(resolved))}]\n${skillContent}`);
         } catch {}
       }
@@ -123,12 +171,9 @@ function buildPrompt({ bot, roomId, roomType, userText, senderLabel, recentConte
     parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 实时对话。当前频道：${roomType === "group" ? "指挥部群聊" : "1对1私聊"}。`);
   }
 
-  if (roomType === "group" && Array.isArray(recentContext) && recentContext.length > 0) {
-    const snippet = recentContext
-      .slice(-6)
-      .map((m) => `${m.speaker}: ${String(m.text || "").slice(0, 400)}`)
-      .join("\n");
-    parts.push(`[群聊最近上下文]\n${snippet}`);
+  const missedBlock = formatMissedMessages(missedMessages, totalMissedCount);
+  if (missedBlock) {
+    parts.push(missedBlock);
   }
 
   parts.push(`[${senderLabel}发来新消息]\n${userText}`);
@@ -152,7 +197,6 @@ function describeStepType(stepType) {
   return map[stepType] || `正在执行 ${stepType}...`;
 }
 
-// taskId -> ChildProcess
 const runningChildren = new Map();
 let ws = null;
 let reconnectDelay = 1500;
@@ -163,19 +207,24 @@ function sendJson(obj) {
   }
 }
 
+function syncCursorsToRelay() {
+  sendJson({ type: "sync_cursors", cursors: exportCursors() });
+}
+
 function runTask(msg) {
-  const { taskId, roomId, roomType, botId, model, userText, senderLabel, recentContext } = msg;
+  const { taskId, roomId, roomType, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount } = msg;
   const bot = BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" };
   const sessionKey = `${roomId}::${botId}`;
-  const existingConvId = sessions[sessionKey] || null;
+  const entry = sessions[sessionKey] || { conversationId: null, lastSeenSeq: 0 };
+  const existingConvId = entry.conversationId || null;
 
   const prompt = buildPrompt({
     bot,
-    roomId,
     roomType,
     userText,
     senderLabel: senderLabel || "老板",
-    recentContext,
+    missedMessages,
+    totalMissedCount,
     hasExistingConversation: Boolean(existingConvId),
   });
 
@@ -192,7 +241,15 @@ function runTask(msg) {
   }
   args.push(`-p=${prompt}`);
 
-  sendJson({ type: "task_status", taskId, statusText: `${NODE_NAME} 正在唤醒 ${bot.name}...` });
+  const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
+  sendJson({
+    type: "task_status",
+    taskId,
+    statusText:
+      syncCount > 0
+        ? `${NODE_NAME} 已接力 ${syncCount} 条上下文，正在唤醒 ${bot.name}...`
+        : `${NODE_NAME} 正在唤醒 ${bot.name}...`,
+  });
 
   const startTs = Date.now();
   const child = spawn(AGY_BIN, args, {
@@ -209,10 +266,26 @@ function runTask(msg) {
   let textAcc = "";
   let doneSent = false;
 
+  const saveConvId = (cid) => {
+    if (!cid) return;
+    if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: cid, lastSeenSeq: 0 };
+    if (sessions[sessionKey].conversationId !== cid) {
+      sessions[sessionKey].conversationId = cid;
+      saveSessions();
+    }
+  };
+
   const finishDone = (finalText, durationSec) => {
     if (doneSent) return;
     doneSent = true;
     runningChildren.delete(taskId);
+    if (typeof targetSeq === "number") {
+      if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
+      if (targetSeq > (sessions[sessionKey].lastSeenSeq || 0)) {
+        sessions[sessionKey].lastSeenSeq = targetSeq;
+        saveSessions();
+      }
+    }
     sendJson({
       type: "task_done",
       taskId,
@@ -243,18 +316,14 @@ function runTask(msg) {
     }
 
     if (ev.event === "init" && ev.conversation_id) {
-      sessions[sessionKey] = ev.conversation_id;
-      saveSessions();
+      saveConvId(ev.conversation_id);
       sendJson({ type: "task_status", taskId, statusText: `${bot.name} 思考中...` });
       return;
     }
 
     if (ev.event === "step_update" && ev.step_update) {
       const su = ev.step_update;
-      if (su.conversation_id && sessions[sessionKey] !== su.conversation_id) {
-        sessions[sessionKey] = su.conversation_id;
-        saveSessions();
-      }
+      if (su.conversation_id) saveConvId(su.conversation_id);
       if (su.step_type === "agent_response") {
         if (su.text_delta) {
           textAcc += su.text_delta;
@@ -269,10 +338,7 @@ function runTask(msg) {
 
     if (ev.event === "result" && ev.result) {
       const r = ev.result;
-      if (r.conversation_id) {
-        sessions[sessionKey] = r.conversation_id;
-        saveSessions();
-      }
+      if (r.conversation_id) saveConvId(r.conversation_id);
       if (r.status && r.status !== "SUCCESS") {
         finishError(r.error || r.response || `agy status: ${r.status}`);
       } else {
@@ -310,10 +376,10 @@ function runTask(msg) {
     if (code === 0) {
       finishDone(textAcc);
     } else {
-      // If resume conversation failed, clear stale session id for next try
       if (existingConvId && /conversation|not found|invalid/i.test(stderrBuf)) {
-        delete sessions[sessionKey];
+        sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
         saveSessions();
+        syncCursorsToRelay();
       }
       finishError(stderrBuf.trim() || `agy 退出码 ${code}`);
     }
@@ -334,6 +400,7 @@ function connectRelay() {
   ws.on("open", () => {
     reconnectDelay = 1500;
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
+    syncCursorsToRelay();
   });
 
   ws.on("message", (buf) => {
@@ -350,7 +417,8 @@ function connectRelay() {
     }
 
     if (msg.type === "run_task") {
-      console.log(`[runner] task ${msg.taskId.slice(0, 8)} -> room=${msg.roomId} bot=${msg.botId} model=${msg.model}`);
+      const missed = Array.isArray(msg.missedMessages) ? msg.missedMessages.length : 0;
+      console.log(`[runner] task ${msg.taskId.slice(0, 8)} -> room=${msg.roomId} bot=${msg.botId} missed=${missed} model=${msg.model}`);
       runTask(msg);
       return;
     }
@@ -373,6 +441,7 @@ function connectRelay() {
         }
       }
       if (changed) saveSessions();
+      syncCursorsToRelay();
       console.log(`[runner] reset local sessions for room=${msg.roomId}`);
     }
   });
