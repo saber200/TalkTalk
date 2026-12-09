@@ -41,7 +41,12 @@
       <div class="section-label">频道与助理</div>
       <div id="room-list" class="room-list"></div>
 
-      <div class="section-label">在线执行机器</div>
+      <div id="pending-section" class="hidden">
+        <div class="section-label pending-label">待审批接入 <span id="pending-count" class="badge-pill">0</span></div>
+        <div id="pending-list" class="pending-list"></div>
+      </div>
+
+      <div class="section-label">执行机器（云端授权）</div>
       <div id="node-list" class="node-list">
         <div class="node-empty">等待机器上线...</div>
       </div>
@@ -57,7 +62,7 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="menu-btn" class="icon-btn mobile-only" title="打开侧栏">☰</button>
+          <button id="menu-btn" class="icon-btn mobile-only" title="打开侧栏">☰<span id="menu-badge" class="menu-badge hidden"></span></button>
           <span id="room-avatar" class="room-avatar">🏛️</span>
           <div class="room-meta">
             <div id="room-title" class="room-title">指挥部</div>

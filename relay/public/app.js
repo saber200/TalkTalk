@@ -15,6 +15,8 @@
     rooms: [],
     models: [],
     nodes: [],
+    devices: [],
+    pendingPairings: [],
     history: {},
     activeRoomId: localStorage.getItem(ROOM_KEY) || "hq",
     selectedNodeId: localStorage.getItem(NODE_KEY) || "",
@@ -37,6 +39,10 @@
   const sidebar = $("sidebar");
   const sidebarBackdrop = $("sidebar-backdrop");
   const roomListEl = $("room-list");
+  const pendingSectionEl = $("pending-section");
+  const pendingCountEl = $("pending-count");
+  const pendingListEl = $("pending-list");
+  const menuBadgeEl = $("menu-badge");
   const nodeListEl = $("node-list");
   const userBadgeEl = $("user-badge");
   const roomAvatarEl = $("room-avatar");
@@ -181,6 +187,46 @@
     }
   }
 
+  function renderPendingPairings() {
+    const list = state.pendingPairings || [];
+    pendingCountEl.textContent = String(list.length);
+    if (!list.length) {
+      pendingSectionEl.classList.add("hidden");
+      menuBadgeEl.classList.add("hidden");
+      pendingListEl.innerHTML = "";
+      return;
+    }
+    pendingSectionEl.classList.remove("hidden");
+    menuBadgeEl.classList.remove("hidden");
+    pendingListEl.innerHTML = "";
+    for (const p of list) {
+      const card = document.createElement("div");
+      card.className = "pending-card";
+      card.innerHTML = `
+        <div class="pending-top">
+          <span class="pending-name">${escapeHtml(p.nodeName)}</span>
+          <span class="pending-code">${escapeHtml(p.pairCode)}</span>
+        </div>
+        <div class="pending-sub">${escapeHtml(p.platform)}${p.ephemeral ? " · 内存临时模式" : ""}</div>
+        <div class="pending-actions">
+          <button type="button" class="btn-approve">✓ 批准接入</button>
+          <button type="button" class="btn-reject">✕ 拒绝</button>
+        </div>
+      `;
+      card.querySelector(".btn-approve").onclick = () => {
+        if (state.connected) {
+          state.ws.send(JSON.stringify({ type: "approve_pairing", pairId: p.pairId }));
+        }
+      };
+      card.querySelector(".btn-reject").onclick = () => {
+        if (state.connected) {
+          state.ws.send(JSON.stringify({ type: "reject_pairing", pairId: p.pairId }));
+        }
+      };
+      pendingListEl.appendChild(card);
+    }
+  }
+
   function renderNodes() {
     const prevVal = state.selectedNodeId;
     nodeSelect.innerHTML = `<option value="">自动选择 (${state.nodes.length}在线)</option>`;
@@ -196,26 +242,69 @@
       nodeSelect.value = "";
     }
 
-    if (!state.nodes.length) {
-      nodeListEl.innerHTML = `<div class="node-empty">暂无在线机器（请启动掌机或 Mac Runner）</div>`;
+    // Merge live nodes and cloud-authorized devices (so offline authorized devices can still be revoked!)
+    const merged = [];
+    const seenNodeIds = new Set();
+    for (const d of state.devices || []) {
+      const live = state.nodes.find((n) => n.nodeId === d.nodeId && (!d.deviceId || n.deviceId === d.deviceId));
+      seenNodeIds.add(d.nodeId);
+      merged.push({
+        nodeId: d.nodeId,
+        deviceId: d.deviceId,
+        nodeName: live?.nodeName || d.nodeName,
+        platform: live?.platform || d.platform,
+        ephemeral: Boolean(live?.ephemeral ?? d.ephemeral),
+        online: Boolean(live),
+        busy: Boolean(live?.busy),
+      });
+    }
+    for (const n of state.nodes) {
+      if (!seenNodeIds.has(n.nodeId)) {
+        merged.push({
+          nodeId: n.nodeId,
+          deviceId: n.deviceId || null,
+          nodeName: n.nodeName,
+          platform: n.platform,
+          ephemeral: Boolean(n.ephemeral),
+          online: true,
+          busy: Boolean(n.busy),
+        });
+      }
+    }
+
+    if (!merged.length) {
+      nodeListEl.innerHTML = `<div class="node-empty">暂无已授权机器（启动掌机或 Mac Runner 即可发起配对）</div>`;
       return;
     }
     nodeListEl.innerHTML = "";
-    for (const n of state.nodes) {
+    for (const n of merged) {
       const card = document.createElement("div");
-      card.className = `node-card${state.selectedNodeId === n.nodeId ? " selected" : ""}`;
+      card.className = `node-card${n.online ? "" : " offline"}${state.selectedNodeId === n.nodeId && n.online ? " selected" : ""}`;
+      const statusLabel = n.online ? (n.busy ? "执行中" : "在线待命") : "已离线";
+      const ephTag = n.ephemeral ? " · 临时" : "";
       card.innerHTML = `
-        <span class="node-dot${n.busy ? " busy" : ""}"></span>
+        <span class="node-dot${n.online ? (n.busy ? " busy" : "") : " offline"}"></span>
         <div class="node-meta">
           <div class="node-name">${escapeHtml(n.nodeName)}</div>
-          <div class="node-sub">${escapeHtml(n.platform)} · ${n.busy ? "执行中" : "待命"}</div>
+          <div class="node-sub">${escapeHtml(n.platform)} · ${statusLabel}${ephTag}</div>
         </div>
+        ${n.deviceId ? `<button type="button" class="node-revoke" title="吊销此设备工牌并踢下线">吊销</button>` : ""}
       `;
       card.onclick = () => {
+        if (!n.online) return;
         state.selectedNodeId = state.selectedNodeId === n.nodeId ? "" : n.nodeId;
         localStorage.setItem(NODE_KEY, state.selectedNodeId);
         renderNodes();
       };
+      const revokeBtn = card.querySelector(".node-revoke");
+      if (revokeBtn) {
+        revokeBtn.onclick = (e) => {
+          e.stopPropagation();
+          if (!state.connected) return;
+          if (!confirm(`确定吊销「${n.nodeName}」的云端工牌？吊销后该设备会立即断线且无法再接入。`)) return;
+          state.ws.send(JSON.stringify({ type: "revoke_device", deviceId: n.deviceId }));
+        };
+      }
       nodeListEl.appendChild(card);
     }
   }
@@ -391,11 +480,14 @@
         state.rooms = msg.rooms || [];
         state.models = msg.models || [];
         state.nodes = msg.nodes || [];
+        state.devices = msg.devices || [];
+        state.pendingPairings = msg.pendingPairings || [];
         state.history = msg.history || {};
         if (!state.rooms.some((r) => r.id === state.activeRoomId) && state.rooms[0]) {
           state.activeRoomId = state.rooms[0].id;
         }
         renderRooms();
+        renderPendingPairings();
         renderNodes();
         renderModels();
         renderHeader();
@@ -406,6 +498,14 @@
 
       if (msg.type === "nodes_update") {
         state.nodes = msg.nodes || [];
+        renderNodes();
+        return;
+      }
+
+      if (msg.type === "devices_update") {
+        state.devices = msg.devices || [];
+        state.pendingPairings = msg.pendingPairings || [];
+        renderPendingPairings();
         renderNodes();
         return;
       }

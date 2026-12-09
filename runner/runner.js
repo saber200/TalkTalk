@@ -10,6 +10,10 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const BOTS_DIR = path.join(ROOT_DIR, "bots");
 const DATA_DIR = path.join(ROOT_DIR, "data");
 const SESSIONS_FILE = path.join(DATA_DIR, "runner_sessions.json");
+const DEVICE_TOKEN_FILE = path.join(DATA_DIR, "device_token.json");
+const EPHEMERAL_MODE =
+  process.argv.includes("--ephemeral") ||
+  /^(1|true|yes)$/i.test(String(process.env.TALKTALK_EPHEMERAL || ""));
 
 function loadEnvFile() {
   const envPath = path.join(ROOT_DIR, ".env");
@@ -32,8 +36,8 @@ function loadEnvFile() {
 loadEnvFile();
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const RELAY_WS_URL = (process.env.TALKTALK_RELAY_URL || "").trim();
-const RUNNER_TOKEN = (process.env.TALKTALK_RUNNER_TOKEN || "").trim();
+const RELAY_WS_URL = (process.env.TALKTALK_RELAY_URL || "ws://154.8.174.86/talk/ws").trim();
+const LEGACY_ENV_TOKEN = (process.env.TALKTALK_RUNNER_TOKEN || "").trim();
 const NODE_ID = (process.env.TALKTALK_NODE_ID || `${os.platform()}-${os.hostname()}`).replace(/[^a-zA-Z0-9_-]/g, "_");
 const NODE_NAME = (
   process.env.TALKTALK_NODE_NAME ||
@@ -54,10 +58,62 @@ const AGY_BIN = resolveAgyBin();
 const AGY_MODE = process.env.TALKTALK_AGY_MODE || "auto";
 const AGY_CWD = process.env.TALKTALK_CWD || os.homedir();
 
-if (!RELAY_WS_URL || !RUNNER_TOKEN) {
-  console.error("[runner] FATAL: Set TALKTALK_RELAY_URL and TALKTALK_RUNNER_TOKEN (via env or .env).");
-  process.exit(1);
+function deriveRelayHttpBase(wsUrlStr) {
+  const u = new URL(wsUrlStr);
+  u.protocol = u.protocol === "wss:" ? "https:" : "http:";
+  u.pathname = u.pathname.replace(/\/ws\/?$/, "");
+  u.search = "";
+  u.hash = "";
+  return u.toString().replace(/\/+$/, "");
 }
+
+const RELAY_HTTP_BASE = deriveRelayHttpBase(RELAY_WS_URL);
+
+function loadStoredDeviceToken() {
+  if (EPHEMERAL_MODE) return "";
+  try {
+    if (fs.existsSync(DEVICE_TOKEN_FILE)) {
+      const data = JSON.parse(fs.readFileSync(DEVICE_TOKEN_FILE, "utf8"));
+      if (data && data.relayUrl === RELAY_WS_URL && data.deviceToken) {
+        return String(data.deviceToken).trim();
+      }
+    }
+  } catch {}
+  return "";
+}
+
+function saveStoredDeviceToken(deviceToken, deviceId) {
+  if (EPHEMERAL_MODE) return;
+  try {
+    const tmp = DEVICE_TOKEN_FILE + ".tmp";
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify(
+        {
+          relayUrl: RELAY_WS_URL,
+          nodeId: NODE_ID,
+          deviceId: deviceId || null,
+          deviceToken,
+          savedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+    fs.renameSync(tmp, DEVICE_TOKEN_FILE);
+  } catch (err) {
+    console.warn("[runner] failed to save device token:", err.message);
+  }
+}
+
+function clearStoredDeviceToken() {
+  try {
+    if (fs.existsSync(DEVICE_TOKEN_FILE)) fs.unlinkSync(DEVICE_TOKEN_FILE);
+  } catch {}
+}
+
+let activeToken = loadStoredDeviceToken() || LEGACY_ENV_TOKEN;
 
 function expandHome(p) {
   if (!p) return "";
@@ -386,21 +442,113 @@ function runTask(msg) {
   });
 }
 
-function connectRelay() {
+let pairingInFlight = false;
+
+async function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForCloudApproval() {
+  if (pairingInFlight) return;
+  pairingInFlight = true;
+  try {
+    while (!activeToken) {
+      let reqData;
+      try {
+        const res = await fetch(`${RELAY_HTTP_BASE}/api/pair/request`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            nodeId: NODE_ID,
+            nodeName: NODE_NAME,
+            platform: `${os.platform()}/${os.arch()}`,
+            ephemeral: EPHEMERAL_MODE,
+          }),
+        });
+        reqData = await res.json();
+        if (!res.ok) throw new Error(reqData?.error || `HTTP ${res.status}`);
+      } catch (err) {
+        console.warn(`[runner] 配对申请失败 (${err.message})，5 秒后重试...`);
+        await sleep(5000);
+        continue;
+      }
+
+      const { pairId, pairCode, pollSecret } = reqData;
+      console.log("");
+      console.log("============================================================");
+      console.log(`🔐 设备未授权：${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [内存阅后即焚模式]" : ""}`);
+      console.log(`📌 配对码：${pairCode}`);
+      console.log(`👉 请打开 ${RELAY_HTTP_BASE}/ 并在侧栏点击「批准接入」`);
+      console.log("============================================================");
+      console.log("");
+
+      while (!activeToken) {
+        await sleep(2500);
+        try {
+          const pollUrl = `${RELAY_HTTP_BASE}/api/pair/poll?pairId=${encodeURIComponent(pairId)}&pollSecret=${encodeURIComponent(pollSecret)}`;
+          const res = await fetch(pollUrl, { cache: "no-store" });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 404 || res.status === 410 || data.status === "expired") {
+            console.log("[runner] 配对码已过期，正在重新申请...");
+            break;
+          }
+          if (data.status === "rejected") {
+            console.warn("[runner] 配对请求已被老板拒绝，15 秒后重新发起申请...");
+            await sleep(15000);
+            break;
+          }
+          if (data.status === "approved" && data.deviceToken) {
+            activeToken = data.deviceToken;
+            if (EPHEMERAL_MODE) {
+              console.log(`[runner] ✅ 老板已批准！工牌仅保存于内存（绝不落盘）。`);
+            } else {
+              saveStoredDeviceToken(activeToken, data.deviceId);
+              console.log(`[runner] ✅ 老板已批准！已签发独立设备工牌并保存至 data/device_token.json。`);
+            }
+            break;
+          }
+        } catch (err) {
+          console.warn(`[runner] 轮询配对状态异常: ${err.message}`);
+        }
+      }
+    }
+  } finally {
+    pairingInFlight = false;
+  }
+}
+
+async function connectRelay() {
+  if (!activeToken) {
+    await waitForCloudApproval();
+  }
+
   const url = new URL(RELAY_WS_URL);
   url.searchParams.set("role", "runner");
-  url.searchParams.set("token", RUNNER_TOKEN);
+  url.searchParams.set("token", activeToken);
   url.searchParams.set("nodeId", NODE_ID);
   url.searchParams.set("nodeName", NODE_NAME);
   url.searchParams.set("platform", `${os.platform()}/${os.arch()}`);
 
-  console.log(`[runner] connecting to ${url.origin}${url.pathname} as ${NODE_NAME} (${NODE_ID})...`);
+  console.log(`[runner] connecting to ${url.origin}${url.pathname} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
+  let opened = false;
+  let authRejected = false;
   ws = new WebSocket(url.toString());
 
   ws.on("open", () => {
+    opened = true;
     reconnectDelay = 1500;
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
+  });
+
+  ws.on("unexpected-response", (_req, res) => {
+    if (res.statusCode === 401 || res.statusCode === 403) {
+      authRejected = true;
+      console.warn(`[runner] 设备工牌已失效或被吊销 (HTTP ${res.statusCode})，清理旧工牌并重新发起云端配对...`);
+      activeToken = "";
+      clearStoredDeviceToken();
+      try { ws.terminate(); } catch {}
+    }
   });
 
   ws.on("message", (buf) => {
@@ -447,13 +595,27 @@ function connectRelay() {
   });
 
   ws.on("close", (code, reason) => {
-    console.warn(`[runner] disconnected (code=${code}, reason=${reason?.toString() || ""}), retrying in ${reconnectDelay}ms...`);
-    setTimeout(connectRelay, reconnectDelay);
+    const reasonStr = reason?.toString() || "";
+    if (code === 4003 || authRejected) {
+      console.warn(`[runner] 本设备已被云端吊销 (code=${code})，清除本地工牌并重新等待审批...`);
+      activeToken = "";
+      clearStoredDeviceToken();
+      setTimeout(() => { connectRelay(); }, 1500);
+      return;
+    }
+    if (!opened) {
+      console.warn(`[runner] connection closed before open (code=${code}, reason=${reasonStr}), retrying in ${reconnectDelay}ms...`);
+    } else {
+      console.warn(`[runner] disconnected (code=${code}, reason=${reasonStr}), retrying in ${reconnectDelay}ms...`);
+    }
+    setTimeout(() => { connectRelay(); }, reconnectDelay);
     reconnectDelay = Math.min(reconnectDelay * 1.5, 10000);
   });
 
   ws.on("error", (err) => {
-    console.warn(`[runner] ws error: ${err.message}`);
+    if (!authRejected) {
+      console.warn(`[runner] ws error: ${err.message}`);
+    }
   });
 }
 

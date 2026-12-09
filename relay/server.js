@@ -11,16 +11,13 @@ const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
+const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
 const SECRET_FILE = path.join(DATA_DIR, "session_secret");
 
 const PORT = Number(process.env.TALKTALK_PORT || 3100);
 const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, "");
-const RUNNER_TOKEN = process.env.TALKTALK_RUNNER_TOKEN || "";
-
-if (!RUNNER_TOKEN) {
-  console.error("[relay] FATAL: TALKTALK_RUNNER_TOKEN must be set.");
-  process.exit(1);
-}
+// Optional legacy static runner token (deprecated in favor of cloud-managed per-device tokens)
+const LEGACY_RUNNER_TOKEN = (process.env.TALKTALK_RUNNER_TOKEN || "").trim();
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -58,6 +55,187 @@ function saveUsers() {
   const tmp = USERS_FILE + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(users, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, USERS_FILE);
+}
+
+// ---- Cloud-Managed Per-Device Credentials & Pairing ----
+function loadDevices() {
+  try {
+    if (fs.existsSync(DEVICES_FILE)) {
+      const arr = JSON.parse(fs.readFileSync(DEVICES_FILE, "utf8"));
+      if (Array.isArray(arr)) return arr;
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read devices:", err.message);
+  }
+  return [];
+}
+
+let devices = loadDevices();
+
+function saveDevices() {
+  const tmp = DEVICES_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(devices, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, DEVICES_FILE);
+}
+
+function hashToken(rawToken) {
+  return crypto.createHash("sha256").update(String(rawToken || "")).digest("hex");
+}
+
+function findActiveDeviceByToken(rawToken) {
+  if (!rawToken) return null;
+  const target = Buffer.from(hashToken(rawToken), "hex");
+  for (const d of devices) {
+    if (d.status !== "active" || !d.tokenHash) continue;
+    const stored = Buffer.from(d.tokenHash, "hex");
+    if (stored.length === target.length && crypto.timingSafeEqual(stored, target)) {
+      return d;
+    }
+  }
+  return null;
+}
+
+const PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generatePairCode() {
+  const bytes = crypto.randomBytes(6);
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += PAIR_CODE_ALPHABET[bytes[i] % PAIR_CODE_ALPHABET.length];
+    if (i === 2) out += "-";
+  }
+  return out;
+}
+
+// pairId -> { pairId, pairCode, pollSecretHash, nodeId, nodeName, platform, ephemeral, ip, createdAt, expiresAt, status, issuedToken, deviceId }
+const pendingPairings = new Map();
+const PAIR_TTL_MS = 10 * 60 * 1000;
+
+function cleanupExpiredPairings() {
+  const now = Date.now();
+  let changed = false;
+  for (const [id, p] of pendingPairings.entries()) {
+    if (now > p.expiresAt) {
+      pendingPairings.delete(id);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function publicPendingPairings() {
+  cleanupExpiredPairings();
+  const out = [];
+  for (const p of pendingPairings.values()) {
+    if (p.status !== "pending") continue;
+    out.push({
+      pairId: p.pairId,
+      pairCode: p.pairCode,
+      nodeId: p.nodeId,
+      nodeName: p.nodeName,
+      platform: p.platform,
+      ephemeral: Boolean(p.ephemeral),
+      createdAt: p.createdAt,
+      expiresAt: p.expiresAt,
+    });
+  }
+  out.sort((a, b) => b.createdAt - a.createdAt);
+  return out;
+}
+
+function publicDevices() {
+  return devices
+    .filter((d) => d.status === "active")
+    .map((d) => {
+      const runner = runners.get(d.nodeId);
+      const online = Boolean(runner && runner.deviceId === d.deviceId);
+      return {
+        deviceId: d.deviceId,
+        nodeId: d.nodeId,
+        nodeName: d.nodeName,
+        platform: d.platform,
+        tokenPrefix: d.tokenPrefix,
+        ephemeral: Boolean(d.ephemeral),
+        online,
+        busy: online ? runner.busyTasks.size > 0 : false,
+        createdAt: d.createdAt,
+        lastSeenAt: online ? Date.now() : d.lastSeenAt || d.createdAt,
+      };
+    })
+    .sort((a, b) => Number(b.online) - Number(a.online) || (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+}
+
+function approvePairingById(pairId, approverUsername) {
+  cleanupExpiredPairings();
+  const p = pendingPairings.get(pairId);
+  if (!p || p.status !== "pending") {
+    return { error: "配对请求不存在或已过期" };
+  }
+
+  // Revoke any older active credentials bound to the exact same nodeId so one machine has one active badge
+  for (const existing of devices) {
+    if (existing.nodeId === p.nodeId && existing.status === "active") {
+      existing.status = "revoked";
+      existing.revokedAt = Date.now();
+    }
+  }
+
+  const rawToken = `tk_dev_${crypto.randomBytes(24).toString("hex")}`;
+  const device = {
+    deviceId: crypto.randomUUID(),
+    nodeId: p.nodeId,
+    nodeName: p.nodeName,
+    platform: p.platform,
+    tokenHash: hashToken(rawToken),
+    tokenPrefix: rawToken.slice(0, 12),
+    ephemeral: Boolean(p.ephemeral),
+    status: "active",
+    approvedBy: approverUsername || "owner",
+    createdAt: Date.now(),
+    lastSeenAt: Date.now(),
+    revokedAt: null,
+  };
+  devices.push(device);
+  saveDevices();
+
+  p.status = "approved";
+  p.issuedToken = rawToken;
+  p.deviceId = device.deviceId;
+  p.expiresAt = Date.now() + 2 * 60 * 1000; // 2 min window for runner poll to pick up once
+
+  console.log(`[relay] device approved: ${device.nodeName} (${device.nodeId}) by ${device.approvedBy}`);
+  broadcastDevices();
+  return { ok: true, device };
+}
+
+function rejectPairingById(pairId) {
+  const p = pendingPairings.get(pairId);
+  if (!p) return { error: "配对请求不存在" };
+  p.status = "rejected";
+  p.expiresAt = Date.now() + 30 * 1000;
+  broadcastDevices();
+  return { ok: true };
+}
+
+function revokeDeviceById(deviceId) {
+  const d = devices.find((x) => x.deviceId === deviceId && x.status === "active");
+  if (!d) return { error: "设备不存在或已吊销" };
+  d.status = "revoked";
+  d.revokedAt = Date.now();
+  saveDevices();
+
+  // Immediately kick live runner if connected with this deviceId
+  for (const [nid, runner] of runners.entries()) {
+    if (runner.deviceId === d.deviceId) {
+      console.log(`[relay] kicking revoked device: ${runner.nodeName} (${nid})`);
+      try {
+        runner.ws.close(4003, "revoked");
+      } catch {}
+      runners.delete(nid);
+    }
+  }
+  broadcastNodes();
+  broadcastDevices();
+  return { ok: true };
 }
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
@@ -276,8 +454,10 @@ function broadcastClients(payload) {
 function publicNodes() {
   return Array.from(runners.values()).map((r) => ({
     nodeId: r.nodeId,
+    deviceId: r.deviceId || null,
     nodeName: r.nodeName,
     platform: r.platform,
+    ephemeral: Boolean(r.ephemeral),
     online: true,
     busy: r.busyTasks.size > 0,
     connectedAt: r.connectedAt,
@@ -286,6 +466,14 @@ function publicNodes() {
 
 function broadcastNodes() {
   broadcastClients({ type: "nodes_update", nodes: publicNodes() });
+}
+
+function broadcastDevices() {
+  broadcastClients({
+    type: "devices_update",
+    devices: publicDevices(),
+    pendingPairings: publicPendingPairings(),
+  });
 }
 
 function pickRunner(preferredNodeId) {
@@ -515,7 +703,24 @@ function handleRunnerEvent(runner, msg) {
   }
 }
 
-function handleClientEvent(ws, msg) {
+function handleClientEvent(ws, user, msg) {
+  if (msg.type === "approve_pairing" && msg.pairId) {
+    const res = approvePairingById(String(msg.pairId), user?.username);
+    if (res.error) safeSend(ws, { type: "toast", level: "error", text: res.error });
+    return;
+  }
+
+  if (msg.type === "reject_pairing" && msg.pairId) {
+    rejectPairingById(String(msg.pairId));
+    return;
+  }
+
+  if (msg.type === "revoke_device" && msg.deviceId) {
+    const res = revokeDeviceById(String(msg.deviceId));
+    if (res.error) safeSend(ws, { type: "toast", level: "error", text: res.error });
+    return;
+  }
+
   if (msg.type === "send_message") {
     const room = ROOMS.find((r) => r.id === msg.roomId);
     const text = String(msg.text || "").trim();
@@ -696,6 +901,152 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ---- Device Pairing APIs (no shared secret required on end-user machines) ----
+  if (relPath === "/api/pair/request" && req.method === "POST") {
+    try {
+      cleanupExpiredPairings();
+      if (pendingPairings.size >= 20) {
+        sendJson(res, 429, { error: "待审批配对请求过多，请稍后再试" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const nodeId = String(body.nodeId || crypto.randomUUID()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+      const nodeName = String(body.nodeName || nodeId).trim().slice(0, 64);
+      const platform = String(body.platform || "unknown").trim().slice(0, 32);
+      const ephemeral = Boolean(body.ephemeral);
+
+      // Deduplicate existing pending request from the same nodeId
+      for (const [oldId, oldP] of pendingPairings.entries()) {
+        if (oldP.nodeId === nodeId && oldP.status === "pending") {
+          pendingPairings.delete(oldId);
+        }
+      }
+
+      const pairId = crypto.randomUUID();
+      const pairCode = generatePairCode();
+      const pollSecret = crypto.randomBytes(24).toString("hex");
+      const now = Date.now();
+
+      pendingPairings.set(pairId, {
+        pairId,
+        pairCode,
+        pollSecretHash: hashToken(pollSecret),
+        nodeId,
+        nodeName,
+        platform,
+        ephemeral,
+        createdAt: now,
+        expiresAt: now + PAIR_TTL_MS,
+        status: "pending",
+        issuedToken: null,
+        deviceId: null,
+      });
+
+      console.log(`[relay] pairing requested: ${nodeName} (${nodeId}, ${platform}) code=${pairCode}${ephemeral ? " [ephemeral]" : ""}`);
+      broadcastDevices();
+      sendJson(res, 200, { pairId, pairCode, pollSecret, expiresInSec: Math.floor(PAIR_TTL_MS / 1000) });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/pair/poll" && req.method === "GET") {
+    cleanupExpiredPairings();
+    const pairId = parsed.searchParams.get("pairId") || "";
+    const pollSecret = parsed.searchParams.get("pollSecret") || "";
+    const p = pendingPairings.get(pairId);
+    if (!p) {
+      sendJson(res, 404, { status: "expired" });
+      return;
+    }
+    const a = Buffer.from(hashToken(pollSecret), "hex");
+    const b = Buffer.from(p.pollSecretHash, "hex");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      sendJson(res, 403, { error: "Invalid poll secret" });
+      return;
+    }
+    if (p.status === "pending") {
+      sendJson(res, 200, { status: "pending", pairCode: p.pairCode });
+      return;
+    }
+    if (p.status === "rejected") {
+      pendingPairings.delete(pairId);
+      sendJson(res, 200, { status: "rejected" });
+      return;
+    }
+    if (p.status === "approved" && p.issuedToken) {
+      const token = p.issuedToken;
+      const deviceId = p.deviceId;
+      // One-time pickup: wipe plaintext token from server memory immediately
+      p.issuedToken = null;
+      pendingPairings.delete(pairId);
+      sendJson(res, 200, { status: "approved", deviceId, deviceToken: token });
+      return;
+    }
+    sendJson(res, 410, { status: "expired" });
+    return;
+  }
+
+  // ---- Authenticated Device Management APIs ----
+  if (relPath === "/api/devices" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    sendJson(res, 200, { devices: publicDevices(), pendingPairings: publicPendingPairings() });
+    return;
+  }
+
+  if (relPath === "/api/devices/approve" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const result = approvePairingById(String(body.pairId || ""), user.username);
+      sendJson(res, result.error ? 400 : 200, result);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/devices/reject" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const result = rejectPairingById(String(body.pairId || ""));
+      sendJson(res, result.error ? 400 : 200, result);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/devices/revoke" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const result = revokeDeviceById(String(body.deviceId || ""));
+      sendJson(res, result.error ? 400 : 200, result);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
   // ---- Static Files ----
   let fileRel = relPath === "/" ? "/index.html" : relPath;
   const safePath = path.normalize(fileRel).replace(/^(\.\.[/\\])+/, "");
@@ -727,15 +1078,31 @@ server.on("upgrade", (req, socket, head) => {
   const role = parsed.searchParams.get("role");
   if (role === "runner") {
     const token = parsed.searchParams.get("token") || "";
-    if (token !== RUNNER_TOKEN) {
+    const device = findActiveDeviceByToken(token);
+    let legacyAuthed = false;
+    if (!device && LEGACY_RUNNER_TOKEN) {
+      const a = Buffer.from(token);
+      const b = Buffer.from(LEGACY_RUNNER_TOKEN);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        legacyAuthed = true;
+      }
+    }
+    if (!device && !legacyAuthed) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const nodeId = (parsed.searchParams.get("nodeId") || crypto.randomUUID()).slice(0, 64);
-      const nodeName = (parsed.searchParams.get("nodeName") || nodeId).slice(0, 64);
-      const platform = (parsed.searchParams.get("platform") || "unknown").slice(0, 32);
+      const nodeId = (device?.nodeId || parsed.searchParams.get("nodeId") || crypto.randomUUID()).slice(0, 64);
+      const nodeName = (parsed.searchParams.get("nodeName") || device?.nodeName || nodeId).slice(0, 64);
+      const platform = (parsed.searchParams.get("platform") || device?.platform || "unknown").slice(0, 32);
+
+      if (device) {
+        device.nodeName = nodeName;
+        device.platform = platform;
+        device.lastSeenAt = Date.now();
+        saveDevices();
+      }
 
       const prev = runners.get(nodeId);
       if (prev && prev.ws !== ws) {
@@ -744,6 +1111,8 @@ server.on("upgrade", (req, socket, head) => {
 
       const runner = {
         ws,
+        deviceId: device?.deviceId || null,
+        ephemeral: Boolean(device?.ephemeral),
         nodeId,
         nodeName,
         platform,
@@ -753,9 +1122,10 @@ server.on("upgrade", (req, socket, head) => {
         cursors: new Map(),
       };
       runners.set(nodeId, runner);
-      console.log(`[relay] runner online: ${nodeName} (${nodeId}, ${platform})`);
-      safeSend(ws, { type: "welcome", nodeId, bots: BOTS.map((b) => b.id) });
+      console.log(`[relay] runner online: ${nodeName} (${nodeId}, ${platform})${device ? ` [device:${device.tokenPrefix}]` : " [legacy]"}`);
+      safeSend(ws, { type: "welcome", nodeId, deviceId: runner.deviceId, bots: BOTS.map((b) => b.id) });
       broadcastNodes();
+      broadcastDevices();
 
       ws.on("message", (buf) => {
         try {
@@ -768,6 +1138,10 @@ server.on("upgrade", (req, socket, head) => {
       ws.on("close", () => {
         if (runners.get(nodeId)?.ws === ws) {
           runners.delete(nodeId);
+          if (device) {
+            device.lastSeenAt = Date.now();
+            saveDevices();
+          }
           console.log(`[relay] runner offline: ${nodeName} (${nodeId})`);
           for (const taskId of runner.busyTasks) {
             const task = activeTasks.get(taskId);
@@ -781,6 +1155,7 @@ server.on("upgrade", (req, socket, head) => {
             }
           }
           broadcastNodes();
+          broadcastDevices();
         }
       });
     });
@@ -804,12 +1179,14 @@ server.on("upgrade", (req, socket, head) => {
         rooms: ROOMS,
         models: MODELS,
         nodes: publicNodes(),
+        devices: publicDevices(),
+        pendingPairings: publicPendingPairings(),
         history: historyByRoom,
       });
 
       ws.on("message", (buf) => {
         try {
-          handleClientEvent(ws, JSON.parse(buf.toString("utf8")));
+          handleClientEvent(ws, user, JSON.parse(buf.toString("utf8")));
         } catch (err) {
           console.warn("[relay] bad client msg:", err.message);
         }
@@ -827,15 +1204,22 @@ server.on("upgrade", (req, socket, head) => {
 
 setInterval(() => {
   const now = Date.now();
+  let nodesChanged = false;
   for (const [nodeId, runner] of runners.entries()) {
     if (now - runner.lastPong > 65_000) {
       console.warn(`[relay] runner heartbeat timeout: ${runner.nodeName}`);
       try { runner.ws.terminate(); } catch {}
       runners.delete(nodeId);
-      broadcastNodes();
+      nodesChanged = true;
       continue;
     }
     safeSend(runner.ws, { type: "ping", ts: now });
+  }
+  if (nodesChanged) {
+    broadcastNodes();
+    broadcastDevices();
+  } else if (cleanupExpiredPairings()) {
+    broadcastDevices();
   }
   for (const ws of clients) {
     safeSend(ws, { type: "ping", ts: now });

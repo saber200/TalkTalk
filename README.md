@@ -8,22 +8,26 @@
 - `relay/`：极薄云端中继 + 手机/桌面自适应 Web 聊天室（只做加密传话，绝不放模型与密钥）
 - `runner/`：Win + Mac 通用节点执行器（主动外连云端中继，自动心跳重连，驱动本机 `agy`）
 
-## 启动本地执行节点（Win 掌机 / Mac 通用）
+## 启动本地执行节点（Win 掌机 / Mac 通用，零密令配对）
+
+所有主密令与设备权限统一由云端管理，端侧机器无需手工填写任何共享 token：
 
 1. 安装依赖（Node 20+）：
    ```bash
-   npm install
+   npm install --omit=dev
    ```
-2. 在根目录创建 `.env`（参考 `.env.example`，绝不提交到 git）：
+2. （可选）在根目录创建 `.env` 自定义节点名（不建也会用默认配置）：
    ```env
    TALKTALK_RELAY_URL=ws://154.8.174.86/talk/ws
-   TALKTALK_RUNNER_TOKEN=你的节点令牌
    TALKTALK_NODE_NAME=🏠 家里掌机
    ```
 3. 启动 Runner：
    ```bash
    npm run runner
+   # 临时电脑（如公司 Mac，工牌仅放内存绝不落盘）：
+   node runner/runner.js --ephemeral
    ```
+4. 打开手机或浏览器 `http://154.8.174.86/talk/`，在侧栏看到新设备的配对码，点一下 **「批准接入」** 即可自动上线！随时可在网页端一键 **「吊销」** 任意设备。
 
 ## 安全红线
 
