@@ -1,0 +1,16 @@
+.env.example
+  h_6b6f2372d0e692 7-8
+runner/runner.js
+  h_6b6f2372d0e692 58-61,296-301,396,408-421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "642fc1f7e5ab559ffde23f77c3530d7f95a8ed98",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
