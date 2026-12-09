@@ -10,6 +10,7 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
+const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
 const SECRET_FILE = path.join(DATA_DIR, "session_secret");
@@ -312,7 +313,7 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-// ---- Bots, Rooms & Models ----
+// ---- Bots, Sessions & Models ----
 function loadBots() {
   if (!fs.existsSync(BOTS_DIR)) return [];
   const files = fs.readdirSync(BOTS_DIR).filter((f) => f.endsWith(".json")).sort();
@@ -336,26 +337,6 @@ function loadBots() {
 
 const BOTS = loadBots();
 
-const ROOMS = [
-  {
-    id: "hq",
-    type: "group",
-    name: "指挥部",
-    avatar: "🏛️",
-    subtitle: "伊迪丝总指挥 · 马斯克待命",
-    botIds: BOTS.map((b) => b.id),
-  },
-  ...BOTS.map((b) => ({
-    id: `dm:${b.id}`,
-    type: "dm",
-    name: b.name,
-    avatar: b.avatar,
-    subtitle: b.role,
-    botIds: [b.id],
-    botId: b.id,
-  })),
-];
-
 const MODELS = [
   { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
@@ -377,7 +358,7 @@ function loadHistory() {
 }
 
 const historyByRoom = loadHistory();
-// Ensure every room has monotonic seq numbers for cross-device incremental handoff
+// Ensure every session has monotonic seq numbers for cross-device incremental handoff
 const roomSeq = {};
 for (const [rId, arr] of Object.entries(historyByRoom)) {
   let maxSeq = 0;
@@ -392,9 +373,114 @@ for (const [rId, arr] of Object.entries(historyByRoom)) {
   roomSeq[rId] = maxSeq;
 }
 
-function nextSeq(roomId) {
-  roomSeq[roomId] = (roomSeq[roomId] || 0) + 1;
-  return roomSeq[roomId];
+function makeTitleFromText(text) {
+  const firstLine = String(text || "")
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((s) => s.trim())
+    .find(Boolean) || "新对话";
+  return firstLine.length > 18 ? firstLine.slice(0, 18) + "…" : firstLine;
+}
+
+function createSessionObj({ id, kind, botId = null, invokeBotId = null, title = "新对话", customTitle = false, createdAt = Date.now(), updatedAt = Date.now() }) {
+  const prefix = kind === "assistant" ? `as_${botId || "bot"}` : "ws";
+  return {
+    id: id || `${prefix}_${crypto.randomBytes(5).toString("hex")}`,
+    kind: kind === "assistant" ? "assistant" : "workspace",
+    botId: kind === "assistant" ? botId : null,
+    invokeBotId: kind === "workspace" ? invokeBotId || null : null,
+    title: String(title || "新对话").trim().slice(0, 48) || "新对话",
+    customTitle: Boolean(customTitle),
+    createdAt,
+    updatedAt,
+  };
+}
+
+let sessionsSaveTimer = null;
+function scheduleSaveSessions() {
+  if (sessionsSaveTimer) return;
+  sessionsSaveTimer = setTimeout(() => {
+    sessionsSaveTimer = null;
+    try {
+      const tmp = SESSIONS_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(sessionsList, null, 2));
+      fs.renameSync(tmp, SESSIONS_FILE);
+    } catch (err) {
+      console.warn("[relay] failed to save sessions:", err.message);
+    }
+  }, 300);
+}
+
+function loadSessions() {
+  let list = [];
+  let loadedFromFile = false;
+  try {
+    if (fs.existsSync(SESSIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8"));
+      if (Array.isArray(parsed)) {
+        list = parsed.map((s) => createSessionObj(s));
+        loadedFromFile = true;
+      }
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read sessions:", err.message);
+  }
+
+  // Smooth migration from legacy fixed dm:<botId> rooms when sessions.json does not exist yet
+  if (!loadedFromFile) {
+    for (const b of BOTS) {
+      const legacyId = `dm:${b.id}`;
+      const legacyMsgs = historyByRoom[legacyId];
+      if (Array.isArray(legacyMsgs) && legacyMsgs.length > 0) {
+        const firstUser = legacyMsgs.find((m) => m.role === "user" && m.text);
+        const lastMsg = legacyMsgs[legacyMsgs.length - 1];
+        list.push(
+          createSessionObj({
+            id: legacyId,
+            kind: "assistant",
+            botId: b.id,
+            title: firstUser ? makeTitleFromText(firstUser.text) : "默认对话",
+            customTitle: false,
+            createdAt: legacyMsgs[0]?.createdAt || Date.now(),
+            updatedAt: lastMsg?.createdAt || Date.now(),
+          })
+        );
+      }
+    }
+  }
+
+  // Ensure at least one workspace session exists
+  if (!list.some((s) => s.kind === "workspace")) {
+    list.push(createSessionObj({ kind: "workspace", title: "新对话" }));
+  }
+  // Ensure each assistant has at least one session
+  for (const b of BOTS) {
+    if (!list.some((s) => s.kind === "assistant" && s.botId === b.id)) {
+      list.push(createSessionObj({ kind: "assistant", botId: b.id, title: "新对话" }));
+    }
+  }
+
+  return list;
+}
+
+const sessionsList = loadSessions();
+scheduleSaveSessions();
+
+function findSession(sessionId) {
+  return sessionsList.find((s) => s.id === sessionId) || null;
+}
+
+function publicSessions() {
+  return [...sessionsList].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+function broadcastSessions() {
+  broadcastClients({ type: "sessions_update", sessions: publicSessions() });
+}
+
+function nextSeq(sessionId) {
+  roomSeq[sessionId] = (roomSeq[sessionId] || 0) + 1;
+  return roomSeq[sessionId];
 }
 
 let saveTimer = null;
@@ -413,24 +499,29 @@ function scheduleSaveHistory() {
   }, 400);
 }
 
-function appendMessage(roomId, msg) {
-  if (!historyByRoom[roomId]) historyByRoom[roomId] = [];
-  const arr = historyByRoom[roomId];
+function appendMessage(sessionId, msg) {
+  if (!historyByRoom[sessionId]) historyByRoom[sessionId] = [];
+  const arr = historyByRoom[sessionId];
   const idx = arr.findIndex((m) => m.id === msg.id);
   if (idx >= 0) {
     arr[idx] = { ...arr[idx], ...msg };
     scheduleSaveHistory();
     return arr[idx];
   }
-  const withSeq = { ...msg, seq: typeof msg.seq === "number" ? msg.seq : nextSeq(roomId) };
+  const withSeq = {
+    ...msg,
+    sessionId,
+    roomId: sessionId,
+    seq: typeof msg.seq === "number" ? msg.seq : nextSeq(sessionId),
+  };
   arr.push(withSeq);
   if (arr.length > 1000) arr.splice(0, arr.length - 1000);
   scheduleSaveHistory();
   return withSeq;
 }
 
-function getRoomMessages(roomId) {
-  return historyByRoom[roomId] || [];
+function getRoomMessages(sessionId) {
+  return historyByRoom[sessionId] || [];
 }
 
 // Connected sockets
@@ -485,31 +576,19 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-function detectTargetBot(room, text) {
-  if (room.type === "dm") return room.botId;
-  const trimmed = String(text || "").trim();
-  for (const bot of BOTS) {
-    const names = [bot.name, bot.id, ...(bot.alias || [])];
-    for (const n of names) {
-      const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`@${escaped}(?:\\s|$|[，。！？,:：])`, "i").test(trimmed)) {
-        return bot.id;
-      }
-    }
-  }
-  const commander = BOTS.find((b) => b.isCommander) || BOTS[0];
-  return commander.id;
-}
-
-function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = null, senderLabel = "老板", chainDepth = 0 }) {
+function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板" }) {
   const runner = pickRunner(nodeId);
-  const bot = BOTS.find((b) => b.id === botId) || BOTS[0];
-  const room = ROOMS.find((r) => r.id === roomId) || ROOMS[0];
+  const sessionId = session.id;
+  const effectiveBotId = session.kind === "assistant" ? session.botId : session.invokeBotId || null;
+  const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
+  const sessionKey = session.kind === "assistant" ? `${sessionId}::${bot ? bot.id : "assistant"}` : `${sessionId}::workspace`;
+  const invokedAssistant = session.kind === "workspace" && Boolean(bot);
 
   if (!runner) {
-    const errMsg = appendMessage(roomId, {
+    const errMsg = appendMessage(sessionId, {
       id: crypto.randomUUID(),
-      roomId,
+      sessionId,
+      roomId: sessionId,
       role: "system",
       text: "当前没有在线的执行机器（家里掌机或 Mac 都未连接）。请先在掌机或 Mac 启动 TalkTalk Runner。",
       createdAt: Date.now(),
@@ -520,12 +599,11 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = nul
 
   const taskId = crypto.randomUUID();
   const messageId = crypto.randomUUID();
-  const sessionKey = `${roomId}::${bot.id}`;
   const cursorInfo = runner.cursors?.get(sessionKey) || { lastSeenSeq: 0, hasConv: false };
-  const cutoffSeq = userSeq || (roomSeq[roomId] || 0) + 1;
+  const cutoffSeq = userSeq || (roomSeq[sessionId] || 0) + 1;
 
-  // Compute missed messages since this runner last saw this (room, bot) session
-  const allValid = getRoomMessages(roomId).filter(
+  // Compute missed messages since this runner last saw this session
+  const allValid = getRoomMessages(sessionId).filter(
     (m) =>
       m.id !== messageId &&
       typeof m.seq === "number" &&
@@ -536,21 +614,23 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = nul
   const missedMessages = allValid.slice(-30).map((m) => ({
     seq: m.seq,
     role: m.role,
-    speaker: m.role === "user" ? "老板" : m.botName || m.botId,
+    speaker: m.role === "user" ? "老板" : m.botName || m.botId || "工作台",
     nodeName: m.nodeName || "",
     text: m.text,
   }));
 
-  const botMsg = appendMessage(roomId, {
+  const botMsg = appendMessage(sessionId, {
     id: messageId,
-    roomId,
+    sessionId,
+    roomId: sessionId,
     role: "assistant",
-    botId: bot.id,
-    botName: bot.name,
-    botAvatar: bot.avatar,
+    botId: bot ? bot.id : null,
+    botName: bot ? bot.name : "工作台",
+    botAvatar: bot ? bot.avatar : "💻",
+    invokedAssistant,
     nodeId: runner.nodeId,
     nodeName: runner.nodeName,
-    model: model || bot.defaultModel,
+    model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
     text: "",
     statusText:
@@ -566,13 +646,14 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = nul
 
   activeTasks.set(taskId, {
     taskId,
-    roomId,
-    botId: bot.id,
+    sessionId,
+    roomId: sessionId,
+    sessionKey,
+    botId: bot ? bot.id : null,
     nodeId: runner.nodeId,
     messageId,
     replySeq: botMsg.seq,
     model: botMsg.model,
-    chainDepth,
     textAcc: "",
   });
   runner.busyTasks.add(taskId);
@@ -581,9 +662,11 @@ function dispatchBotTurn({ roomId, botId, nodeId, model, userText, userSeq = nul
   safeSend(runner.ws, {
     type: "run_task",
     taskId,
-    roomId,
-    roomType: room.type,
-    botId: bot.id,
+    sessionId,
+    roomId: sessionId,
+    sessionKind: session.kind,
+    sessionKey,
+    botId: bot ? bot.id : null,
     model: botMsg.model,
     userText,
     senderLabel,
@@ -615,7 +698,8 @@ function handleRunnerEvent(runner, msg) {
   if (msg.type === "task_status") {
     broadcastClients({
       type: "message_status",
-      roomId: task.roomId,
+      sessionId: task.sessionId,
+      roomId: task.sessionId,
       messageId: task.messageId,
       taskId: task.taskId,
       statusText: msg.statusText || "",
@@ -627,7 +711,8 @@ function handleRunnerEvent(runner, msg) {
     task.textAcc += msg.delta || "";
     broadcastClients({
       type: "message_delta",
-      roomId: task.roomId,
+      sessionId: task.sessionId,
+      roomId: task.sessionId,
       messageId: task.messageId,
       taskId: task.taskId,
       delta: msg.delta || "",
@@ -641,27 +726,13 @@ function handleRunnerEvent(runner, msg) {
     activeTasks.delete(task.taskId);
     broadcastNodes();
 
-    let finalText =
+    const finalText =
       msg.type === "task_done"
         ? msg.text || task.textAcc || ""
         : `⚠️ 执行出错：${msg.error || "未知错误"}`;
-    let followUpCall = null;
-
-    const room = ROOMS.find((r) => r.id === task.roomId);
-    if (msg.type === "task_done" && room?.type === "group" && task.chainDepth < 1) {
-      const match = finalText.match(/\[\[CALL:([a-z0-9_-]+):([\s\S]+?)\]\]\s*$/i);
-      if (match) {
-        const targetId = match[1].toLowerCase();
-        const promptForTarget = match[2].trim();
-        if (targetId !== task.botId && BOTS.some((b) => b.id === targetId)) {
-          followUpCall = { targetId, promptForTarget };
-          finalText = finalText.replace(match[0], "").trim();
-        }
-      }
-    }
 
     if (msg.type === "task_done") {
-      runner.cursors.set(`${task.roomId}::${task.botId}`, {
+      runner.cursors.set(task.sessionKey, {
         lastSeenSeq: task.replySeq,
         hasConv: true,
       });
@@ -669,37 +740,31 @@ function handleRunnerEvent(runner, msg) {
 
     const donePatch = {
       id: task.messageId,
-      roomId: task.roomId,
+      sessionId: task.sessionId,
+      roomId: task.sessionId,
       text: finalText,
       streaming: false,
       statusText: msg.type === "task_done" ? "" : "执行失败",
       durationSec: msg.durationSec || null,
       error: msg.type === "task_error",
     };
-    appendMessage(task.roomId, donePatch);
+    appendMessage(task.sessionId, donePatch);
+    const sess = findSession(task.sessionId);
+    if (sess) {
+      sess.updatedAt = Date.now();
+      scheduleSaveSessions();
+      broadcastSessions();
+    }
     broadcastClients({
       type: "message_done",
-      roomId: task.roomId,
+      sessionId: task.sessionId,
+      roomId: task.sessionId,
       messageId: task.messageId,
       taskId: task.taskId,
       text: finalText,
       durationSec: msg.durationSec || null,
       error: msg.type === "task_error",
     });
-
-    if (followUpCall) {
-      const caller = BOTS.find((b) => b.id === task.botId);
-      dispatchBotTurn({
-        roomId: task.roomId,
-        botId: followUpCall.targetId,
-        nodeId: task.nodeId,
-        model: task.model,
-        userText: `（总指挥 ${caller?.name || "伊迪丝"} 在群里邀请你接力拆解）\n${followUpCall.promptForTarget}`,
-        userSeq: task.replySeq + 1,
-        senderLabel: caller?.name || "伊迪丝",
-        chainDepth: task.chainDepth + 1,
-      });
-    }
   }
 }
 
@@ -721,30 +786,121 @@ function handleClientEvent(ws, user, msg) {
     return;
   }
 
-  if (msg.type === "send_message") {
-    const room = ROOMS.find((r) => r.id === msg.roomId);
-    const text = String(msg.text || "").trim();
-    if (!room || !text) return;
+  if (msg.type === "create_session") {
+    const kind = msg.kind === "assistant" ? "assistant" : "workspace";
+    let botId = null;
+    if (kind === "assistant") {
+      const bot = BOTS.find((b) => b.id === msg.botId);
+      if (!bot) return;
+      botId = bot.id;
+    }
+    const invokeBotId =
+      kind === "workspace" && msg.invokeBotId && BOTS.some((b) => b.id === msg.invokeBotId)
+        ? msg.invokeBotId
+        : null;
+    const customTitle = Boolean(msg.title && String(msg.title).trim());
+    const session = createSessionObj({
+      kind,
+      botId,
+      invokeBotId,
+      title: customTitle ? String(msg.title).trim() : "新对话",
+      customTitle,
+    });
+    sessionsList.push(session);
+    scheduleSaveSessions();
+    broadcastSessions();
+    safeSend(ws, { type: "session_created", session });
+    return;
+  }
 
-    const userMsg = appendMessage(room.id, {
+  if (msg.type === "rename_session") {
+    const sess = findSession(msg.sessionId);
+    const title = String(msg.title || "").trim().slice(0, 48);
+    if (!sess || !title) return;
+    sess.title = title;
+    sess.customTitle = true;
+    scheduleSaveSessions();
+    broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "set_session_invoke_bot") {
+    const sess = findSession(msg.sessionId);
+    if (!sess || sess.kind !== "workspace") return;
+    const nextBotId = msg.botId && BOTS.some((b) => b.id === msg.botId) ? msg.botId : null;
+    sess.invokeBotId = nextBotId;
+    scheduleSaveSessions();
+    broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "delete_session") {
+    const idx = sessionsList.findIndex((s) => s.id === msg.sessionId);
+    if (idx < 0) return;
+    const [removed] = sessionsList.splice(idx, 1);
+    delete historyByRoom[removed.id];
+    delete roomSeq[removed.id];
+    scheduleSaveHistory();
+
+    for (const r of runners.values()) {
+      for (const k of Array.from(r.cursors.keys())) {
+        if (k.startsWith(`${removed.id}::`)) r.cursors.delete(k);
+      }
+      safeSend(r.ws, { type: "reset_room", roomId: removed.id, sessionId: removed.id });
+    }
+
+    // Ensure at least one session remains in that bucket
+    if (removed.kind === "workspace" && !sessionsList.some((s) => s.kind === "workspace")) {
+      sessionsList.push(createSessionObj({ kind: "workspace", title: "新对话" }));
+    } else if (
+      removed.kind === "assistant" &&
+      removed.botId &&
+      !sessionsList.some((s) => s.kind === "assistant" && s.botId === removed.botId)
+    ) {
+      sessionsList.push(createSessionObj({ kind: "assistant", botId: removed.botId, title: "新对话" }));
+    }
+
+    scheduleSaveSessions();
+    broadcastClients({ type: "session_deleted", sessionId: removed.id });
+    broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "send_message") {
+    const targetId = msg.sessionId || msg.roomId;
+    const sess = findSession(targetId);
+    const text = String(msg.text || "").trim();
+    if (!sess || !text) return;
+
+    if (sess.kind === "workspace" && Object.prototype.hasOwnProperty.call(msg, "invokeBotId")) {
+      sess.invokeBotId = msg.invokeBotId && BOTS.some((b) => b.id === msg.invokeBotId) ? msg.invokeBotId : null;
+    }
+
+    const hadMessages = getRoomMessages(sess.id).some((m) => m.role === "user");
+    if (!sess.customTitle && !hadMessages) {
+      sess.title = makeTitleFromText(text);
+    }
+    sess.updatedAt = Date.now();
+    scheduleSaveSessions();
+    broadcastSessions();
+
+    const userMsg = appendMessage(sess.id, {
       id: crypto.randomUUID(),
-      roomId: room.id,
+      sessionId: sess.id,
+      roomId: sess.id,
       role: "user",
       text,
       createdAt: Date.now(),
     });
     broadcastClients({ type: "message_new", message: userMsg });
 
-    const botId = detectTargetBot(room, text);
-    dispatchBotTurn({
-      roomId: room.id,
-      botId,
+    dispatchTurn({
+      session: sess,
       nodeId: msg.nodeId || null,
       model: msg.model || null,
       userText: text,
       userSeq: userMsg.seq,
       senderLabel: "老板",
-      chainDepth: 0,
     });
     return;
   }
@@ -757,19 +913,20 @@ function handleClientEvent(ws, user, msg) {
     return;
   }
 
-  if (msg.type === "reset_room") {
-    const room = ROOMS.find((r) => r.id === msg.roomId);
-    if (!room) return;
-    historyByRoom[room.id] = [];
-    roomSeq[room.id] = 0;
+  if (msg.type === "reset_session" || msg.type === "reset_room") {
+    const targetId = msg.sessionId || msg.roomId;
+    const sess = findSession(targetId);
+    if (!sess) return;
+    historyByRoom[sess.id] = [];
+    roomSeq[sess.id] = 0;
     scheduleSaveHistory();
     for (const r of runners.values()) {
       for (const k of Array.from(r.cursors.keys())) {
-        if (k.startsWith(`${room.id}::`)) r.cursors.delete(k);
+        if (k.startsWith(`${sess.id}::`)) r.cursors.delete(k);
       }
-      safeSend(r.ws, { type: "reset_room", roomId: room.id });
+      safeSend(r.ws, { type: "reset_room", roomId: sess.id, sessionId: sess.id });
     }
-    broadcastClients({ type: "room_reset", roomId: room.id });
+    broadcastClients({ type: "session_reset", sessionId: sess.id, roomId: sess.id });
     return;
   }
 }
@@ -1150,8 +1307,8 @@ server.on("upgrade", (req, socket, head) => {
               const text = task.textAcc
                 ? `${task.textAcc}\n\n⚠️ （${nodeName} 临时断线，输出中断）`
                 : `⚠️ ${nodeName} 断开了连接。`;
-              appendMessage(task.roomId, { id: task.messageId, roomId: task.roomId, text, streaming: false, error: true });
-              broadcastClients({ type: "message_done", roomId: task.roomId, messageId: task.messageId, taskId, text, error: true });
+              appendMessage(task.sessionId, { id: task.messageId, sessionId: task.sessionId, roomId: task.sessionId, text, streaming: false, error: true });
+              broadcastClients({ type: "message_done", sessionId: task.sessionId, roomId: task.sessionId, messageId: task.messageId, taskId, text, error: true });
             }
           }
           broadcastNodes();
@@ -1176,7 +1333,7 @@ server.on("upgrade", (req, socket, head) => {
         type: "bootstrap",
         user: { id: user.id, username: user.username, role: user.role },
         bots: BOTS,
-        rooms: ROOMS,
+        sessions: publicSessions(),
         models: MODELS,
         nodes: publicNodes(),
         devices: publicDevices(),

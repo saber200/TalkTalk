@@ -1,6 +1,8 @@
 (() => {
   const TOKEN_KEY = "talktalk_session_token_v2";
-  const ROOM_KEY = "talktalk_room_v1";
+  const SESSION_KEY = "talktalk_active_session_v2";
+  const TAB_KEY = "talktalk_sidebar_tab_v2";
+  const BOT_KEY = "talktalk_active_bot_v2";
   const NODE_KEY = "talktalk_node_v1";
   const MODEL_KEY = "talktalk_model_v1";
 
@@ -12,13 +14,17 @@
     connected: false,
     reconnectTimer: null,
     bots: [],
-    rooms: [],
+    sessions: [],
     models: [],
     nodes: [],
     devices: [],
     pendingPairings: [],
     history: {},
-    activeRoomId: localStorage.getItem(ROOM_KEY) || "hq",
+    sidebarTab: localStorage.getItem(TAB_KEY) || "sessions",
+    activeSessionId: localStorage.getItem(SESSION_KEY) || "",
+    activeAssistantId: localStorage.getItem(BOT_KEY) || "",
+    lastSessionByBot: {},
+    lastWorkspaceSessionId: "",
     selectedNodeId: localStorage.getItem(NODE_KEY) || "",
     selectedModel: localStorage.getItem(MODEL_KEY) || "gemini-4-neon-medium",
     activeTaskId: null,
@@ -38,7 +44,13 @@
   const connDot = $("conn-dot");
   const sidebar = $("sidebar");
   const sidebarBackdrop = $("sidebar-backdrop");
-  const roomListEl = $("room-list");
+  const tabSessionsBtn = $("tab-sessions");
+  const tabAssistantsBtn = $("tab-assistants");
+  const panelSessions = $("panel-sessions");
+  const panelAssistants = $("panel-assistants");
+  const newWorkspaceBtn = $("new-workspace-btn");
+  const workspaceListEl = $("workspace-list");
+  const assistantListEl = $("assistant-list");
   const pendingSectionEl = $("pending-section");
   const pendingCountEl = $("pending-count");
   const pendingListEl = $("pending-list");
@@ -48,10 +60,15 @@
   const roomAvatarEl = $("room-avatar");
   const roomTitleEl = $("room-title");
   const roomSubtitleEl = $("room-subtitle");
+  const renameSessionBtn = $("rename-session-btn");
+  const assistantTabsBar = $("assistant-tabs-bar");
+  const assistantTabsScroll = $("assistant-tabs-scroll");
+  const newAssistantSessionBtn = $("new-assistant-session-btn");
   const nodeSelect = $("node-select");
   const modelSelect = $("model-select");
   const messagesEl = $("messages");
-  const quickMentionsEl = $("quick-mentions");
+  const invokeBar = $("invoke-bar");
+  const invokeChipsEl = $("invoke-chips");
   const composerForm = $("composer");
   const inputEl = $("input");
   const stopBtn = $("stop-btn");
@@ -126,6 +143,16 @@
     return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   }
 
+  function formatShortDate(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return formatTime(ts);
+    }
+    return `${d.getMonth() + 1}/${d.getDate()}`;
+  }
+
   function closeSidebar() {
     sidebar.classList.remove("open");
     sidebarBackdrop.classList.add("hidden");
@@ -136,6 +163,138 @@
     sidebarBackdrop.classList.remove("hidden");
   }
 
+  function getBot(botId) {
+    return state.bots.find((b) => b.id === botId) || null;
+  }
+
+  function getSession(sessionId) {
+    return state.sessions.find((s) => s.id === sessionId) || null;
+  }
+
+  function getActiveSession() {
+    return getSession(state.activeSessionId) || null;
+  }
+
+  function getWorkspaceSessions() {
+    return state.sessions
+      .filter((s) => s.kind === "workspace")
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  function getAssistantSessions(botId) {
+    return state.sessions
+      .filter((s) => s.kind === "assistant" && s.botId === botId)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  function selectSession(sessionId, { syncTab = true } = {}) {
+    const sess = getSession(sessionId);
+    if (!sess) return;
+    state.activeSessionId = sess.id;
+    localStorage.setItem(SESSION_KEY, sess.id);
+
+    if (sess.kind === "workspace") {
+      state.lastWorkspaceSessionId = sess.id;
+      if (syncTab) {
+        state.sidebarTab = "sessions";
+        localStorage.setItem(TAB_KEY, "sessions");
+      }
+    } else if (sess.kind === "assistant") {
+      state.activeAssistantId = sess.botId;
+      state.lastSessionByBot[sess.botId] = sess.id;
+      localStorage.setItem(BOT_KEY, sess.botId);
+      if (syncTab) {
+        state.sidebarTab = "assistants";
+        localStorage.setItem(TAB_KEY, "assistants");
+      }
+    }
+
+    renderAllView();
+  }
+
+  function switchSidebarTab(tab) {
+    state.sidebarTab = tab === "assistants" ? "assistants" : "sessions";
+    localStorage.setItem(TAB_KEY, state.sidebarTab);
+
+    if (state.sidebarTab === "sessions") {
+      const wsList = getWorkspaceSessions();
+      const target =
+        (state.lastWorkspaceSessionId && getSession(state.lastWorkspaceSessionId)) ||
+        wsList[0];
+      if (target) {
+        selectSession(target.id, { syncTab: false });
+        return;
+      }
+    } else {
+      const bot = getBot(state.activeAssistantId) || state.bots[0];
+      if (bot) {
+        state.activeAssistantId = bot.id;
+        localStorage.setItem(BOT_KEY, bot.id);
+        const botSess = getAssistantSessions(bot.id);
+        const remembered = state.lastSessionByBot[bot.id];
+        const target = (remembered && getSession(remembered)) || botSess[0];
+        if (target) {
+          selectSession(target.id, { syncTab: false });
+          return;
+        }
+      }
+    }
+    renderAllView();
+  }
+
+  function ensureValidSelection() {
+    const cur = getActiveSession();
+    if (cur) {
+      if (cur.kind === "workspace") {
+        state.lastWorkspaceSessionId = cur.id;
+        state.sidebarTab = "sessions";
+      } else {
+        state.activeAssistantId = cur.botId;
+        state.lastSessionByBot[cur.botId] = cur.id;
+        state.sidebarTab = "assistants";
+      }
+      return;
+    }
+
+    if (state.sidebarTab === "assistants") {
+      const bot = getBot(state.activeAssistantId) || state.bots[0];
+      const botSess = bot ? getAssistantSessions(bot.id) : [];
+      if (botSess[0]) {
+        selectSession(botSess[0].id, { syncTab: false });
+        return;
+      }
+    }
+
+    const wsList = getWorkspaceSessions();
+    if (wsList[0]) {
+      selectSession(wsList[0].id, { syncTab: true });
+    } else if (state.sessions[0]) {
+      selectSession(state.sessions[0].id, { syncTab: true });
+    }
+  }
+
+  function promptRenameSession(sess) {
+    if (!sess || !state.connected) return;
+    const next = prompt("请输入新的会话名称：", sess.title || "");
+    if (next === null) return;
+    const trimmed = next.trim();
+    if (!trimmed || trimmed === sess.title) return;
+    state.ws.send(JSON.stringify({
+      type: "rename_session",
+      sessionId: sess.id,
+      title: trimmed,
+    }));
+  }
+
+  function confirmDeleteSession(sess) {
+    if (!sess || !state.connected) return;
+    if (!confirm(`确定删除会话「${sess.title}」及其全部记录？`)) return;
+    state.ws.send(JSON.stringify({
+      type: "delete_session",
+      sessionId: sess.id,
+    }));
+  }
+
   function setAuthMode(initialized) {
     state.initialized = initialized;
     if (!initialized) {
@@ -144,14 +303,14 @@
       passwordInput.autocomplete = "new-password";
       password2Input.classList.remove("hidden");
       password2Input.required = true;
-      authBtn.textContent = "创建并进入指挥部";
+      authBtn.textContent = "创建并进入工作台";
     } else {
       authTitle.textContent = "TalkTalk";
-      authSub.textContent = "伊迪丝总指挥 · 大师私人助理团";
+      authSub.textContent = "私人工作台 · 大师助理团";
       passwordInput.autocomplete = "current-password";
       password2Input.classList.add("hidden");
       password2Input.required = false;
-      authBtn.textContent = "登录指挥部";
+      authBtn.textContent = "登录工作台";
     }
   }
 
@@ -162,28 +321,181 @@
     usernameInput.focus();
   }
 
-  function renderRooms() {
-    roomListEl.innerHTML = "";
-    for (const room of state.rooms) {
+  function renderSidebar() {
+    const isSessions = state.sidebarTab === "sessions";
+    tabSessionsBtn.classList.toggle("active", isSessions);
+    tabAssistantsBtn.classList.toggle("active", !isSessions);
+    panelSessions.classList.toggle("hidden", !isSessions);
+    panelAssistants.classList.toggle("hidden", isSessions);
+
+    // Render workspace sessions
+    workspaceListEl.innerHTML = "";
+    const wsSessions = getWorkspaceSessions();
+    for (const s of wsSessions) {
+      const invokedBot = s.invokeBotId ? getBot(s.invokeBotId) : null;
       const el = document.createElement("div");
-      el.className = `room-item${room.id === state.activeRoomId ? " active" : ""}`;
+      el.className = `room-item session-item${s.id === state.activeSessionId ? " active" : ""}`;
       el.innerHTML = `
-        <div class="room-item-avatar">${escapeHtml(room.avatar)}</div>
+        <div class="room-item-avatar">${invokedBot ? escapeHtml(invokedBot.avatar) : "💬"}</div>
         <div class="room-item-info">
-          <div class="room-item-name">${escapeHtml(room.name)}</div>
-          <div class="room-item-sub">${escapeHtml(room.subtitle || "")}</div>
+          <div class="room-item-name">${escapeHtml(s.title)}</div>
+          <div class="room-item-sub">
+            ${invokedBot ? `<span class="inline-bot-tag">调用 ${escapeHtml(invokedBot.name)}</span> · ` : ""}${formatShortDate(s.updatedAt)}
+          </div>
+        </div>
+        <div class="item-actions">
+          <button type="button" class="item-act-btn btn-rename" title="重命名">✎</button>
+          <button type="button" class="item-act-btn btn-del" title="删除">×</button>
         </div>
       `;
       el.onclick = () => {
-        state.activeRoomId = room.id;
-        localStorage.setItem(ROOM_KEY, room.id);
-        renderRooms();
-        renderHeader();
-        renderQuickMentions();
-        renderMessages();
+        selectSession(s.id, { syncTab: true });
         closeSidebar();
       };
-      roomListEl.appendChild(el);
+      el.querySelector(".btn-rename").onclick = (e) => {
+        e.stopPropagation();
+        promptRenameSession(s);
+      };
+      el.querySelector(".btn-del").onclick = (e) => {
+        e.stopPropagation();
+        confirmDeleteSession(s);
+      };
+      workspaceListEl.appendChild(el);
+    }
+
+    // Render assistants list
+    assistantListEl.innerHTML = "";
+    const curSess = getActiveSession();
+    for (const bot of state.bots) {
+      const count = getAssistantSessions(bot.id).length;
+      const isActive = curSess?.kind === "assistant" && curSess.botId === bot.id;
+      const el = document.createElement("div");
+      el.className = `room-item${isActive ? " active" : ""}`;
+      el.innerHTML = `
+        <div class="room-item-avatar">${escapeHtml(bot.avatar)}</div>
+        <div class="room-item-info">
+          <div class="room-item-name">${escapeHtml(bot.name)}</div>
+          <div class="room-item-sub">${escapeHtml(bot.role || "私人助理")}</div>
+        </div>
+        <span class="count-pill" title="${count} 个专属会话">${count}</span>
+      `;
+      el.onclick = () => {
+        state.activeAssistantId = bot.id;
+        localStorage.setItem(BOT_KEY, bot.id);
+        const list = getAssistantSessions(bot.id);
+        const remembered = state.lastSessionByBot[bot.id];
+        const target = (remembered && getSession(remembered)) || list[0];
+        if (target) {
+          selectSession(target.id, { syncTab: true });
+        } else if (state.connected) {
+          state.ws.send(JSON.stringify({ type: "create_session", kind: "assistant", botId: bot.id }));
+        }
+        closeSidebar();
+      };
+      assistantListEl.appendChild(el);
+    }
+  }
+
+  function renderAssistantTabsBar() {
+    const sess = getActiveSession();
+    if (!sess || sess.kind !== "assistant") {
+      assistantTabsBar.classList.add("hidden");
+      assistantTabsScroll.innerHTML = "";
+      return;
+    }
+
+    assistantTabsBar.classList.remove("hidden");
+    assistantTabsScroll.innerHTML = "";
+    const list = getAssistantSessions(sess.botId);
+
+    for (const s of list) {
+      const tab = document.createElement("div");
+      tab.className = `as-tab${s.id === sess.id ? " active" : ""}`;
+      tab.innerHTML = `
+        <span class="as-tab-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+        <button type="button" class="as-tab-btn btn-rename" title="重命名">✎</button>
+        <button type="button" class="as-tab-btn btn-del" title="删除">×</button>
+      `;
+      tab.onclick = () => {
+        if (s.id !== state.activeSessionId) {
+          selectSession(s.id, { syncTab: false });
+        }
+      };
+      tab.ondblclick = (e) => {
+        e.stopPropagation();
+        promptRenameSession(s);
+      };
+      tab.querySelector(".btn-rename").onclick = (e) => {
+        e.stopPropagation();
+        promptRenameSession(s);
+      };
+      tab.querySelector(".btn-del").onclick = (e) => {
+        e.stopPropagation();
+        confirmDeleteSession(s);
+      };
+      assistantTabsScroll.appendChild(tab);
+    }
+  }
+
+  function renderInvokeBar() {
+    const sess = getActiveSession();
+    if (!sess || sess.kind !== "workspace") {
+      invokeBar.classList.add("hidden");
+      invokeChipsEl.innerHTML = "";
+      return;
+    }
+
+    invokeBar.classList.remove("hidden");
+    invokeChipsEl.innerHTML = "";
+
+    const options = [
+      { id: null, label: "💻 不调用助理" },
+      ...state.bots.map((b) => ({ id: b.id, label: `${b.avatar} ${b.name}` })),
+    ];
+
+    for (const opt of options) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const isSelected = (sess.invokeBotId || null) === opt.id;
+      chip.className = `chip${isSelected ? " active" : ""}`;
+      chip.textContent = opt.label;
+      chip.onclick = () => {
+        if (!state.connected) return;
+        sess.invokeBotId = opt.id;
+        state.ws.send(JSON.stringify({
+          type: "set_session_invoke_bot",
+          sessionId: sess.id,
+          botId: opt.id,
+        }));
+        renderInvokeBar();
+        renderHeader();
+        renderSidebar();
+        inputEl.focus();
+      };
+      invokeChipsEl.appendChild(chip);
+    }
+  }
+
+  function renderHeader() {
+    const sess = getActiveSession();
+    if (!sess) return;
+
+    if (sess.kind === "assistant") {
+      const bot = getBot(sess.botId);
+      roomAvatarEl.textContent = bot?.avatar || "🤖";
+      roomTitleEl.textContent = bot ? `${bot.name} · ${sess.title}` : sess.title;
+      roomSubtitleEl.textContent = bot?.role || "助理专属会话";
+      inputEl.placeholder = `发消息给 ${bot?.name || "助理"}…`;
+    } else {
+      const invokedBot = sess.invokeBotId ? getBot(sess.invokeBotId) : null;
+      roomAvatarEl.textContent = invokedBot ? invokedBot.avatar : "💻";
+      roomTitleEl.textContent = sess.title;
+      roomSubtitleEl.textContent = invokedBot
+        ? `工作台会话 · 当前调用 ${invokedBot.name} 能力（不归档至助理）`
+        : "工作台独立会话 · 原生模式";
+      inputEl.placeholder = invokedBot
+        ? `在当前工作台会话中调用 ${invokedBot.name} 能力…`
+        : "在工作台输入消息…";
     }
   }
 
@@ -242,7 +554,6 @@
       nodeSelect.value = "";
     }
 
-    // Merge live nodes and cloud-authorized devices (so offline authorized devices can still be revoked!)
     const merged = [];
     const seenNodeIds = new Set();
     for (const d of state.devices || []) {
@@ -322,38 +633,6 @@
     }
   }
 
-  function renderHeader() {
-    const room = state.rooms.find((r) => r.id === state.activeRoomId) || state.rooms[0];
-    if (!room) return;
-    roomAvatarEl.textContent = room.avatar;
-    roomTitleEl.textContent = room.name;
-    roomSubtitleEl.textContent = room.subtitle || "";
-    inputEl.placeholder =
-      room.type === "group"
-        ? "发消息到指挥部（默认伊迪丝接手，或点下方 @马斯克）"
-        : `发消息给 ${room.name}…`;
-  }
-
-  function renderQuickMentions() {
-    const room = state.rooms.find((r) => r.id === state.activeRoomId);
-    quickMentionsEl.innerHTML = "";
-    if (!room || room.type !== "group") return;
-    for (const bot of state.bots) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "chip";
-      chip.textContent = `${bot.avatar} @${bot.name}`;
-      chip.onclick = () => {
-        const prefix = `@${bot.name} `;
-        if (!inputEl.value.startsWith(prefix)) {
-          inputEl.value = prefix + inputEl.value;
-        }
-        inputEl.focus();
-      };
-      quickMentionsEl.appendChild(chip);
-    }
-  }
-
   function createMessageEl(msg) {
     const row = document.createElement("div");
     row.className = `msg-row ${msg.role}`;
@@ -378,16 +657,17 @@
       : `<div class="status-pill hidden" data-role="status"></div>`;
 
     const tagParts = [];
+    if (msg.invokedAssistant && msg.botName) tagParts.push(`调用能力`);
     if (msg.nodeName) tagParts.push(msg.nodeName);
     if (msg.syncedCount > 0) tagParts.push(`🔄 接力${msg.syncedCount}条`);
     if (msg.durationSec) tagParts.push(`${msg.durationSec.toFixed(1)}s`);
 
     row.innerHTML = `
-      <div class="msg-avatar">${escapeHtml(msg.botAvatar || "✨")}</div>
+      <div class="msg-avatar">${escapeHtml(msg.botAvatar || "💻")}</div>
       <div class="msg-body">
         <div class="msg-head">
-          <span class="msg-name">${escapeHtml(msg.botName || "伊迪丝")}</span>
-          ${tagParts.map((t) => `<span class="msg-tag">${escapeHtml(t)}</span>`).join("")}
+          <span class="msg-name">${escapeHtml(msg.botName || "工作台")}</span>
+          ${tagParts.map((t) => `<span class="msg-tag${t === "调用能力" ? " invoke-tag" : ""}">${escapeHtml(t)}</span>`).join("")}
           <span>${formatTime(msg.createdAt)}</span>
         </div>
         <div class="bubble">
@@ -400,7 +680,7 @@
   }
 
   function updateComposerBusy() {
-    const msgs = state.history[state.activeRoomId] || [];
+    const msgs = state.history[state.activeSessionId] || [];
     const running = [...msgs].reverse().find((m) => m.streaming && m.taskId);
     state.activeTaskId = running ? running.taskId : null;
     if (state.activeTaskId) {
@@ -411,17 +691,27 @@
   }
 
   function renderMessages() {
-    const msgs = state.history[state.activeRoomId] || [];
+    const sess = getActiveSession();
+    const msgs = (sess && state.history[sess.id]) || [];
     messagesEl.innerHTML = "";
     if (!msgs.length) {
-      const room = state.rooms.find((r) => r.id === state.activeRoomId);
       const div = document.createElement("div");
       div.className = "empty-welcome";
-      div.innerHTML = `
-        <div class="big-emoji">${escapeHtml(room?.avatar || "✨")}</div>
-        <div><strong>${escapeHtml(room?.name || "TalkTalk")}</strong> 已就位</div>
-        <div>发句话试试，只要有网就能直连你的掌机或 Mac 执行 Antigravity 全部能力。</div>
-      `;
+      if (sess?.kind === "assistant") {
+        const bot = getBot(sess.botId);
+        div.innerHTML = `
+          <div class="big-emoji">${escapeHtml(bot?.avatar || "🤖")}</div>
+          <div><strong>${escapeHtml(bot?.name || "助理")}</strong> · ${escapeHtml(sess.title)}</div>
+          <div>${escapeHtml(bot?.bio || "随时以 TA 的记忆和决策能力为你处理事务。")}</div>
+        `;
+      } else {
+        const invokedBot = sess?.invokeBotId ? getBot(sess.invokeBotId) : null;
+        div.innerHTML = `
+          <div class="big-emoji">${invokedBot ? escapeHtml(invokedBot.avatar) : "💻"}</div>
+          <div><strong>${escapeHtml(sess?.title || "工作台会话")}</strong> 已就位</div>
+          <div>可在下方随时选择「不调用助理」或临时调用任意助理能力，且不会归档到助理名下。</div>
+        `;
+      }
       messagesEl.appendChild(div);
     } else {
       for (const m of msgs) {
@@ -432,8 +722,16 @@
     updateComposerBusy();
   }
 
-  function findMsgInHistory(roomId, messageId) {
-    const arr = state.history[roomId];
+  function renderAllView() {
+    renderSidebar();
+    renderHeader();
+    renderAssistantTabsBar();
+    renderInvokeBar();
+    renderMessages();
+  }
+
+  function findMsgInHistory(sessionId, messageId) {
+    const arr = state.history[sessionId];
     if (!arr) return null;
     return arr.find((m) => m.id === messageId) || null;
   }
@@ -477,22 +775,48 @@
           userBadgeEl.textContent = `👤 ${state.user.username}`;
         }
         state.bots = msg.bots || [];
-        state.rooms = msg.rooms || [];
+        state.sessions = msg.sessions || [];
         state.models = msg.models || [];
         state.nodes = msg.nodes || [];
         state.devices = msg.devices || [];
         state.pendingPairings = msg.pendingPairings || [];
         state.history = msg.history || {};
-        if (!state.rooms.some((r) => r.id === state.activeRoomId) && state.rooms[0]) {
-          state.activeRoomId = state.rooms[0].id;
-        }
-        renderRooms();
+        ensureValidSelection();
         renderPendingPairings();
         renderNodes();
         renderModels();
+        renderAllView();
+        return;
+      }
+
+      if (msg.type === "sessions_update") {
+        state.sessions = msg.sessions || [];
+        ensureValidSelection();
+        renderSidebar();
         renderHeader();
-        renderQuickMentions();
-        renderMessages();
+        renderAssistantTabsBar();
+        renderInvokeBar();
+        return;
+      }
+
+      if (msg.type === "session_created" && msg.session) {
+        if (!state.sessions.some((s) => s.id === msg.session.id)) {
+          state.sessions.unshift(msg.session);
+        }
+        selectSession(msg.session.id, { syncTab: true });
+        closeSidebar();
+        inputEl.focus();
+        return;
+      }
+
+      if (msg.type === "session_deleted" && msg.sessionId) {
+        delete state.history[msg.sessionId];
+        state.sessions = state.sessions.filter((s) => s.id !== msg.sessionId);
+        if (state.activeSessionId === msg.sessionId) {
+          state.activeSessionId = "";
+          ensureValidSelection();
+          renderAllView();
+        }
         return;
       }
 
@@ -512,9 +836,10 @@
 
       if (msg.type === "message_new") {
         const m = msg.message;
-        if (!state.history[m.roomId]) state.history[m.roomId] = [];
-        state.history[m.roomId].push(m);
-        if (m.roomId === state.activeRoomId) {
+        const sid = m.sessionId || m.roomId;
+        if (!state.history[sid]) state.history[sid] = [];
+        state.history[sid].push(m);
+        if (sid === state.activeSessionId) {
           if (messagesEl.querySelector(".empty-welcome")) messagesEl.innerHTML = "";
           messagesEl.appendChild(createMessageEl(m));
           messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -524,9 +849,10 @@
       }
 
       if (msg.type === "message_status") {
-        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        const sid = msg.sessionId || msg.roomId;
+        const m = findMsgInHistory(sid, msg.messageId);
         if (m) m.statusText = msg.statusText;
-        if (msg.roomId === state.activeRoomId) {
+        if (sid === state.activeSessionId) {
           const row = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
           const st = row?.querySelector('[data-role="status"]');
           if (st) {
@@ -542,12 +868,13 @@
       }
 
       if (msg.type === "message_delta") {
-        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        const sid = msg.sessionId || msg.roomId;
+        const m = findMsgInHistory(sid, msg.messageId);
         if (m) {
           m.text = (m.text || "") + (msg.delta || "");
           if (msg.statusText !== undefined) m.statusText = msg.statusText;
         }
-        if (msg.roomId === state.activeRoomId) {
+        if (sid === state.activeSessionId) {
           const row = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
           const content = row?.querySelector('[data-role="content"]');
           if (content && m) content.innerHTML = renderMarkdown(m.text);
@@ -559,7 +886,8 @@
       }
 
       if (msg.type === "message_done") {
-        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        const sid = msg.sessionId || msg.roomId;
+        const m = findMsgInHistory(sid, msg.messageId);
         if (m) {
           m.text = msg.text;
           m.streaming = false;
@@ -567,7 +895,7 @@
           m.durationSec = msg.durationSec;
           m.error = msg.error;
         }
-        if (msg.roomId === state.activeRoomId) {
+        if (sid === state.activeSessionId) {
           const oldRow = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
           if (oldRow && m) oldRow.replaceWith(createMessageEl(m));
           messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -576,9 +904,10 @@
         return;
       }
 
-      if (msg.type === "room_reset") {
-        state.history[msg.roomId] = [];
-        if (msg.roomId === state.activeRoomId) renderMessages();
+      if (msg.type === "session_reset" || msg.type === "room_reset") {
+        const sid = msg.sessionId || msg.roomId;
+        state.history[sid] = [];
+        if (sid === state.activeSessionId) renderMessages();
       }
     };
 
@@ -648,17 +977,42 @@
     }
   });
 
+  tabSessionsBtn.addEventListener("click", () => switchSidebarTab("sessions"));
+  tabAssistantsBtn.addEventListener("click", () => switchSidebarTab("assistants"));
+
+  newWorkspaceBtn.addEventListener("click", () => {
+    if (!state.connected) return;
+    state.ws.send(JSON.stringify({ type: "create_session", kind: "workspace" }));
+  });
+
+  newAssistantSessionBtn.addEventListener("click", () => {
+    const sess = getActiveSession();
+    const botId = sess?.kind === "assistant" ? sess.botId : state.activeAssistantId;
+    if (!botId || !state.connected) return;
+    state.ws.send(JSON.stringify({ type: "create_session", kind: "assistant", botId }));
+  });
+
+  renameSessionBtn.addEventListener("click", () => {
+    const sess = getActiveSession();
+    if (sess) promptRenameSession(sess);
+  });
+
   composerForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const text = inputEl.value.trim();
-    if (!text || !state.connected) return;
-    state.ws.send(JSON.stringify({
+    const sess = getActiveSession();
+    if (!text || !sess || !state.connected) return;
+    const payload = {
       type: "send_message",
-      roomId: state.activeRoomId,
+      sessionId: sess.id,
       nodeId: state.selectedNodeId || null,
       model: state.selectedModel,
       text,
-    }));
+    };
+    if (sess.kind === "workspace") {
+      payload.invokeBotId = sess.invokeBotId || null;
+    }
+    state.ws.send(JSON.stringify(payload));
     inputEl.value = "";
     inputEl.style.height = "auto";
   });
@@ -693,9 +1047,10 @@
   });
 
   $("reset-btn").addEventListener("click", () => {
-    if (!state.connected) return;
-    if (!confirm("清空当前频道记录并开启全新对话？")) return;
-    state.ws.send(JSON.stringify({ type: "reset_room", roomId: state.activeRoomId }));
+    const sess = getActiveSession();
+    if (!sess || !state.connected) return;
+    if (!confirm(`清空当前会话「${sess.title}」的聊天记录并重新开始？`)) return;
+    state.ws.send(JSON.stringify({ type: "reset_session", sessionId: sess.id }));
   });
 
   $("menu-btn").addEventListener("click", openSidebar);

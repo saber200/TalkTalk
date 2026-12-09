@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="TalkTalk" />
   <meta name="theme-color" content="#0e1017" />
-  <title>TalkTalk · 私人大师助理团</title>
+  <title>TalkTalk · 私人工作台与助理团</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -16,12 +16,12 @@
     <div class="auth-card">
       <div class="auth-logo">✨</div>
       <h1 id="auth-title">TalkTalk</h1>
-      <p id="auth-sub" class="auth-sub">伊迪丝总指挥 · 大师私人助理团</p>
+      <p id="auth-sub" class="auth-sub">私人工作台 · 大师助理团</p>
       <form id="auth-form">
         <input id="username-input" name="username" type="text" placeholder="用户名" autocomplete="username" required />
         <input id="password-input" name="password" type="password" placeholder="密码" autocomplete="current-password" required />
         <input id="password2-input" name="password2" type="password" placeholder="再次确认密码" autocomplete="new-password" class="hidden" />
-        <button type="submit" id="auth-btn">登录指挥部</button>
+        <button type="submit" id="auth-btn">登录工作台</button>
       </form>
       <div id="auth-error" class="auth-error"></div>
     </div>
@@ -38,8 +38,22 @@
         <button id="sidebar-close" class="icon-btn mobile-only" title="关闭侧栏">✕</button>
       </div>
 
-      <div class="section-label">频道与助理</div>
-      <div id="room-list" class="room-list"></div>
+      <!-- Dual Tab: Workspace Sessions vs Assistants -->
+      <div class="sidebar-tabs" role="tablist">
+        <button type="button" id="tab-sessions" class="sidebar-tab active" data-tab="sessions">💬 会话</button>
+        <button type="button" id="tab-assistants" class="sidebar-tab" data-tab="assistants">🧑‍🚀 助理</button>
+      </div>
+
+      <!-- Workspace Sessions Panel -->
+      <div id="panel-sessions" class="sidebar-panel">
+        <button type="button" id="new-workspace-btn" class="new-session-btn">＋ 新建工作台会话</button>
+        <div id="workspace-list" class="room-list scrollable-list"></div>
+      </div>
+
+      <!-- Assistants Panel -->
+      <div id="panel-assistants" class="sidebar-panel hidden">
+        <div id="assistant-list" class="room-list scrollable-list"></div>
+      </div>
 
       <div id="pending-section" class="hidden">
         <div class="section-label pending-label">待审批接入 <span id="pending-count" class="badge-pill">0</span></div>
@@ -63,10 +77,13 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="menu-btn" class="icon-btn mobile-only" title="打开侧栏">☰<span id="menu-badge" class="menu-badge hidden"></span></button>
-          <span id="room-avatar" class="room-avatar">🏛️</span>
+          <span id="room-avatar" class="room-avatar">💻</span>
           <div class="room-meta">
-            <div id="room-title" class="room-title">指挥部</div>
-            <div id="room-subtitle" class="room-subtitle">伊迪丝总指挥 · 马斯克待命</div>
+            <div class="room-title-row">
+              <div id="room-title" class="room-title">新对话</div>
+              <button type="button" id="rename-session-btn" class="tiny-icon-btn" title="重命名当前会话">✎</button>
+            </div>
+            <div id="room-subtitle" class="room-subtitle">工作台独立会话</div>
           </div>
         </div>
         <div class="topbar-right">
@@ -74,16 +91,26 @@
             <option value="">自动选择机器</option>
           </select>
           <select id="model-select" class="pill-select" title="选择模型"></select>
-          <button id="reset-btn" class="icon-btn" title="开启新对话">↻</button>
+          <button id="reset-btn" class="icon-btn" title="清空当前会话记录">↻</button>
         </div>
       </header>
+
+      <!-- Assistant Sub-Session Tabs Bar (shown only when viewing an Assistant) -->
+      <div id="assistant-tabs-bar" class="assistant-tabs-bar hidden">
+        <div id="assistant-tabs-scroll" class="assistant-tabs-scroll"></div>
+        <button type="button" id="new-assistant-session-btn" class="assistant-tab-add" title="为当前助理开启新对话">＋</button>
+      </div>
 
       <section id="messages" class="messages"></section>
 
       <footer class="composer-wrap">
-        <div id="quick-mentions" class="quick-mentions"></div>
+        <!-- Workspace Assistant Invocation Bar (shown only in Workspace Session mode) -->
+        <div id="invoke-bar" class="invoke-bar hidden">
+          <span class="invoke-label">调用助理能力：</span>
+          <div id="invoke-chips" class="invoke-chips"></div>
+        </div>
         <form id="composer" class="composer">
-          <textarea id="input" rows="1" placeholder="发消息给伊迪丝…（群里可 @马斯克）"></textarea>
+          <textarea id="input" rows="1" placeholder="输入消息…"></textarea>
           <button type="button" id="stop-btn" class="stop-btn hidden" title="停止生成">■</button>
           <button type="submit" id="send-btn" class="send-btn" title="发送">↑</button>
         </form>

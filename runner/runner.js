@@ -211,23 +211,55 @@ function formatMissedMessages(missedMessages, totalMissedCount) {
   return `${header}\n${lines.join("\n")}`;
 }
 
-function buildPrompt({ bot, roomType, userText, senderLabel, missedMessages, totalMissedCount, hasExistingConversation }) {
+function readBotSkill(bot) {
+  if (!bot?.skillPath) return "";
+  const resolved = expandHome(bot.skillPath);
+  if (resolved && fs.existsSync(resolved)) {
+    try {
+      const skillContent = fs.readFileSync(resolved, "utf8").slice(0, 10000);
+      return `[专属思维技能文件: ${path.basename(path.dirname(resolved))}]\n${skillContent}`;
+    } catch {}
+  }
+  return "";
+}
+
+function buildPrompt({
+  bot,
+  sessionKind,
+  userText,
+  senderLabel,
+  missedMessages,
+  totalMissedCount,
+  hasExistingConversation,
+  lastInvokedBotId,
+}) {
   const parts = [];
+  const isWorkspace = sessionKind === "workspace";
 
   if (!hasExistingConversation) {
-    if (bot?.systemPrompt) {
-      parts.push(`[角色设定]\n${bot.systemPrompt}`);
+    if (!isWorkspace && bot) {
+      if (bot.systemPrompt) parts.push(`[角色设定]\n${bot.systemPrompt}`);
+      const skillBlock = readBotSkill(bot);
+      if (skillBlock) parts.push(skillBlock);
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「${bot.name}」专属1对1对话。`);
+    } else {
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「工作台独立会话」。`);
     }
-    if (bot?.skillPath) {
-      const resolved = expandHome(bot.skillPath);
-      if (resolved && fs.existsSync(resolved)) {
-        try {
-          const skillContent = fs.readFileSync(resolved, "utf8").slice(0, 10000);
-          parts.push(`[专属思维技能文件: ${path.basename(path.dirname(resolved))}]\n${skillContent}`);
-        } catch {}
+  }
+
+  // Workspace mode: dynamic per-turn assistant capability invocation (without archiving under assistant)
+  if (isWorkspace) {
+    if (bot) {
+      if (!hasExistingConversation || lastInvokedBotId !== bot.id) {
+        const blocks = [`[本轮调用助理能力：${bot.name}] 请以 ${bot.name} 的记忆、思维框架与决策能力协助老板处理当前工作台事务，并充分衔接本会话已有上下文。`];
+        if (bot.systemPrompt) blocks.push(bot.systemPrompt);
+        const skillBlock = readBotSkill(bot);
+        if (skillBlock) blocks.push(skillBlock);
+        parts.push(blocks.join("\n\n"));
       }
+    } else if (hasExistingConversation && lastInvokedBotId) {
+      parts.push(`[模式切换] 本轮已关闭助理能力调用，请切回纯工作台原生助手模式，不再套用特定助理人设，直接高效处理事务。`);
     }
-    parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 实时对话。当前频道：${roomType === "group" ? "指挥部群聊" : "1对1私聊"}。`);
   }
 
   const missedBlock = formatMissedMessages(missedMessages, totalMissedCount);
@@ -271,25 +303,30 @@ function syncCursorsToRelay() {
 }
 
 function runTask(msg) {
-  const { taskId, roomId, roomType, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount } = msg;
-  const bot = BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" };
-  const sessionKey = `${roomId}::${botId}`;
-  const entry = sessions[sessionKey] || { conversationId: null, lastSeenSeq: 0 };
+  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount } = msg;
+  const effectiveSessionId = sessionId || roomId;
+  const kind = sessionKind === "workspace" ? "workspace" : "assistant";
+  const bot = botId ? BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" } : null;
+  const sessionKey = providedKey || (kind === "workspace" ? `${effectiveSessionId}::workspace` : `${effectiveSessionId}::${botId || "assistant"}`);
+  const entry = sessions[sessionKey] || { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null };
   const existingConvId = entry.conversationId || null;
+  const lastInvokedBotId = entry.lastInvokedBotId || null;
+  const displayActor = bot ? bot.name : "工作台";
 
   const prompt = buildPrompt({
     bot,
-    roomType,
+    sessionKind: kind,
     userText,
     senderLabel: senderLabel || "老板",
     missedMessages,
     totalMissedCount,
     hasExistingConversation: Boolean(existingConvId),
+    lastInvokedBotId,
   });
 
   const args = [
     "--model",
-    model || bot.defaultModel || "gemini-4-neon-medium",
+    model || bot?.defaultModel || "gemini-4-neon-medium",
     "--output-format",
     "stream-json",
   ];
@@ -310,8 +347,8 @@ function runTask(msg) {
     taskId,
     statusText:
       syncCount > 0
-        ? `${NODE_NAME} 已接力 ${syncCount} 条上下文，正在唤醒 ${bot.name}...`
-        : `${NODE_NAME} 正在唤醒 ${bot.name}...`,
+        ? `${NODE_NAME} 已接力 ${syncCount} 条上下文，正在唤醒 ${displayActor}...`
+        : `${NODE_NAME} 正在唤醒 ${displayActor}...`,
   });
 
   const startTs = Date.now();
@@ -343,11 +380,14 @@ function runTask(msg) {
     doneSent = true;
     runningChildren.delete(taskId);
     if (typeof targetSeq === "number") {
-      if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
+      if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null };
       if (targetSeq > (sessions[sessionKey].lastSeenSeq || 0)) {
         sessions[sessionKey].lastSeenSeq = targetSeq;
-        saveSessions();
       }
+      if (kind === "workspace") {
+        sessions[sessionKey].lastInvokedBotId = bot ? bot.id : null;
+      }
+      saveSessions();
     }
     sendJson({
       type: "task_done",
@@ -380,7 +420,7 @@ function runTask(msg) {
 
     if (ev.event === "init" && ev.conversation_id) {
       saveConvId(ev.conversation_id);
-      sendJson({ type: "task_status", taskId, statusText: `${bot.name} 思考中...` });
+      sendJson({ type: "task_status", taskId, statusText: `${displayActor} 思考中...` });
       return;
     }
 
@@ -587,7 +627,7 @@ async function connectRelay() {
 
     if (msg.type === "run_task") {
       const missed = Array.isArray(msg.missedMessages) ? msg.missedMessages.length : 0;
-      console.log(`[runner] task ${msg.taskId.slice(0, 8)} -> room=${msg.roomId} bot=${msg.botId} missed=${missed} model=${msg.model}`);
+      console.log(`[runner] task ${msg.taskId.slice(0, 8)} -> session=${msg.sessionId || msg.roomId} kind=${msg.sessionKind || "assistant"} bot=${msg.botId || "none"} missed=${missed} model=${msg.model}`);
       runTask(msg);
       return;
     }
@@ -601,17 +641,18 @@ async function connectRelay() {
       return;
     }
 
-    if (msg.type === "reset_room") {
+    if (msg.type === "reset_room" || msg.type === "reset_session") {
+      const targetId = msg.sessionId || msg.roomId;
       let changed = false;
       for (const key of Object.keys(sessions)) {
-        if (key.startsWith(`${msg.roomId}::`)) {
+        if (key.startsWith(`${targetId}::`)) {
           delete sessions[key];
           changed = true;
         }
       }
       if (changed) saveSessions();
       syncCursorsToRelay();
-      console.log(`[runner] reset local sessions for room=${msg.roomId}`);
+      console.log(`[runner] reset local sessions for session=${targetId}`);
     }
   });
 
