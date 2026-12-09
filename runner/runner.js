@@ -55,7 +55,10 @@ function resolveAgyBin() {
 }
 
 const AGY_BIN = resolveAgyBin();
-const AGY_MODE = process.env.TALKTALK_AGY_MODE || "auto";
+const AGY_MODE = (process.env.TALKTALK_AGY_MODE || "").trim();
+const AGY_SKIP_PERMISSIONS = !/^(0|false|no)$/i.test(
+  String(process.env.TALKTALK_SKIP_PERMISSIONS ?? "1").trim()
+);
 const AGY_CWD = process.env.TALKTALK_CWD || os.homedir();
 
 function deriveRelayHttpBase(wsUrlStr) {
@@ -287,11 +290,15 @@ function runTask(msg) {
   const args = [
     "--model",
     model || bot.defaultModel || "gemini-4-neon-medium",
-    "--mode",
-    AGY_MODE,
     "--output-format",
     "stream-json",
   ];
+  if (AGY_MODE) {
+    args.push("--mode", AGY_MODE);
+  }
+  if (AGY_SKIP_PERMISSIONS) {
+    args.push("--dangerously-skip-permissions");
+  }
   if (existingConvId) {
     args.push("--conversation", existingConvId);
   }
@@ -386,7 +393,7 @@ function runTask(msg) {
           sendJson({ type: "task_delta", taskId, delta: su.text_delta, statusText: "" });
         }
       } else if (su.step_type && su.step_type !== "user_input") {
-        const label = describeStepType(su.step_type);
+        const label = describeStepType(su.tool_name || su.step_type);
         if (label) sendJson({ type: "task_status", taskId, statusText: label });
       }
       return;
@@ -398,6 +405,20 @@ function runTask(msg) {
       if (r.status && r.status !== "SUCCESS") {
         finishError(r.error || r.response || `agy status: ${r.status}`);
       } else {
+        const finalResp = (r.response || textAcc || "").trim();
+        if (!finalResp && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
+          const deniedList = r.denied_actions
+            .map((a) => a.display_name || a.action || "unknown")
+            .join(", ");
+          console.warn(`[runner] task ${taskId.slice(0, 8)} denied_actions: ${deniedList}`);
+          finishError(
+            `工具权限被 agy 拦截（${deniedList}），非交互模式无法弹窗审批。请确认 Runner 已开启 --dangerously-skip-permissions 或检查 settings.json 权限配置。`
+          );
+          return;
+        }
+        if (!finalResp && stderrBuf.trim()) {
+          console.warn(`[runner] task ${taskId.slice(0, 8)} empty response; stderr: ${stderrBuf.trim().slice(-500)}`);
+        }
         finishDone(r.response || textAcc, r.duration_seconds);
       }
     }
