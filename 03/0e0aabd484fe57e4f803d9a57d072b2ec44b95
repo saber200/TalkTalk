@@ -1,0 +1,20 @@
+relay/public/app.css
+  h_6b6f2372d0e692 83-85,96-98,308-316
+relay/public/app.js
+  h_6b6f2372d0e692 2,8-10,27-28,30-33,41,53-61,63,133-158,305,351,361,368-369,385-388,471,487-490,494,499-514,516-547,605-606,608-609,612
+relay/public/index.html
+  h_6b6f2372d0e692 14,18-19,21-24,50-51
+relay/server.js
+  h_6b6f2372d0e692 13-14,20-21,27-137,406-409,528-534,539-604,608-633,637,650,728-730,739,784
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "030e0aabd484fe57e4f803d9a57d072b2ec44b95",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
