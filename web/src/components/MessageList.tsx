@@ -43,6 +43,44 @@ const ASSISTANT_PROMPTS: Record<string, string[]> = {
   ],
 };
 
+function LiveStatusPill({
+  statusText,
+  startedAt,
+}: {
+  statusText: string;
+  startedAt?: number;
+}) {
+  const [elapsed, setElapsed] = useState(() =>
+    startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0
+  );
+
+  useEffect(() => {
+    const base = startedAt || Date.now();
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+
+  const timeLabel =
+    elapsed >= 60
+      ? `${Math.floor(elapsed / 60)}m${String(elapsed % 60).padStart(2, "0")}s`
+      : `${elapsed}s`;
+
+  return (
+    <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] text-[var(--text-secondary)] shadow-xs">
+      <span className="relative flex h-2 w-2">
+        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-violet-400 opacity-75" />
+        <span className="relative inline-flex h-2 w-2 rounded-full bg-violet-500" />
+      </span>
+      <span>{statusText}</span>
+      <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+        · {timeLabel}
+      </span>
+    </div>
+  );
+}
+
 function CopyMsgButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -310,14 +348,8 @@ export function MessageList({
                 </div>
 
                 {/* Layer 2 Process Status Pill */}
-                {msg.statusText && (
-                  <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] text-[var(--text-secondary)] shadow-xs">
-                    <span className="relative flex h-2 w-2">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-violet-400 opacity-75" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-violet-500" />
-                    </span>
-                    <span>{msg.statusText}</span>
-                  </div>
+                {msg.streaming && msg.statusText && (
+                  <LiveStatusPill statusText={msg.statusText} startedAt={msg.createdAt} />
                 )}
 
                 {/* Response Surface */}

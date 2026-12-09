@@ -862,6 +862,153 @@ function materializeCloudSkill(cloudSkill) {
   }
 }
 
+const AUTO_COMPACT_ASSISTANT_MB = 12;
+const AUTO_COMPACT_WORKSPACE_MB = 25;
+const AUTO_COMPACT_ASSISTANT_TURNS = 20;
+const AUTO_COMPACT_COOLDOWN_MS = 10 * 60 * 1000;
+
+const sessionTaskQueues = new Map(); // sessionKey -> { runningTaskId: string | null, queue: Array<msg> }
+const compactingConversations = new Set();
+
+function resolveTaskSessionKey(msg) {
+  const effectiveSessionId = msg.sessionId || msg.roomId;
+  const kind = msg.sessionKind === "workspace" ? "workspace" : "assistant";
+  return msg.sessionKey || (kind === "workspace" ? `${effectiveSessionId}::workspace` : `${effectiveSessionId}::${msg.botId || "assistant"}`);
+}
+
+function getDirSizeBytes(dirPath, depth = 0) {
+  if (!dirPath || depth > 4 || !fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  try {
+    for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const full = path.join(dirPath, ent.name);
+      if (ent.isFile()) {
+        try { total += fs.statSync(full).size || 0; } catch {}
+      } else if (ent.isDirectory()) {
+        total += getDirSizeBytes(full, depth + 1);
+      }
+    }
+  } catch {}
+  return total;
+}
+
+function getCliConversationSizeBytes(convId) {
+  if (!convId) return 0;
+  const cliRoot = path.join(os.homedir(), ".gemini", "antigravity-cli");
+  let total = getDirSizeBytes(path.join(cliRoot, "brain", convId));
+  const dbPath = path.join(cliRoot, "conversations", `${convId}.db`);
+  if (fs.existsSync(dbPath)) {
+    try { total += fs.statSync(dbPath).size || 0; } catch {}
+  }
+  return total;
+}
+
+function maybeAutoCompactSession(sessionKey, kind, actorName) {
+  const entry = sessions[sessionKey];
+  const convId = entry?.conversationId;
+  if (!convId || compactingConversations.has(convId)) return;
+  const qState = sessionTaskQueues.get(sessionKey);
+  if (qState && (qState.runningTaskId || qState.queue.length > 0)) return;
+
+  const lastCompactAt = Number(entry.lastCompactAt || 0);
+  if (Date.now() - lastCompactAt < AUTO_COMPACT_COOLDOWN_MS) return;
+
+  const sizeBytes = getCliConversationSizeBytes(convId);
+  const sizeMb = Number((sizeBytes / (1024 * 1024)).toFixed(1));
+  const turns = Number(entry.turnsSinceCompact || 0);
+  const sizeThreshold = kind === "assistant" ? AUTO_COMPACT_ASSISTANT_MB : AUTO_COMPACT_WORKSPACE_MB;
+  const shouldCompact =
+    sizeMb >= sizeThreshold || (kind === "assistant" && turns >= AUTO_COMPACT_ASSISTANT_TURNS);
+
+  if (!shouldCompact) return;
+
+  compactingConversations.add(convId);
+  console.log(`[runner] auto-compacting ${kind} conversation ${convId.slice(0, 8)} (${sizeMb}MB, ${turns} turns)...`);
+  const compactChild = spawn(AGY_BIN, ["conversations", "compact", "-y", convId], {
+    cwd: AGY_CWD,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false,
+  });
+
+  compactChild.on("close", (code) => {
+    compactingConversations.delete(convId);
+    if (code === 0 && sessions[sessionKey]) {
+      sessions[sessionKey].turnsSinceCompact = 0;
+      sessions[sessionKey].lastCompactAt = Date.now();
+      saveSessions();
+      const afterMb = Number((getCliConversationSizeBytes(convId) / (1024 * 1024)).toFixed(1));
+      console.log(`[runner] auto-compact succeeded for ${convId.slice(0, 8)}: ${sizeMb}MB -> ${afterMb}MB`);
+      sendJson({
+        type: "auto_compact_done",
+        sessionKey,
+        actorName: actorName || "助理",
+        beforeMb: sizeMb,
+        afterMb,
+      });
+    } else {
+      console.warn(`[runner] auto-compact exited with code ${code} for ${convId.slice(0, 8)}`);
+    }
+  });
+  compactChild.on("error", () => {
+    compactingConversations.delete(convId);
+  });
+}
+
+function enqueueSessionTask(msg) {
+  const sessionKey = resolveTaskSessionKey(msg);
+  let qState = sessionTaskQueues.get(sessionKey);
+  if (!qState) {
+    qState = { runningTaskId: null, queue: [] };
+    sessionTaskQueues.set(sessionKey, qState);
+  }
+  if (qState.runningTaskId) {
+    qState.queue.push(msg);
+    const ahead = qState.queue.length;
+    console.log(`[runner] queued task ${msg.taskId.slice(0, 8)} for ${sessionKey} (ahead=${ahead})`);
+    sendJson({
+      type: "task_status",
+      taskId: msg.taskId,
+      statusText: `排队中（前方 ${ahead} 条执行中，完成后自动接力）...`,
+    });
+    return;
+  }
+  qState.runningTaskId = msg.taskId;
+  runTask(msg);
+}
+
+function finishSessionSlot(sessionKey, taskId, kind, actorName) {
+  const qState = sessionTaskQueues.get(sessionKey);
+  if (qState && qState.runningTaskId === taskId) {
+    qState.runningTaskId = null;
+    if (qState.queue.length > 0) {
+      const nextMsg = qState.queue.shift();
+      qState.runningTaskId = nextMsg.taskId;
+      console.log(`[runner] draining next queued task ${nextMsg.taskId.slice(0, 8)} for ${sessionKey}`);
+      runTask(nextMsg);
+      return;
+    }
+  }
+  maybeAutoCompactSession(sessionKey, kind, actorName);
+}
+
+function cancelQueuedTask(taskId) {
+  for (const [, qState] of sessionTaskQueues.entries()) {
+    const idx = qState.queue.findIndex((m) => m.taskId === taskId);
+    if (idx >= 0) {
+      qState.queue.splice(idx, 1);
+      sendJson({
+        type: "task_done",
+        taskId,
+        text: "（已取消排队）",
+        durationSec: 0,
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
 function runTask(msg) {
   const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
   const effectiveSessionId = sessionId || roomId;
@@ -912,12 +1059,18 @@ function runTask(msg) {
     compactChild.on("error", (err) => {
       runningChildren.delete(taskId);
       sendJson({ type: "task_error", taskId, error: `压缩上下文失败：${err.message}` });
+      finishSessionSlot(sessionKey, taskId, kind, displayActor);
     });
     compactChild.on("close", (code) => {
       runningChildren.delete(taskId);
       const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
       const summary = (outBuf || errBuf || "").trim();
       if (code === 0) {
+        if (sessions[sessionKey]) {
+          sessions[sessionKey].turnsSinceCompact = 0;
+          sessions[sessionKey].lastCompactAt = Date.now();
+          saveSessions();
+        }
         sendJson({
           type: "task_done",
           taskId,
@@ -933,6 +1086,7 @@ function runTask(msg) {
           error: summary || `压缩失败（退出码 ${code}）`,
         });
       }
+      finishSessionSlot(sessionKey, taskId, kind, displayActor);
     });
     return;
   }
@@ -1020,22 +1174,26 @@ function runTask(msg) {
     if (doneSent) return;
     doneSent = true;
     runningChildren.delete(taskId);
+    if (!sessions[sessionKey]) {
+      sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null, turnsSinceCompact: 0, lastCompactAt: 0 };
+    }
+    sessions[sessionKey].turnsSinceCompact = Number(sessions[sessionKey].turnsSinceCompact || 0) + 1;
     if (typeof targetSeq === "number") {
-      if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null };
       if (targetSeq > (sessions[sessionKey].lastSeenSeq || 0)) {
         sessions[sessionKey].lastSeenSeq = targetSeq;
       }
       if (kind === "workspace") {
         sessions[sessionKey].lastInvokedBotId = bot ? bot.id : null;
       }
-      saveSessions();
     }
+    saveSessions();
     sendJson({
       type: "task_done",
       taskId,
       text: finalText || textAcc || "（无文本输出）",
       durationSec: durationSec || (Date.now() - startTs) / 1000,
     });
+    finishSessionSlot(sessionKey, taskId, kind, displayActor);
   };
 
   const finishError = (errText) => {
@@ -1047,6 +1205,7 @@ function runTask(msg) {
       taskId,
       error: errText,
     });
+    finishSessionSlot(sessionKey, taskId, kind, displayActor);
   };
 
   const handleLine = (line) => {
@@ -1529,11 +1688,15 @@ async function connectRelay() {
     if (msg.type === "run_task") {
       const missed = Array.isArray(msg.missedMessages) ? msg.missedMessages.length : 0;
       console.log(`[runner] task ${msg.taskId.slice(0, 8)} -> session=${msg.sessionId || msg.roomId} kind=${msg.sessionKind || "assistant"} bot=${msg.botId || "none"} missed=${missed} model=${msg.model}`);
-      runTask(msg);
+      enqueueSessionTask(msg);
       return;
     }
 
     if (msg.type === "cancel_task") {
+      if (cancelQueuedTask(msg.taskId)) {
+        console.log(`[runner] cancelled queued task ${msg.taskId.slice(0, 8)}`);
+        return;
+      }
       const child = runningChildren.get(msg.taskId);
       if (child) {
         console.log(`[runner] cancelling task ${msg.taskId.slice(0, 8)}`);

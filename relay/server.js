@@ -744,6 +744,26 @@ function loadHistory() {
 }
 
 const historyByRoom = loadHistory();
+// Clean up any stale streaming=true zombie bubbles left behind from previous crashes/restarts
+let cleanedZombies = 0;
+for (const [rId, arr] of Object.entries(historyByRoom)) {
+  if (!Array.isArray(arr)) continue;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const m = arr[i];
+    if (m && m.streaming) {
+      cleanedZombies += 1;
+      if (!String(m.text || "").trim()) {
+        arr.splice(i, 1);
+      } else {
+        m.streaming = false;
+        m.statusText = "";
+      }
+    }
+  }
+}
+if (cleanedZombies > 0) {
+  console.log(`[relay] cleaned ${cleanedZombies} stale streaming zombie bubble(s) on boot`);
+}
 // Ensure every session has monotonic seq numbers for cross-device incremental handoff
 const roomSeq = {};
 for (const [rId, arr] of Object.entries(historyByRoom)) {
@@ -1246,11 +1266,200 @@ function handleRunnerEvent(runner, msg) {
     return;
   }
 
+  if (msg.type === "auto_compact_done") {
+    broadcastClients({
+      type: "toast",
+      level: "info",
+      text: `✨ ${msg.actorName || "助理"} 已自动整理压缩长对话上下文（${msg.beforeMb}MB → ${msg.afterMb}MB），保持秒回状态`,
+    });
+    return;
+  }
+
   if (msg.type === "account_action_result") {
     broadcastClients({
       type: "toast",
       level: msg.ok ? "success" : "error",
       text: String(msg.message || (msg.ok ? "操作成功" : "操作失败")),
+    });
+    return;
+  }
+
+  if (msg.type === "ide_conversations_synced") {
+    if (msg.error) {
+      broadcastClients({
+        type: "toast",
+        level: "error",
+        text: `从 ${runner.nodeName} 同步 Antigravity 对话失败：${msg.error}`,
+      });
+      return;
+    }
+    const convs = Array.isArray(msg.conversations) ? msg.conversations : [];
+    let created = 0;
+    let updated = 0;
+    for (const conv of convs) {
+      if (!conv || !conv.ideConvId || !Array.isArray(conv.messages) || conv.messages.length === 0) continue;
+      const ideConvId = String(conv.ideConvId).trim();
+      const displayTitle = `${conv.pinned ? "📌 " : ""}${String(conv.title || ideConvId.slice(0, 8)).trim()}`.slice(0, 80);
+      let sess = sessionsList.find((s) => s.ideConvId === ideConvId && s.nodeId === runner.nodeId);
+      let isNew = false;
+      if (!sess) {
+        sess = createSessionObj({
+          kind: "workspace",
+          nodeId: runner.nodeId,
+          project: "Antigravity 桌面同步",
+          title: displayTitle,
+          customTitle: true,
+          updatedAt: Number(conv.updatedAt) || Date.now(),
+        });
+        sess.ideConvId = ideConvId;
+        sess.ideSyncedCount = 0;
+        sessionsList.push(sess);
+        created += 1;
+        isNew = true;
+      } else {
+        if (sess.title !== displayTitle) sess.title = displayTitle;
+        if (Number(conv.updatedAt) > (sess.updatedAt || 0)) {
+          sess.updatedAt = Number(conv.updatedAt);
+        }
+      }
+
+      const prevCount = Number(sess.ideSyncedCount || 0);
+      const msgs = conv.messages;
+      let addedAny = false;
+      if (msgs.length > prevCount) {
+        const slice = msgs.slice(prevCount);
+        for (let i = 0; i < slice.length; i++) {
+          const m = slice[i];
+          const idx = prevCount + i;
+          const isUser = m.role === "user";
+          appendMessage(sess.id, {
+            id: `ide_${ideConvId.slice(0, 8)}_${idx}`,
+            role: isUser ? "user" : "assistant",
+            botId: isUser ? null : "workspace",
+            botName: isUser ? null : "Antigravity 桌面端",
+            nodeName: runner.nodeName,
+            text: String(m.text || ""),
+            createdAt: Number(m.createdAt) || Date.now(),
+            streaming: false,
+            error: false,
+          });
+          addedAny = true;
+        }
+        sess.ideSyncedCount = msgs.length;
+        if (!isNew && addedAny) updated += 1;
+      }
+
+      if (isNew || addedAny) {
+        broadcastClients({
+          type: "session_history",
+          sessionId: sess.id,
+          roomId: sess.id,
+          messages: historyByRoom[sess.id] || [],
+        });
+      }
+    }
+
+    if (created > 0 || updated > 0) {
+      scheduleSaveSessions();
+      broadcastSessions();
+    }
+    broadcastClients({
+      type: "toast",
+      level: "success",
+      text:
+        convs.length === 0
+          ? `${runner.nodeName} 暂无未归档的 Antigravity 桌面对话`
+          : `已从 ${runner.nodeName} 同步 Antigravity 对话：新增 ${created} 条，更新 ${updated} 条（共 ${convs.length} 条未归档）`,
+    });
+    return;
+  }
+
+  if (msg.type === "ide_conversations_synced") {
+    if (msg.error) {
+      broadcastClients({
+        type: "toast",
+        level: "error",
+        text: `从 ${runner.nodeName} 同步 Antigravity 对话失败：${msg.error}`,
+      });
+      return;
+    }
+    const convs = Array.isArray(msg.conversations) ? msg.conversations : [];
+    let created = 0;
+    let updated = 0;
+    for (const conv of convs) {
+      if (!conv || !conv.ideConvId || !Array.isArray(conv.messages) || conv.messages.length === 0) continue;
+      const ideConvId = String(conv.ideConvId).trim();
+      const displayTitle = `${conv.pinned ? "📌 " : ""}${String(conv.title || ideConvId.slice(0, 8)).trim()}`.slice(0, 80);
+      let sess = sessionsList.find((s) => s.ideConvId === ideConvId && s.nodeId === runner.nodeId);
+      let isNew = false;
+      if (!sess) {
+        sess = createSessionObj({
+          kind: "workspace",
+          nodeId: runner.nodeId,
+          project: "Antigravity 桌面同步",
+          title: displayTitle,
+          customTitle: true,
+          updatedAt: Number(conv.updatedAt) || Date.now(),
+        });
+        sess.ideConvId = ideConvId;
+        sess.ideSyncedCount = 0;
+        sessionsList.push(sess);
+        created += 1;
+        isNew = true;
+      } else {
+        if (sess.title !== displayTitle) sess.title = displayTitle;
+        if (Number(conv.updatedAt) > (sess.updatedAt || 0)) {
+          sess.updatedAt = Number(conv.updatedAt);
+        }
+      }
+
+      const prevCount = Number(sess.ideSyncedCount || 0);
+      const msgs = conv.messages;
+      let addedAny = false;
+      if (msgs.length > prevCount) {
+        const slice = msgs.slice(prevCount);
+        for (let i = 0; i < slice.length; i++) {
+          const m = slice[i];
+          const idx = prevCount + i;
+          const isUser = m.role === "user";
+          appendMessage(sess.id, {
+            id: `ide_${ideConvId.slice(0, 8)}_${idx}`,
+            role: isUser ? "user" : "assistant",
+            botId: isUser ? null : "workspace",
+            botName: isUser ? null : "Antigravity 桌面端",
+            nodeName: runner.nodeName,
+            text: String(m.text || ""),
+            createdAt: Number(m.createdAt) || Date.now(),
+            streaming: false,
+            error: false,
+          });
+          addedAny = true;
+        }
+        sess.ideSyncedCount = msgs.length;
+        if (!isNew && addedAny) updated += 1;
+      }
+
+      if (isNew || addedAny) {
+        broadcastClients({
+          type: "session_history",
+          sessionId: sess.id,
+          roomId: sess.id,
+          messages: historyByRoom[sess.id] || [],
+        });
+      }
+    }
+
+    if (created > 0 || updated > 0) {
+      scheduleSaveSessions();
+      broadcastSessions();
+    }
+    broadcastClients({
+      type: "toast",
+      level: "success",
+      text:
+        convs.length === 0
+          ? `${runner.nodeName} 暂无未归档的 Antigravity 桌面对话`
+          : `已从 ${runner.nodeName} 同步 Antigravity 对话：新增 ${created} 条，更新 ${updated} 条（共 ${convs.length} 条未归档）`,
     });
     return;
   }
@@ -1450,6 +1659,52 @@ function handleClientEvent(ws, user, msg) {
       for (const r of runners.values()) {
         safeSend(r.ws, { type: "refresh_projects" });
       }
+    }
+    return;
+  }
+
+  if (msg.type === "sync_ide_conversations") {
+    const nodeId = String(msg.nodeId || "").trim();
+    const requestId = crypto.randomBytes(6).toString("hex");
+    if (nodeId) {
+      const target = runners.get(nodeId);
+      if (!target) {
+        safeSend(ws, { type: "toast", level: "error", text: "目标设备当前不在线，无法同步 Antigravity 对话" });
+        return;
+      }
+      safeSend(target.ws, { type: "sync_ide_conversations", requestId });
+      return;
+    }
+    let count = 0;
+    for (const r of runners.values()) {
+      safeSend(r.ws, { type: "sync_ide_conversations", requestId });
+      count += 1;
+    }
+    if (count === 0) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法同步" });
+    }
+    return;
+  }
+
+  if (msg.type === "sync_ide_conversations") {
+    const nodeId = String(msg.nodeId || "").trim();
+    const requestId = crypto.randomBytes(6).toString("hex");
+    if (nodeId) {
+      const target = runners.get(nodeId);
+      if (!target) {
+        safeSend(ws, { type: "toast", level: "error", text: "目标设备当前不在线，无法同步 Antigravity 对话" });
+        return;
+      }
+      safeSend(target.ws, { type: "sync_ide_conversations", requestId });
+      return;
+    }
+    let count = 0;
+    for (const r of runners.values()) {
+      safeSend(r.ws, { type: "sync_ide_conversations", requestId });
+      count += 1;
+    }
+    if (count === 0) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法同步" });
     }
     return;
   }
