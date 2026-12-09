@@ -1,5 +1,5 @@
 import { useState, type ComponentPropsWithoutRef } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 
@@ -74,6 +74,10 @@ export function MarkdownContent({
     <div className="muse-prose">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={(url) => {
+          if (/^file:\/\//i.test(url)) return url;
+          return defaultUrlTransform(url);
+        }}
         components={{
           code: CodeBlock,
           pre: ({ children }) => <>{children}</>,
