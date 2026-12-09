@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   Menu,
   Network,
   PanelLeftOpen,
@@ -170,7 +171,7 @@ export default function App() {
   const workspaceSessions = useMemo(
     () =>
       sessions
-        .filter((s) => s.kind === "workspace")
+        .filter((s) => s.kind === "workspace" && !s.archived)
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
     [sessions]
   );
@@ -222,6 +223,7 @@ export default function App() {
       .filter(
         (s) =>
           s.kind === "assistant" &&
+          !s.archived &&
           s.botId === activeSession.botId &&
           (s.nodeId || null) === targetNodeId
       )
@@ -793,6 +795,17 @@ export default function App() {
           setMoveProject(sess.project || "");
         }}
         onRenameSession={openRename}
+        onArchiveSession={(s, archived) => {
+          if (connected) {
+            sendWs({ type: "archive_session", sessionId: s.id, archived });
+            if (archived && activeSessionId === s.id) {
+              const fallback = sessions.find(
+                (x) => x.id !== s.id && !x.archived && x.kind === s.kind
+              );
+              if (fallback) selectSession(fallback, false);
+            }
+          }
+        }}
         onDeleteSession={(s) => setDeleteTarget(s)}
         mainView={mainView}
         onOpenMemoryNetwork={() => setMainView("memory")}
@@ -979,6 +992,25 @@ export default function App() {
                       >
                         <Pencil size={11} strokeWidth={1.8} />
                       </button>
+                      {assistantSessions.length > 1 && (
+                        <button
+                          type="button"
+                          title="归档会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (connected) {
+                              sendWs({ type: "archive_session", sessionId: s.id, archived: true });
+                              if (activeSessionId === s.id) {
+                                const next = assistantSessions.find((x) => x.id !== s.id);
+                                if (next) selectSession(next, false);
+                              }
+                            }
+                          }}
+                          className="hover:text-[var(--text-primary)]"
+                        >
+                          <Archive size={11} strokeWidth={1.8} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title="删除"

@@ -1847,6 +1847,21 @@ function handleClientEvent(ws, user, msg) {
     return;
   }
 
+  if (msg.type === "archive_session") {
+    const sess = findSession(msg.sessionId);
+    if (!sess) return;
+    sess.archived = Boolean(msg.archived);
+    sess.updatedAt = Date.now();
+    scheduleSaveSessions();
+    broadcastSessions();
+    safeSend(ws, {
+      type: "toast",
+      level: "info",
+      text: sess.archived ? `已归档「${sess.title}」` : `已恢复「${sess.title}」`,
+    });
+    return;
+  }
+
   if (msg.type === "delete_session") {
     const idx = sessionsList.findIndex((s) => s.id === msg.sessionId);
     if (idx < 0) return;

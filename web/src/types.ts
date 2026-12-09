@@ -64,6 +64,7 @@ export interface SessionInfo {
   projectPath?: string | null;
   title: string;
   customTitle?: boolean;
+  archived?: boolean;
   createdAt: number;
   updatedAt: number;
 }

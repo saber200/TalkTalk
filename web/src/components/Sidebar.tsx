@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -76,6 +78,7 @@ interface SidebarProps {
   onSyncIdeConversations: (nodeId?: string | null) => void;
   onOpenMoveSession: (sess: SessionInfo) => void;
   onRenameSession: (sess: SessionInfo) => void;
+  onArchiveSession: (sess: SessionInfo, archived: boolean) => void;
   onDeleteSession: (sess: SessionInfo) => void;
   mainView: MainViewMode;
   onOpenMemoryNetwork: () => void;
@@ -115,6 +118,7 @@ export function Sidebar({
   onSyncIdeConversations,
   onOpenMoveSession,
   onRenameSession,
+  onArchiveSession,
   onDeleteSession,
   mainView,
   onOpenMemoryNetwork,
@@ -128,6 +132,15 @@ export function Sidebar({
   const [collapsedDevices, setCollapsedDevices] = useState<Record<string, boolean>>({});
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedIdleProjects, setExpandedIdleProjects] = useState<Record<string, boolean>>({});
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+
+  const archivedSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => Boolean(s.archived))
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+    [sessions]
+  );
 
   useEffect(() => {
     if (!resizing) return;
@@ -628,6 +641,17 @@ export function Sidebar({
                                           </button>
                                           <button
                                             type="button"
+                                            title="归档（隐藏并保留历史）"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              onArchiveSession(s, true);
+                                            }}
+                                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                                          >
+                                            <Archive size={12} strokeWidth={1.75} />
+                                          </button>
+                                          <button
+                                            type="button"
                                             title="删除"
                                             onClick={(e) => {
                                               e.stopPropagation();
@@ -699,6 +723,81 @@ export function Sidebar({
                   </div>
                 );
               })}
+
+              {/* Archived Sessions Collapsible Section */}
+              {archivedSessions.length > 0 && (
+                <div className="border-t border-[var(--border-subtle)]/70 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setArchivedExpanded((v) => !v)}
+                    className="flex w-full items-center gap-1.5 rounded-[10px] px-2 py-1.5 text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)]/60 hover:text-[var(--text-primary)]"
+                  >
+                    {archivedExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <Archive size={12.5} strokeWidth={1.75} className="shrink-0" />
+                    <span className="truncate">已归档会话</span>
+                    <span className="ml-auto rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10.5px]">
+                      {archivedSessions.length}
+                    </span>
+                  </button>
+
+                  {archivedExpanded && (
+                    <div className="mt-1 space-y-0.5 pl-1.5">
+                      {archivedSessions.map((s) => {
+                        const isActive = s.id === activeSessionId;
+                        return (
+                          <div
+                            key={s.id}
+                            onClick={() => {
+                              onSelectSession(s.id);
+                              onClose();
+                            }}
+                            className={cn(
+                              "group relative flex cursor-pointer items-center gap-2 rounded-[12px] px-2.5 py-2 opacity-80 transition-all hover:opacity-100",
+                              isActive
+                                ? "bg-[var(--bg-surface)] opacity-100 shadow-xs ring-1 ring-[var(--border-subtle)]"
+                                : "hover:bg-[var(--bg-surface-hover)]/75"
+                            )}
+                          >
+                            <Archive size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[12.5px] text-[var(--text-secondary)]">
+                                {s.title}
+                              </div>
+                              <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                {formatShortDate(s.updatedAt)}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                              <button
+                                type="button"
+                                title="恢复取消归档"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onArchiveSession(s, false);
+                                }}
+                                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-emerald-600 dark:hover:text-emerald-400"
+                              >
+                                <ArchiveRestore size={12.5} strokeWidth={1.8} />
+                              </button>
+                              <button
+                                type="button"
+                                title="彻底删除"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteSession(s);
+                                }}
+                                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                              >
+                                <Trash2 size={12} strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             /* Assistants Tab: Grouped by Device */
