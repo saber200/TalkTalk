@@ -11,6 +11,7 @@ const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
+const PROJECTS_FILE = path.join(DATA_DIR, "projects.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
 const SECRET_FILE = path.join(DATA_DIR, "session_secret");
@@ -338,11 +339,15 @@ function loadBots() {
 const BOTS = loadBots();
 
 const MODELS = [
+  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
   { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
-  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+  { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)" },
   { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
   { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
 ];
 
 function loadHistory() {
@@ -382,18 +387,91 @@ function makeTitleFromText(text) {
   return firstLine.length > 18 ? firstLine.slice(0, 18) + "…" : firstLine;
 }
 
-function createSessionObj({ id, kind, botId = null, invokeBotId = null, title = "新对话", customTitle = false, createdAt = Date.now(), updatedAt = Date.now() }) {
+function createSessionObj({
+  id,
+  kind,
+  botId = null,
+  invokeBotId = null,
+  nodeId = null,
+  project = null,
+  projectPath = null,
+  title = "新对话",
+  customTitle = false,
+  createdAt = Date.now(),
+  updatedAt = Date.now(),
+}) {
   const prefix = kind === "assistant" ? `as_${botId || "bot"}` : "ws";
+  const cleanNodeId = nodeId ? String(nodeId).trim().slice(0, 64) : null;
+  const cleanProject = kind === "workspace" && project ? String(project).trim().slice(0, 64) : null;
+  const cleanProjectPath = kind === "workspace" && projectPath ? String(projectPath).trim().slice(0, 512) : null;
   return {
     id: id || `${prefix}_${crypto.randomBytes(5).toString("hex")}`,
     kind: kind === "assistant" ? "assistant" : "workspace",
     botId: kind === "assistant" ? botId : null,
     invokeBotId: kind === "workspace" ? invokeBotId || null : null,
+    nodeId: cleanNodeId,
+    project: cleanProject,
+    projectPath: cleanProjectPath,
     title: String(title || "新对话").trim().slice(0, 48) || "新对话",
     customTitle: Boolean(customTitle),
     createdAt,
     updatedAt,
   };
+}
+
+// ---- Per-Device Projects Store (scanned by Runner + manually added) ----
+function loadProjects() {
+  try {
+    if (fs.existsSync(PROJECTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROJECTS_FILE, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read projects:", err.message);
+  }
+  return {};
+}
+
+const projectsByNode = loadProjects();
+let projectsSaveTimer = null;
+
+function scheduleSaveProjects() {
+  if (projectsSaveTimer) return;
+  projectsSaveTimer = setTimeout(() => {
+    projectsSaveTimer = null;
+    try {
+      const tmp = PROJECTS_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(projectsByNode, null, 2));
+      fs.renameSync(tmp, PROJECTS_FILE);
+    } catch (err) {
+      console.warn("[relay] failed to save projects:", err.message);
+    }
+  }, 300);
+}
+
+function broadcastProjects() {
+  broadcastClients({ type: "projects_update", projects: projectsByNode });
+}
+
+function mergeScannedProjects(nodeId, scannedList) {
+  if (!nodeId || !Array.isArray(scannedList)) return;
+  const existing = Array.isArray(projectsByNode[nodeId]) ? projectsByNode[nodeId] : [];
+  const manualList = existing.filter((p) => p && p.manual);
+  const manualNames = new Set(manualList.map((p) => p.name));
+  const merged = [...manualList];
+  const seen = new Set(manualNames);
+  for (const item of scannedList) {
+    const name = String(item?.name || "").trim().slice(0, 64);
+    const p = String(item?.path || "").trim().slice(0, 512);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    merged.push({ name, path: p, manual: false });
+  }
+  projectsByNode[nodeId] = merged;
+  scheduleSaveProjects();
+  broadcastProjects();
 }
 
 let sessionsSaveTimer = null;
@@ -577,7 +655,8 @@ function pickRunner(preferredNodeId) {
 }
 
 function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板" }) {
-  const runner = pickRunner(nodeId);
+  const lockedNodeId = session.nodeId || null;
+  const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
   const effectiveBotId = session.kind === "assistant" ? session.botId : session.invokeBotId || null;
   const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
@@ -585,12 +664,16 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
 
   if (!runner) {
+    const lockedDev = lockedNodeId ? devices.find((d) => d.nodeId === lockedNodeId) : null;
+    const text = lockedNodeId
+      ? `该会话已绑定设备「${lockedDev?.nodeName || lockedNodeId}」，当前设备不在线。请启动该设备的 Runner，或在侧栏将此会话移动到其他在线设备。`
+      : "当前没有在线的执行机器（家里掌机或 Mac 都未连接）。请先在掌机或 Mac 启动 TalkTalk Runner。";
     const errMsg = appendMessage(sessionId, {
       id: crypto.randomUUID(),
       sessionId,
       roomId: sessionId,
       role: "system",
-      text: "当前没有在线的执行机器（家里掌机或 Mac 都未连接）。请先在掌机或 Mac 启动 TalkTalk Runner。",
+      text,
       createdAt: Date.now(),
     });
     broadcastClients({ type: "message_new", message: errMsg });
@@ -668,6 +751,8 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     sessionKey,
     botId: bot ? bot.id : null,
     model: botMsg.model,
+    project: session.project || null,
+    projectPath: session.projectPath || null,
     userText,
     senderLabel,
     targetSeq: botMsg.seq,
@@ -689,6 +774,11 @@ function handleRunnerEvent(runner, msg) {
         hasConv: Boolean(info?.hasConv),
       });
     }
+    return;
+  }
+
+  if (msg.type === "sync_projects" && Array.isArray(msg.projects)) {
+    mergeScannedProjects(runner.nodeId, msg.projects);
     return;
   }
 
@@ -798,11 +888,21 @@ function handleClientEvent(ws, user, msg) {
       kind === "workspace" && msg.invokeBotId && BOTS.some((b) => b.id === msg.invokeBotId)
         ? msg.invokeBotId
         : null;
+    const nodeId = msg.nodeId ? String(msg.nodeId).trim().slice(0, 64) : null;
+    const project = kind === "workspace" && msg.project ? String(msg.project).trim().slice(0, 64) : null;
+    let projectPath = kind === "workspace" && msg.projectPath ? String(msg.projectPath).trim().slice(0, 512) : null;
+    if (kind === "workspace" && nodeId && project && !projectPath) {
+      const found = (projectsByNode[nodeId] || []).find((p) => p.name === project);
+      if (found?.path) projectPath = found.path;
+    }
     const customTitle = Boolean(msg.title && String(msg.title).trim());
     const session = createSessionObj({
       kind,
       botId,
       invokeBotId,
+      nodeId,
+      project,
+      projectPath,
       title: customTitle ? String(msg.title).trim() : "新对话",
       customTitle,
     });
@@ -810,6 +910,74 @@ function handleClientEvent(ws, user, msg) {
     scheduleSaveSessions();
     broadcastSessions();
     safeSend(ws, { type: "session_created", session });
+    return;
+  }
+
+  if (msg.type === "move_session") {
+    const sess = findSession(msg.sessionId);
+    if (!sess) return;
+    const nextNodeId = msg.nodeId ? String(msg.nodeId).trim().slice(0, 64) : null;
+    sess.nodeId = nextNodeId;
+    if (sess.kind === "workspace") {
+      const nextProject = msg.project ? String(msg.project).trim().slice(0, 64) : null;
+      let nextPath = msg.projectPath ? String(msg.projectPath).trim().slice(0, 512) : null;
+      if (nextNodeId && nextProject && !nextPath) {
+        const found = (projectsByNode[nextNodeId] || []).find((p) => p.name === nextProject);
+        if (found?.path) nextPath = found.path;
+      }
+      sess.project = nextProject;
+      sess.projectPath = nextPath;
+    }
+    scheduleSaveSessions();
+    broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "add_project") {
+    const nodeId = String(msg.nodeId || "").trim().slice(0, 64);
+    const name = String(msg.name || "").trim().slice(0, 64);
+    const projectPath = String(msg.path || "").trim().slice(0, 512);
+    if (!nodeId || !name) return;
+    if (!Array.isArray(projectsByNode[nodeId])) projectsByNode[nodeId] = [];
+    const existing = projectsByNode[nodeId].find((p) => p.name === name);
+    if (existing) {
+      if (projectPath) existing.path = projectPath;
+      existing.manual = true;
+    } else {
+      projectsByNode[nodeId].unshift({ name, path: projectPath, manual: true });
+    }
+    scheduleSaveProjects();
+    broadcastProjects();
+    return;
+  }
+
+  if (msg.type === "delete_project") {
+    const nodeId = String(msg.nodeId || "").trim().slice(0, 64);
+    const name = String(msg.name || "").trim().slice(0, 64);
+    if (!nodeId || !name || !Array.isArray(projectsByNode[nodeId])) return;
+    projectsByNode[nodeId] = projectsByNode[nodeId].filter((p) => p.name !== name);
+    for (const s of sessionsList) {
+      if (s.kind === "workspace" && s.nodeId === nodeId && s.project === name) {
+        s.project = null;
+        s.projectPath = null;
+      }
+    }
+    scheduleSaveProjects();
+    scheduleSaveSessions();
+    broadcastProjects();
+    broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "refresh_projects") {
+    const nodeId = String(msg.nodeId || "").trim();
+    if (nodeId && runners.has(nodeId)) {
+      safeSend(runners.get(nodeId).ws, { type: "refresh_projects" });
+    } else {
+      for (const r of runners.values()) {
+        safeSend(r.ws, { type: "refresh_projects" });
+      }
+    }
     return;
   }
 
@@ -851,13 +1019,17 @@ function handleClientEvent(ws, user, msg) {
 
     // Ensure at least one session remains in that bucket
     if (removed.kind === "workspace" && !sessionsList.some((s) => s.kind === "workspace")) {
-      sessionsList.push(createSessionObj({ kind: "workspace", title: "新对话" }));
+      sessionsList.push(createSessionObj({ kind: "workspace", nodeId: removed.nodeId || null, title: "新对话" }));
     } else if (
       removed.kind === "assistant" &&
       removed.botId &&
-      !sessionsList.some((s) => s.kind === "assistant" && s.botId === removed.botId)
+      !sessionsList.some(
+        (s) => s.kind === "assistant" && s.botId === removed.botId && (s.nodeId || null) === (removed.nodeId || null)
+      )
     ) {
-      sessionsList.push(createSessionObj({ kind: "assistant", botId: removed.botId, title: "新对话" }));
+      sessionsList.push(
+        createSessionObj({ kind: "assistant", botId: removed.botId, nodeId: removed.nodeId || null, title: "新对话" })
+      );
     }
 
     scheduleSaveSessions();
@@ -935,9 +1107,12 @@ const MIME = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
   ".ico": "image/x-icon",
 };
 
@@ -1334,6 +1509,7 @@ server.on("upgrade", (req, socket, head) => {
         user: { id: user.id, username: user.username, role: user.role },
         bots: BOTS,
         sessions: publicSessions(),
+        projects: projectsByNode,
         models: MODELS,
         nodes: publicNodes(),
         devices: publicDevices(),

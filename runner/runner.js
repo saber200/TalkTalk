@@ -60,6 +60,78 @@ const AGY_SKIP_PERMISSIONS = !/^(0|false|no)$/i.test(
   String(process.env.TALKTALK_SKIP_PERMISSIONS ?? "1").trim()
 );
 const AGY_CWD = process.env.TALKTALK_CWD || os.homedir();
+const PROJECT_SCAN_DIRS = (process.env.TALKTALK_PROJECTS_DIRS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const PROJECT_MARKERS = [
+  ".git",
+  "package.json",
+  "pyproject.toml",
+  "Cargo.toml",
+  "go.mod",
+  "README.md",
+  "HANDOFF_UI_REDESIGN.md",
+  "Makefile",
+];
+
+function scanLocalProjects() {
+  const home = os.homedir();
+  const roots = PROJECT_SCAN_DIRS.length
+    ? PROJECT_SCAN_DIRS.map(expandHome)
+    : [
+        path.join(home, "Desktop"),
+        path.join(home, "Projects"),
+        path.join(home, "Code"),
+        path.join(home, "workspace"),
+        path.join(home, "Documents"),
+      ];
+
+  const seen = new Set();
+  const found = [];
+
+  for (const root of roots) {
+    if (!root || !fs.existsSync(root)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const isDesktop = path.basename(root).toLowerCase() === "desktop";
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith(".") || ent.name.endsWith(".app")) continue;
+      if (["node_modules", "Library", "Applications"].includes(ent.name)) continue;
+
+      const fullPath = path.join(root, ent.name);
+      if (seen.has(fullPath)) continue;
+
+      const hasMarker = PROJECT_MARKERS.some((m) => fs.existsSync(path.join(fullPath, m)));
+      if (!hasMarker && !isDesktop) continue;
+
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(fullPath).mtimeMs || 0;
+      } catch {}
+
+      seen.add(fullPath);
+      found.push({
+        name: ent.name,
+        path: fullPath,
+        hasMarker,
+        mtimeMs,
+      });
+    }
+  }
+
+  found.sort(
+    (a, b) => Number(b.hasMarker) - Number(a.hasMarker) || b.mtimeMs - a.mtimeMs
+  );
+
+  return found.slice(0, 30).map(({ name, path: p }) => ({ name, path: p }));
+}
 
 function deriveRelayHttpBase(wsUrlStr) {
   const u = new URL(wsUrlStr);
@@ -232,18 +304,23 @@ function buildPrompt({
   totalMissedCount,
   hasExistingConversation,
   lastInvokedBotId,
+  projectName,
+  effectiveCwd,
 }) {
   const parts = [];
   const isWorkspace = sessionKind === "workspace";
+  const projectNote = projectName
+    ? `，当前项目「${projectName}」（工作目录：${effectiveCwd}）`
+    : "";
 
   if (!hasExistingConversation) {
     if (!isWorkspace && bot) {
       if (bot.systemPrompt) parts.push(`[角色设定]\n${bot.systemPrompt}`);
       const skillBlock = readBotSkill(bot);
       if (skillBlock) parts.push(skillBlock);
-      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「${bot.name}」专属1对1对话。`);
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「${bot.name}」专属1对1对话${projectNote}。`);
     } else {
-      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「工作台独立会话」。`);
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「工作台独立会话」${projectNote}。`);
     }
   }
 
@@ -302,8 +379,25 @@ function syncCursorsToRelay() {
   sendJson({ type: "sync_cursors", cursors: exportCursors() });
 }
 
+function syncProjectsToRelay() {
+  const projects = scanLocalProjects();
+  sendJson({ type: "sync_projects", projects });
+}
+
+function resolveTaskCwd(projectPath) {
+  if (projectPath) {
+    const expanded = expandHome(String(projectPath).trim());
+    if (expanded && fs.existsSync(expanded)) {
+      try {
+        if (fs.statSync(expanded).isDirectory()) return expanded;
+      } catch {}
+    }
+  }
+  return AGY_CWD;
+}
+
 function runTask(msg) {
-  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount } = msg;
+  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
   const effectiveSessionId = sessionId || roomId;
   const kind = sessionKind === "workspace" ? "workspace" : "assistant";
   const bot = botId ? BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" } : null;
@@ -312,6 +406,7 @@ function runTask(msg) {
   const existingConvId = entry.conversationId || null;
   const lastInvokedBotId = entry.lastInvokedBotId || null;
   const displayActor = bot ? bot.name : "工作台";
+  const effectiveCwd = resolveTaskCwd(projectPath);
 
   const prompt = buildPrompt({
     bot,
@@ -322,6 +417,8 @@ function runTask(msg) {
     totalMissedCount,
     hasExistingConversation: Boolean(existingConvId),
     lastInvokedBotId,
+    projectName: project || "",
+    effectiveCwd,
   });
 
   const args = [
@@ -353,7 +450,7 @@ function runTask(msg) {
 
   const startTs = Date.now();
   const child = spawn(AGY_BIN, args, {
-    cwd: AGY_CWD,
+    cwd: effectiveCwd,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     shell: false,
@@ -600,6 +697,7 @@ async function connectRelay() {
     reconnectDelay = 1500;
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
+    syncProjectsToRelay();
   });
 
   ws.on("unexpected-response", (_req, res) => {
@@ -622,6 +720,11 @@ async function connectRelay() {
 
     if (msg.type === "ping") {
       sendJson({ type: "pong", ts: Date.now() });
+      return;
+    }
+
+    if (msg.type === "refresh_projects") {
+      syncProjectsToRelay();
       return;
     }
 

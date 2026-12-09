@@ -1,0 +1,275 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  Copy,
+  Cpu,
+  RefreshCw,
+  Sparkles,
+} from "lucide-react";
+import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
+import { MarkdownContent } from "@/components/MarkdownContent";
+import { cn, formatTime } from "@/lib/utils";
+import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
+
+interface MessageListProps {
+  session: SessionInfo | null;
+  messages: ChatMessage[];
+  bots: BotInfo[];
+  onQuickPrompt: (text: string) => void;
+}
+
+const WORKSPACE_PROMPTS = [
+  "帮我梳理今天最重要的 3 件事",
+  "检查一下当前项目的最新状态",
+  "给我拆解一个可落地的行动清单",
+];
+
+const ASSISTANT_PROMPTS: Record<string, string[]> = {
+  edith: [
+    "小七，帮我回忆一下最近定下的重点项目进度",
+    "整理一下接下来的优先级和待拍板事项",
+    "帮我起草一份简短直接的方案大纲",
+  ],
+  musk: [
+    "用第一性原理拆解一下这个方案的成本结构",
+    "帮我看看这个流程里有哪些可以删掉的冗余步骤",
+    "如果把周期压缩到十分之一，应该怎么重新设计？",
+  ],
+};
+
+function CopyMsgButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      title="复制内容"
+      className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] opacity-0 transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+    >
+      {copied ? (
+        <Check size={12.5} strokeWidth={2} className="text-emerald-600 dark:text-emerald-400" />
+      ) : (
+        <Copy size={12.5} strokeWidth={1.75} />
+      )}
+    </button>
+  );
+}
+
+export function MessageList({
+  session,
+  messages,
+  bots,
+  onQuickPrompt,
+}: MessageListProps) {
+  const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages.length, messages[messages.length - 1]?.text, messages[messages.length - 1]?.statusText]);
+
+  const getBot = (id?: string | null) => bots.find((b) => b.id === id) || null;
+
+  if (!messages.length) {
+    const isAssistant = session?.kind === "assistant";
+    const activeBot = isAssistant
+      ? getBot(session?.botId)
+      : session?.invokeBotId
+        ? getBot(session.invokeBotId)
+        : null;
+
+    const prompts = isAssistant
+      ? ASSISTANT_PROMPTS[activeBot?.id || ""] || WORKSPACE_PROMPTS
+      : WORKSPACE_PROMPTS;
+
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-10">
+        <div className="flex max-w-[540px] flex-col items-center text-center animate-fade-up">
+          <AvatarOrb
+            botId={activeBot?.id || "workspace"}
+            size="xl"
+            breathing
+            className="mb-5"
+          />
+          <h2 className="text-[21px] font-semibold tracking-tight text-[var(--text-primary)]">
+            {isAssistant
+              ? `和 ${activeBot?.name || "助理"} 聊聊`
+              : session?.title && session.title !== "新对话"
+                ? session.title
+                : "工作台已就位"}
+          </h2>
+          <p className="mt-2 max-w-[440px] text-balance text-[14px] leading-relaxed text-[var(--text-muted)]">
+            {isAssistant
+              ? activeBot?.bio || "随时以 TA 的记忆和决策能力为你处理事务。"
+              : activeBot
+                ? `当前工作台临时借用「${activeBot.name}」的能力进行对话，记录保留在工作台，不会归档到助理名下。`
+                : "原生工作台独立会话。你也可以随时在下方输入坞挂载任意助理的能力。"}
+          </p>
+
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
+            {prompts.map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => onQuickPrompt(p)}
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-[13px] text-[var(--text-secondary)] shadow-xs transition-all hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] active:scale-[0.98]"
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 pt-4 pb-6 md:px-6">
+      <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+        {messages.map((msg) => {
+          if (msg.role === "system") {
+            return (
+              <div key={msg.id} className="flex justify-center">
+                <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-1 text-[12px] text-[var(--text-muted)]">
+                  {msg.text}
+                </div>
+              </div>
+            );
+          }
+
+          if (msg.role === "user") {
+            return (
+              <div
+                key={msg.id}
+                className="group flex flex-col items-end animate-fade-up"
+              >
+                <div
+                  className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
+                  style={{ boxShadow: "var(--shadow-soft)" }}
+                >
+                  {msg.text}
+                </div>
+                <div className="mt-1 flex items-center gap-1.5 pr-1 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
+                  <span>{formatTime(msg.createdAt)}</span>
+                </div>
+              </div>
+            );
+          }
+
+          // Assistant / Workspace reply
+          const displayBotId = msg.botId || "workspace";
+          const displayName = msg.botName || "工作台";
+
+          return (
+            <div
+              key={msg.id}
+              className="group flex items-start gap-3 animate-fade-up"
+            >
+              <AvatarOrb
+                botId={displayBotId}
+                size="sm"
+                breathing={Boolean(msg.streaming)}
+                className="mt-0.5"
+              />
+
+              <div className="min-w-0 flex-1">
+                {/* Header meta */}
+                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {displayName}
+                  </span>
+                  {msg.invokedAssistant && (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-2 py-0 text-[11px] leading-[18px]",
+                        getAccentSoftBg(msg.botId)
+                      )}
+                    >
+                      <Sparkles size={10} strokeWidth={2} />
+                      <span>借用能力</span>
+                    </span>
+                  )}
+                  {msg.nodeName && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                      <Cpu size={10.5} strokeWidth={1.75} />
+                      <span>{msg.nodeName}</span>
+                    </span>
+                  )}
+                  {Boolean(msg.syncedCount && msg.syncedCount > 0) && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                      <RefreshCw size={10} strokeWidth={1.8} />
+                      <span>接力 {msg.syncedCount} 条</span>
+                    </span>
+                  )}
+                  {msg.durationSec ? (
+                    <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--text-muted)]">
+                      <Clock size={10.5} strokeWidth={1.75} />
+                      <span>{msg.durationSec.toFixed(1)}s</span>
+                    </span>
+                  ) : null}
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {formatTime(msg.createdAt)}
+                  </span>
+                  {msg.text && !msg.streaming && <CopyMsgButton text={msg.text} />}
+                </div>
+
+                {/* Layer 2 Process Status Pill */}
+                {msg.statusText && (
+                  <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] text-[var(--text-secondary)] shadow-xs">
+                    <span className="relative flex h-2 w-2">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-violet-400 opacity-75" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-violet-500" />
+                    </span>
+                    <span>{msg.statusText}</span>
+                  </div>
+                )}
+
+                {/* Response Surface */}
+                {(msg.text || msg.streaming) && (
+                  <div
+                    className={cn(
+                      "rounded-[22px] rounded-tl-[6px] border px-4.5 py-3.5 transition-all",
+                      msg.error
+                        ? "border-red-500/25 bg-red-500/6"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-bubble-ai)]"
+                    )}
+                    style={{ boxShadow: "var(--shadow-soft)" }}
+                  >
+                    {msg.error && (
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-medium text-red-600 dark:text-red-400">
+                        <AlertCircle size={14} strokeWidth={1.85} />
+                        <span>执行异常</span>
+                      </div>
+                    )}
+                    {msg.text ? (
+                      <MarkdownContent text={msg.text} />
+                    ) : (
+                      <div className="flex items-center gap-1.5 py-1">
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.25s]" />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.12s]" />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)]" />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        <div ref={endRef} className="h-1" />
+      </div>
+    </div>
+  );
+}

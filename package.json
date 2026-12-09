@@ -8,7 +8,9 @@
   "scripts": {
     "start": "electron .",
     "relay": "node relay/server.js",
-    "runner": "node runner/runner.js"
+    "runner": "node runner/runner.js",
+    "build:web": "npm --prefix web run build",
+    "dev:web": "npm --prefix web run dev"
   },
   "engines": {
     "node": ">=20"

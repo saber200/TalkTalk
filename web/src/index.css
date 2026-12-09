@@ -1,0 +1,285 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #faf8f5;
+  --bg-sidebar: #f3f0ea;
+  --bg-surface: #ffffff;
+  --bg-surface-soft: #f7f4ee;
+  --bg-surface-hover: #efeae1;
+  --bg-bubble-user: #1f1d1b;
+  --text-bubble-user: #faf8f5;
+  --bg-bubble-ai: #ffffff;
+  --text-primary: #1c1917;
+  --text-secondary: #57534e;
+  --text-muted: #8a847d;
+  --border-subtle: rgba(28, 25, 23, 0.075);
+  --border-strong: rgba(28, 25, 23, 0.14);
+  --shadow-soft: 0 2px 12px -2px rgba(28, 25, 23, 0.05), 0 1px 3px rgba(28, 25, 23, 0.03);
+  --shadow-float: 0 14px 38px -10px rgba(28, 25, 23, 0.11), 0 2px 8px -2px rgba(28, 25, 23, 0.04);
+  --shadow-popover: 0 16px 40px -8px rgba(28, 25, 23, 0.14), 0 2px 6px rgba(28, 25, 23, 0.05);
+  --ring-focus: rgba(28, 25, 23, 0.16);
+  --code-bg: #f5f2ec;
+  --code-header: #ece8df;
+  --glass-bg: rgba(250, 248, 245, 0.78);
+}
+
+.dark {
+  --bg-canvas: #111113;
+  --bg-sidebar: #161619;
+  --bg-surface: #1d1d21;
+  --bg-surface-soft: #232329;
+  --bg-surface-hover: #2a2a32;
+  --bg-bubble-user: #f3f0ea;
+  --text-bubble-user: #171614;
+  --bg-bubble-ai: #1a1a1e;
+  --text-primary: #f5f3ef;
+  --text-secondary: #b6b1aa;
+  --text-muted: #7c7771;
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --shadow-soft: 0 4px 16px -4px rgba(0, 0, 0, 0.38);
+  --shadow-float: 0 18px 44px -10px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-popover: 0 20px 48px -8px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --ring-focus: rgba(255, 255, 255, 0.2);
+  --code-bg: #141417;
+  --code-header: #1e1e23;
+  --glass-bg: rgba(17, 17, 19, 0.78);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+/* Custom ultra-clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 132, 125, 0.24);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 132, 125, 0.42);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Refined Muse range slider thumb */
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--bg-bubble-user);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+/* Muse organic breathing animations */
+@keyframes muse-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+@keyframes muse-pulse-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.35);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.35);
+    opacity: 0;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-muse-breathe {
+  animation: muse-breathe 3.6s ease-in-out infinite;
+}
+
+.animate-pulse-ring {
+  animation: muse-pulse-ring 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-fade-up {
+  animation: fade-up 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Markdown Typography inside AI responses */
+.muse-prose {
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.muse-prose > *:first-child {
+  margin-top: 0;
+}
+
+.muse-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.muse-prose p {
+  margin: 0.6em 0;
+}
+
+.muse-prose h1,
+.muse-prose h2,
+.muse-prose h3 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  margin: 1.15em 0 0.45em;
+  line-height: 1.35;
+}
+
+.muse-prose h1 {
+  font-size: 1.25em;
+}
+.muse-prose h2 {
+  font-size: 1.12em;
+}
+.muse-prose h3 {
+  font-size: 1.03em;
+}
+
+.muse-prose ul,
+.muse-prose ol {
+  margin: 0.55em 0;
+  padding-left: 1.35em;
+}
+
+.muse-prose ul {
+  list-style-type: disc;
+}
+
+.muse-prose ol {
+  list-style-type: decimal;
+}
+
+.muse-prose li {
+  margin: 0.28em 0;
+}
+
+.muse-prose strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.muse-prose blockquote {
+  margin: 0.8em 0;
+  padding: 0.45em 0.9em;
+  border-left: 2.5px solid var(--border-strong);
+  background: var(--bg-surface-soft);
+  border-radius: 0 10px 10px 0;
+  color: var(--text-secondary);
+}
+
+.muse-prose a {
+  color: #5b6cf9;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(91, 108, 249, 0.35);
+}
+
+.dark .muse-prose a {
+  color: #8ea0ff;
+}
+
+.muse-prose :not(pre) > code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  padding: 0.16em 0.42em;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.muse-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85em 0;
+  font-size: 13.5px;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+}
+
+.muse-prose th,
+.muse-prose td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
+.muse-prose th {
+  background: var(--bg-surface-soft);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.muse-prose hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.1em 0;
+}
