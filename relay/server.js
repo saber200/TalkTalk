@@ -2214,6 +2214,121 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ noServer: true });
 
+const RECONNECT_GRACE_INTERVAL_MS = 10_000;
+const RECONNECT_GRACE_MAX_ATTEMPTS = 7;
+const reconnectingRunners = new Map(); // nodeId -> { timer, attempt, nodeName, device, busyTasks: Set }
+
+function clearReconnectGrace(nodeId, recovered = false) {
+  const rec = reconnectingRunners.get(nodeId);
+  if (!rec) return;
+  clearInterval(rec.timer);
+  reconnectingRunners.delete(nodeId);
+  if (recovered) {
+    console.log(`[relay] runner reconnected within grace window: ${rec.nodeName} (${nodeId}, attempt ${rec.attempt}/${RECONNECT_GRACE_MAX_ATTEMPTS})`);
+    for (const taskId of rec.busyTasks) {
+      const task = activeTasks.get(taskId);
+      if (!task) continue;
+      activeTasks.delete(taskId);
+      const text = task.textAcc
+        ? `${task.textAcc}\n\n（${rec.nodeName} 已自动重连恢复）`
+        : `✅ ${rec.nodeName} 已自动重连上线，上一条消息因闪断未执行，请直接重发一次即可。`;
+      appendMessage(task.sessionId, { id: task.messageId, sessionId: task.sessionId, roomId: task.sessionId, text, streaming: false, error: false });
+      broadcastClients({ type: "message_done", sessionId: task.sessionId, roomId: task.sessionId, messageId: task.messageId, taskId, text, error: false });
+    }
+  }
+}
+
+function finalizeRunnerOffline(nodeId, nodeName, device, busyTasks, reasonLabel) {
+  if (device) {
+    device.lastSeenAt = Date.now();
+    saveDevices();
+  }
+  console.log(`[relay] runner offline (final): ${nodeName} (${nodeId}) - ${reasonLabel}`);
+  for (const taskId of busyTasks) {
+    const task = activeTasks.get(taskId);
+    if (task) {
+      activeTasks.delete(taskId);
+      const text = task.textAcc
+        ? `${task.textAcc}\n\n⚠️ （${nodeName} ${reasonLabel}，输出中断）`
+        : `⚠️ ${nodeName} ${reasonLabel}，已彻底断开连接。`;
+      appendMessage(task.sessionId, { id: task.messageId, sessionId: task.sessionId, roomId: task.sessionId, text, streaming: false, error: true });
+      broadcastClients({ type: "message_done", sessionId: task.sessionId, roomId: task.sessionId, messageId: task.messageId, taskId, text, error: true });
+    }
+  }
+  broadcastNodes();
+  broadcastDevices();
+}
+
+function startRunnerReconnectGrace(runner, device, replacedOrRevoked = false) {
+  const { nodeId, nodeName } = runner;
+  const busyTasks = new Set(runner.busyTasks);
+  if (replacedOrRevoked) {
+    clearReconnectGrace(nodeId, false);
+    finalizeRunnerOffline(nodeId, nodeName, device, busyTasks, "连接已断开");
+    return;
+  }
+
+  // Merge any already-tracked busyTasks if re-entering grace
+  const existing = reconnectingRunners.get(nodeId);
+  if (existing) {
+    clearInterval(existing.timer);
+    for (const tid of existing.busyTasks) busyTasks.add(tid);
+  }
+
+  const state = {
+    nodeId,
+    nodeName,
+    device,
+    busyTasks,
+    attempt: 1,
+    timer: null,
+  };
+
+  const notifyGraceStatus = () => {
+    const statusText = `${nodeName} 临时断线，等待重连（${state.attempt}/${RECONNECT_GRACE_MAX_ATTEMPTS}）...`;
+    for (const taskId of state.busyTasks) {
+      const task = activeTasks.get(taskId);
+      if (task) {
+        broadcastClients({
+          type: "message_status",
+          sessionId: task.sessionId,
+          roomId: task.sessionId,
+          messageId: task.messageId,
+          taskId,
+          statusText,
+        });
+      }
+    }
+  };
+
+  console.log(`[relay] runner disconnected, entering reconnect grace (${RECONNECT_GRACE_MAX_ATTEMPTS}x${RECONNECT_GRACE_INTERVAL_MS / 1000}s): ${nodeName} (${nodeId})`);
+  notifyGraceStatus();
+
+  state.timer = setInterval(() => {
+    if (runners.has(nodeId)) {
+      clearReconnectGrace(nodeId, true);
+      return;
+    }
+    state.attempt += 1;
+    if (state.attempt > RECONNECT_GRACE_MAX_ATTEMPTS) {
+      clearInterval(state.timer);
+      reconnectingRunners.delete(nodeId);
+      finalizeRunnerOffline(
+        nodeId,
+        nodeName,
+        device,
+        state.busyTasks,
+        `重连超时（已等待 ${RECONNECT_GRACE_MAX_ATTEMPTS} 次 / ${(RECONNECT_GRACE_MAX_ATTEMPTS * RECONNECT_GRACE_INTERVAL_MS) / 1000} 秒）`
+      );
+      return;
+    }
+    console.log(`[relay] waiting runner reconnect (${state.attempt}/${RECONNECT_GRACE_MAX_ATTEMPTS}): ${nodeName} (${nodeId})`);
+    notifyGraceStatus();
+  }, RECONNECT_GRACE_INTERVAL_MS);
+
+  reconnectingRunners.set(nodeId, state);
+}
+
 server.on("upgrade", (req, socket, head) => {
   const parsed = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const relPath = stripBase(parsed.pathname);
@@ -2269,6 +2384,7 @@ server.on("upgrade", (req, socket, head) => {
         cursors: new Map(),
       };
       runners.set(nodeId, runner);
+      clearReconnectGrace(nodeId, true);
       console.log(`[relay] runner online: ${nodeName} (${nodeId}, ${platform})${device ? ` [device:${device.tokenPrefix}]` : " [legacy]"}`);
       safeSend(ws, { type: "welcome", nodeId, deviceId: runner.deviceId, bots: BOTS.map((b) => b.id) });
       broadcastNodes();
@@ -2282,25 +2398,11 @@ server.on("upgrade", (req, socket, head) => {
         }
       });
 
-      ws.on("close", () => {
+      ws.on("close", (code) => {
         if (runners.get(nodeId)?.ws === ws) {
           runners.delete(nodeId);
-          if (device) {
-            device.lastSeenAt = Date.now();
-            saveDevices();
-          }
-          console.log(`[relay] runner offline: ${nodeName} (${nodeId})`);
-          for (const taskId of runner.busyTasks) {
-            const task = activeTasks.get(taskId);
-            if (task) {
-              activeTasks.delete(taskId);
-              const text = task.textAcc
-                ? `${task.textAcc}\n\n⚠️ （${nodeName} 临时断线，输出中断）`
-                : `⚠️ ${nodeName} 断开了连接。`;
-              appendMessage(task.sessionId, { id: task.messageId, sessionId: task.sessionId, roomId: task.sessionId, text, streaming: false, error: true });
-              broadcastClients({ type: "message_done", sessionId: task.sessionId, roomId: task.sessionId, messageId: task.messageId, taskId, text, error: true });
-            }
-          }
+          const isImmediate = code === 4000 || code === 4003;
+          startRunnerReconnectGrace(runner, device, isImmediate);
           broadcastNodes();
           broadcastDevices();
         }
@@ -2358,8 +2460,10 @@ setInterval(() => {
   for (const [nodeId, runner] of runners.entries()) {
     if (now - runner.lastPong > 65_000) {
       console.warn(`[relay] runner heartbeat timeout: ${runner.nodeName}`);
-      try { runner.ws.terminate(); } catch {}
       runners.delete(nodeId);
+      const dev = runner.deviceId ? devices.find((d) => d.deviceId === runner.deviceId) : null;
+      startRunnerReconnectGrace(runner, dev, false);
+      try { runner.ws.terminate(); } catch {}
       nodesChanged = true;
       continue;
     }
