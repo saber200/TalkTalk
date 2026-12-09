@@ -395,7 +395,74 @@ const MEDIA_MIME = {
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",
   ".ogg": "audio/ogg",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".js": "text/plain; charset=utf-8",
+  ".jsx": "text/plain; charset=utf-8",
+  ".py": "text/plain; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".sh": "text/plain; charset=utf-8",
+  ".ps1": "text/plain; charset=utf-8",
 };
+
+const DOC_SNAPSHOT_EXTS = new Set([".md", ".markdown", ".txt", ".yaml", ".yml", ".csv"]);
+const MAX_DOC_SNAPSHOT_BYTES = 512 * 1024; // 512 KB
+
+function isSensitiveFilePath(resolvedPath) {
+  const lower = String(resolvedPath || "").toLowerCase().replace(/\\/g, "/");
+  const base = path.basename(lower);
+  if (base === ".env" || base.startsWith(".env.") || base.endsWith(".env")) return true;
+  if (/(device_token|cloud_token|session_secret|gui_config|oauth|credentials|cookies|id_rsa|id_ed25519|\.pem$|\.key$)/.test(lower)) {
+    return true;
+  }
+  if (/(^|\/)\.minimax\/config\.yaml$/.test(lower)) return true;
+  if (/(^|\/)mcp_config\.json$/.test(lower)) return true;
+  return false;
+}
+
+function uploadReferencedDocsFromText(text) {
+  if (!text) return;
+  const re = /file:\/\/\/[^\s)\]"'<>]+/gi;
+  const seen = new Set();
+  let match;
+  let uploaded = 0;
+  while ((match = re.exec(text)) !== null && uploaded < 8) {
+    const rawHref = match[0].replace(/#L\d+(?:-L?\d+)?$/i, "");
+    if (seen.has(rawHref)) continue;
+    seen.add(rawHref);
+    const resolved = resolveMediaFilePath(rawHref);
+    if (!resolved || isSensitiveFilePath(resolved)) continue;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!DOC_SNAPSHOT_EXTS.has(ext)) continue;
+    try {
+      if (!fs.existsSync(resolved)) continue;
+      const st = fs.statSync(resolved);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_DOC_SNAPSHOT_BYTES) continue;
+      const content = fs.readFileSync(resolved, "utf8");
+      sendJson({
+        type: "doc_snapshot",
+        filePath: resolved,
+        rawHref,
+        filename: path.basename(resolved),
+        ext,
+        content,
+        updatedAt: Math.floor(st.mtimeMs || Date.now()),
+      });
+      uploaded += 1;
+    } catch {
+      // ignore unreadable files
+    }
+  }
+}
 
 const MAX_MEDIA_CHUNK = 1024 * 1024; // 1 MB per WS frame
 
@@ -425,10 +492,14 @@ function handleMediaRead(msg) {
       sendJson({ type: "media_chunk", reqId, ok: false, status: 400, error: "无效文件路径" });
       return;
     }
+    if (isSensitiveFilePath(resolved)) {
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 403, error: "出于安全策略，禁止读取凭据或敏感配置文件" });
+      return;
+    }
     const ext = path.extname(resolved).toLowerCase();
     const mime = MEDIA_MIME[ext];
     if (!mime) {
-      sendJson({ type: "media_chunk", reqId, ok: false, status: 403, error: "仅允许预览视频、图片或音频文件" });
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 403, error: "不支持预览该文件类型" });
       return;
     }
     if (!fs.existsSync(resolved)) {
@@ -1277,10 +1348,12 @@ function runTask(msg) {
       }
     }
     saveSessions();
+    const resolvedFinalText = finalText || textAcc || "（无文本输出）";
+    uploadReferencedDocsFromText(resolvedFinalText);
     sendJson({
       type: "task_done",
       taskId,
-      text: finalText || textAcc || "（无文本输出）",
+      text: resolvedFinalText,
       durationSec: durationSec || (Date.now() - startTs) / 1000,
     });
     finishSessionSlot(sessionKey, taskId, kind, displayActor);

@@ -60,7 +60,16 @@ function CodeBlock({
   );
 }
 
-export function MarkdownContent({ text }: { text: string }) {
+const LOCAL_DOC_EXT_RE =
+  /\.(md|markdown|txt|csv|log|json|yaml|yml|ts|tsx|js|jsx|py|css|html|sh|ps1)(#.*)?$/i;
+
+export function MarkdownContent({
+  text,
+  onOpenLocalDoc,
+}: {
+  text: string;
+  onOpenLocalDoc?: (href: string, label: string) => void;
+}) {
   return (
     <div className="muse-prose">
       <ReactMarkdown
@@ -68,11 +77,39 @@ export function MarkdownContent({ text }: { text: string }) {
         components={{
           code: CodeBlock,
           pre: ({ children }) => <>{children}</>,
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noopener noreferrer">
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const rawHref = String(href || "");
+            const isLocalDoc =
+              Boolean(onOpenLocalDoc) &&
+              rawHref.startsWith("file://") &&
+              LOCAL_DOC_EXT_RE.test(rawHref);
+            if (isLocalDoc) {
+              const label =
+                typeof children === "string"
+                  ? children
+                  : Array.isArray(children)
+                    ? children.map((c) => (typeof c === "string" ? c : "")).join("")
+                    : "";
+              return (
+                <a
+                  href="#doc-preview"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onOpenLocalDoc?.(rawHref, label || "文档预览");
+                  }}
+                  title="点击在 TalkTalk 内预览文档"
+                  className="cursor-pointer underline decoration-violet-400/60 underline-offset-2 hover:decoration-violet-500"
+                >
+                  {children}
+                </a>
+              );
+            }
+            return (
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {children}
+              </a>
+            );
+          },
         }}
       >
         {text || ""}

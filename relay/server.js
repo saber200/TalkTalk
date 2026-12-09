@@ -10,6 +10,7 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
 const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+const DOCS_DIR = path.join(DATA_DIR, "docs");
 const CLOUD_SKILLS_DIR = path.join(DATA_DIR, "skills");
 const CLOUD_SKILLS_CATALOG_FILE = path.join(DATA_DIR, "skills-catalog.json");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
@@ -31,7 +32,49 @@ const HINDSIGHT_API_TOKEN = (process.env.HINDSIGHT_API_TOKEN || "").trim();
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(DOCS_DIR, { recursive: true });
 fs.mkdirSync(CLOUD_SKILLS_DIR, { recursive: true });
+
+function normalizeDocPathForKey(raw) {
+  let s = String(raw || "").trim();
+  s = s.replace(/#L\d+(?:-L?\d+)?$/i, "");
+  if (s.startsWith("file://")) {
+    try {
+      s = decodeURIComponent(s.replace(/^file:\/\//i, ""));
+    } catch {
+      s = s.replace(/^file:\/\//i, "");
+    }
+  }
+  s = s.replace(/\\/g, "/");
+  if (/^\/[a-zA-Z]:\//.test(s)) s = s.slice(1);
+  if (/^[a-zA-Z]:\//.test(s)) s = s[0].toLowerCase() + s.slice(1);
+  return s;
+}
+
+function docCacheFilePath(nodeId, rawPath) {
+  const norm = normalizeDocPathForKey(rawPath);
+  const hash = crypto.createHash("sha1").update(`${nodeId || "any"}::${norm}`).digest("hex");
+  return path.join(DOCS_DIR, `${hash}.json`);
+}
+
+function saveDocCache(nodeId, rawPath, record) {
+  try {
+    const file = docCacheFilePath(nodeId, rawPath);
+    fs.writeFileSync(file, JSON.stringify(record, null, 2), "utf8");
+  } catch (err) {
+    console.warn("[relay] failed to save doc cache:", err.message);
+  }
+}
+
+function readDocCache(nodeId, rawPath) {
+  try {
+    const file = docCacheFilePath(nodeId, rawPath);
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    }
+  } catch {}
+  return null;
+}
 
 // Persistent HMAC signing secret for 90-day user sessions
 function loadOrCreateSecret() {
@@ -1266,6 +1309,27 @@ function handleRunnerEvent(runner, msg) {
     return;
   }
 
+  if (msg.type === "doc_snapshot") {
+    const content = typeof msg.content === "string" ? msg.content : "";
+    const filePath = String(msg.filePath || msg.rawHref || "").trim();
+    if (!filePath || !content || content.length > 600_000) return;
+    const record = {
+      nodeId: runner.nodeId,
+      nodeName: runner.nodeName,
+      filePath,
+      filename: String(msg.filename || path.basename(filePath.replace(/\\/g, "/")) || "document.md"),
+      ext: String(msg.ext || path.extname(filePath).toLowerCase() || ".md"),
+      content,
+      cachedAt: Date.now(),
+      updatedAt: Number(msg.updatedAt) || Date.now(),
+    };
+    saveDocCache(runner.nodeId, filePath, record);
+    if (msg.rawHref && msg.rawHref !== filePath) {
+      saveDocCache(runner.nodeId, msg.rawHref, record);
+    }
+    return;
+  }
+
   if (msg.type === "auto_compact_done") {
     broadcastClients({
       type: "toast",
@@ -2115,6 +2179,97 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     sendJson(res, 410, { status: "expired" });
+    return;
+  }
+
+  // ---- Authenticated Cloud-Cached Document Viewer API ----
+  if (relPath === "/api/doc" && req.method === "GET") {
+    const queryToken = parsed.searchParams.get("token") || "";
+    const user = getBearerUser(req) || verifySessionToken(queryToken);
+    if (!user) {
+      sendJson(res, 401, { ok: false, error: "Unauthorized" });
+      return;
+    }
+
+    const nodeId = parsed.searchParams.get("nodeId") || "";
+    const rawPath = (parsed.searchParams.get("path") || "").replace(/#L\d+(?:-L?\d+)?$/i, "");
+    const forceRefresh = parsed.searchParams.get("refresh") === "1";
+    if (!rawPath) {
+      sendJson(res, 400, { ok: false, error: "缺少文件路径" });
+      return;
+    }
+
+    const cached = !forceRefresh ? readDocCache(nodeId, rawPath) : null;
+    if (cached && typeof cached.content === "string") {
+      sendJson(res, 200, {
+        ok: true,
+        source: "cloud_cache",
+        filename: cached.filename,
+        ext: cached.ext,
+        filePath: cached.filePath,
+        nodeName: cached.nodeName || "",
+        content: cached.content,
+        cachedAt: cached.cachedAt,
+      });
+      return;
+    }
+
+    // Try live fetch from target runner (or any online runner if nodeId omitted)
+    const runner = (nodeId && runners.get(nodeId)) || (!nodeId ? Array.from(runners.values())[0] : null);
+    if (!runner) {
+      const fallbackCache = readDocCache(nodeId, rawPath);
+      if (fallbackCache && typeof fallbackCache.content === "string") {
+        sendJson(res, 200, {
+          ok: true,
+          source: "cloud_cache",
+          filename: fallbackCache.filename,
+          ext: fallbackCache.ext,
+          filePath: fallbackCache.filePath,
+          nodeName: fallbackCache.nodeName || "",
+          content: fallbackCache.content,
+          cachedAt: fallbackCache.cachedAt,
+        });
+        return;
+      }
+      sendJson(res, 503, { ok: false, error: "该文档尚未缓存到云端，且来源设备当前不在线" });
+      return;
+    }
+
+    try {
+      const chunk = await requestRunnerMediaChunk(runner, rawPath, 0, 512 * 1024 - 1);
+      if (!chunk.ok) {
+        sendJson(res, chunk.status || 404, { ok: false, error: chunk.error || "无法读取该文档" });
+        return;
+      }
+      const content = Buffer.from(chunk.dataBase64 || "", "base64").toString("utf8");
+      const norm = normalizeDocPathForKey(rawPath);
+      const filename = path.basename(norm) || "document.md";
+      const ext = path.extname(filename).toLowerCase() || ".txt";
+      const record = {
+        nodeId: runner.nodeId,
+        nodeName: runner.nodeName,
+        filePath: rawPath,
+        filename,
+        ext,
+        content,
+        cachedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      saveDocCache(runner.nodeId, rawPath, record);
+      if (nodeId && nodeId !== runner.nodeId) saveDocCache(nodeId, rawPath, record);
+      sendJson(res, 200, {
+        ok: true,
+        source: "live",
+        filename,
+        ext,
+        filePath: rawPath,
+        nodeName: runner.nodeName,
+        content,
+        cachedAt: record.cachedAt,
+      });
+    } catch (err) {
+      sendJson(res, 504, { ok: false, error: err.message || "读取文档超时" });
+    }
     return;
   }
 

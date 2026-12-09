@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
+import { DocViewerDialog, type DocViewerTarget } from "@/components/DocViewerDialog";
 import { MarkdownContent } from "@/components/MarkdownContent";
 import { MediaAttachments } from "@/components/MediaAttachments";
 import { apiUrl, cn, formatTime } from "@/lib/utils";
@@ -179,6 +180,7 @@ export function MessageList({
   const stickToBottomRef = useRef(true);
   const ignoreScrollUntilRef = useRef(0);
   const [lightboxImg, setLightboxImg] = useState<{ url: string; filename: string } | null>(null);
+  const [docTarget, setDocTarget] = useState<DocViewerTarget | null>(null);
 
   const snapToBottom = () => {
     const el = scrollRef.current;
@@ -435,7 +437,16 @@ export function MessageList({
                     )}
                     {msg.text ? (
                       <>
-                        <MarkdownContent text={msg.text} />
+                        <MarkdownContent
+                          text={msg.text}
+                          onOpenLocalDoc={(href, label) =>
+                            setDocTarget({
+                              nodeId: msg.nodeId || session?.nodeId || "",
+                              filePath: href,
+                              label,
+                            })
+                          }
+                        />
                         {!msg.streaming && (
                           <MediaAttachments
                             text={msg.text}
@@ -462,6 +473,12 @@ export function MessageList({
       </div>
 
       {/* User Image Lightbox */}
+      <DocViewerDialog
+        target={docTarget}
+        token={token}
+        onClose={() => setDocTarget(null)}
+      />
+
       {lightboxImg && (
         <div
           onClick={() => setLightboxImg(null)}
