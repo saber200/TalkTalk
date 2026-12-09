@@ -22,6 +22,14 @@ export interface ProjectInfo {
   manual?: boolean;
 }
 
+export interface CloudSkillInfo {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  source?: string;
+}
+
 export interface AccountQuota {
   name: string;
   percentage: number | null;
@@ -99,6 +107,13 @@ export interface PendingPairing {
   expiresAt: number;
 }
 
+export interface ChatAttachment {
+  id: string;
+  filename: string;
+  mime: string;
+  url: string;
+}
+
 export interface ChatMessage {
   id: string;
   seq?: number;
@@ -114,6 +129,7 @@ export interface ChatMessage {
   model?: string;
   syncedCount?: number;
   text: string;
+  attachments?: ChatAttachment[];
   statusText?: string;
   streaming?: boolean;
   taskId?: string;
@@ -130,3 +146,56 @@ export interface ToastItem {
 
 export type SidebarTab = "sessions" | "assistants";
 export type ThemeMode = "light" | "dark";
+export type MainViewMode = "chat" | "memory";
+
+export type MemoryFactType = "observation" | "world" | "experience";
+export type MemoryLinkType = "derived" | "caused_by" | "entity" | "semantic" | "temporal";
+
+export interface MemoryNode {
+  id: string;
+  label: string;
+  text: string;
+  factType: MemoryFactType | string;
+  context: string;
+  date: string;
+  mentionedAt: string | null;
+  occurredStart: string | null;
+  occurredEnd: string | null;
+  entities: string[];
+  tags: string[];
+  state: "valid" | "invalidated" | string;
+  invalidationReason: string | null;
+  documentId: string | null;
+  sourceMemoryIds: string[];
+  degree: number;
+}
+
+export interface MemoryEdge {
+  id: string;
+  source: string;
+  target: string;
+  linkType: MemoryLinkType | string;
+  weight: number;
+  entityName: string;
+}
+
+export interface MemoryGraphStats {
+  total: number;
+  valid: number;
+  invalidated: number;
+  byType: {
+    observation: number;
+    world: number;
+    experience: number;
+  };
+  topTags: Array<{ tag: string; count: number }>;
+  edgeCounts: Record<string, number>;
+}
+
+export interface MemoryGraphData {
+  bankId: string;
+  fetchedAt: string;
+  nodes: MemoryNode[];
+  edges: MemoryEdge[];
+  stats: MemoryGraphStats;
+}

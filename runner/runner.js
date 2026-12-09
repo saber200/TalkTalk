@@ -480,6 +480,99 @@ function syncProjectsToRelay() {
   sendJson({ type: "sync_projects", projects });
 }
 
+function parseSkillFrontmatter(filePath, fallbackName) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").slice(0, 4096);
+    const fmMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+    if (!fmMatch) return { name: fallbackName, description: "" };
+    const block = fmMatch[1];
+    let name = fallbackName;
+    let description = "";
+    const nameMatch = block.match(/^name:\s*(.+)$/m);
+    if (nameMatch) {
+      name = nameMatch[1].trim().replace(/^["']|["']$/g, "");
+    }
+    const descLines = [];
+    const lines = block.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^description:\s*(.*)$/);
+      if (m) {
+        const first = m[1].trim();
+        if (first && first !== "|" && first !== ">") {
+          descLines.push(first.replace(/^["']|["']$/g, ""));
+        }
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^\s+/.test(lines[j])) {
+            descLines.push(lines[j].trim());
+          } else {
+            break;
+          }
+        }
+        break;
+      }
+    }
+    description = descLines.join(" ").replace(/\s+/g, " ").trim();
+    // Keep concise first sentence or max 54 chars for crisp UI hint
+    if (description.length > 54) {
+      const cut = description.search(/[。；;!！\n]/);
+      if (cut > 8 && cut <= 56) {
+        description = description.slice(0, cut);
+      } else {
+        description = description.slice(0, 52) + "…";
+      }
+    }
+    return { name: name || fallbackName, description };
+  } catch {
+    return { name: fallbackName, description: "" };
+  }
+}
+
+function scanLocalSkills() {
+  const home = os.homedir();
+  const dirs = [
+    { dir: path.join(home, ".gemini", "config", "skills"), source: "custom" },
+    { dir: path.join(home, ".agents", "skills"), source: "shared" },
+  ];
+  const seen = new Set();
+  const skills = [];
+
+  for (const { dir, source } of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".") || ent.name.startsWith("@")) continue;
+      const fullDir = path.join(dir, ent.name);
+      const skillMd = path.join(fullDir, "SKILL.md");
+      if (!fs.existsSync(skillMd)) continue;
+      const meta = parseSkillFrontmatter(skillMd, ent.name);
+      const key = meta.name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      skills.push({
+        name: meta.name,
+        description: meta.description || "本地已安装技能",
+        source,
+      });
+    }
+  }
+
+  skills.sort((a, b) => {
+    if (a.source !== b.source) return a.source === "custom" ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+  return skills.slice(0, 120);
+}
+
+function syncSkillsToRelay() {
+  const skills = scanLocalSkills();
+  sendJson({ type: "sync_skills", skills });
+}
+
 // ---- Antigravity Tools Local Management API (strictly sanitized, tokens never leave machine) ----
 function resolveAgyToolsConfig() {
   let url = ENV_AGY_TOOLS_URL;
@@ -675,25 +768,38 @@ async function syncAccountsToRelay({ forceRefresh = false } = {}) {
 
 async function switchAgyToolsAccount(accountId) {
   const { url, token } = resolveAgyToolsConfig();
+  const headers = agyToolsHeaders(token);
+  const baseBody = {
+    accountId,
+    account_id: accountId,
+    id: accountId,
+  };
   try {
-    const res = await fetch(`${url}/api/accounts/switch`, {
+    // 1. Switch agy CLI credential slot first
+    const agyRes = await fetch(`${url}/api/accounts/switch`, {
       method: "POST",
-      headers: agyToolsHeaders(token),
-      body: JSON.stringify({
-        accountId,
-        account_id: accountId,
-        id: accountId,
-        targetIde: "agy",
-      }),
+      headers,
+      body: JSON.stringify({ ...baseBody, targetIde: "agy" }),
     });
-    if (res.status === 401 || res.status === 403) {
+    if (agyRes.status === 401 || agyRes.status === 403) {
       return { ok: false, error: "鉴权失败，请检查本机 Antigravity Tools 配置" };
     }
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      return { ok: false, error: `切号失败 (HTTP ${res.status})${txt ? `: ${txt.slice(0, 120)}` : ""}` };
+    if (!agyRes.ok) {
+      const txt = await agyRes.text().catch(() => "");
+      return { ok: false, error: `切号失败 (HTTP ${agyRes.status})${txt ? `: ${txt.slice(0, 120)}` : ""}` };
     }
-    await syncAccountsToRelay({ forceRefresh: false });
+
+    // 2. Also trigger default Antigravity desktop switch so Antigravity Tools
+    //    automatically refreshes/restarts the desktop app & resets quota cache
+    await fetch(`${url}/api/accounts/switch`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(baseBody),
+    }).catch(() => {});
+
+    // Give Antigravity Tools a moment to finish refreshing, then force-refresh account list
+    await new Promise((r) => setTimeout(r, 1200));
+    await syncAccountsToRelay({ forceRefresh: true });
     return { ok: true };
   } catch (err) {
     return { ok: false, error: `无法连接本地 Antigravity Tools: ${err.message}` };
@@ -712,8 +818,52 @@ function resolveTaskCwd(projectPath) {
   return AGY_CWD;
 }
 
+function saveIncomingAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const uploadDir = path.join(os.tmpdir(), "talktalk-uploads");
+  try {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  } catch {
+    return [];
+  }
+  const saved = [];
+  for (const att of attachments.slice(0, 4)) {
+    if (!att || !att.dataBase64) continue;
+    const safeId = path.basename(String(att.id || `${Date.now()}.png`)).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const targetPath = path.join(uploadDir, safeId);
+    try {
+      const buf = Buffer.from(String(att.dataBase64), "base64");
+      if (buf.length > 0) {
+        fs.writeFileSync(targetPath, buf);
+        saved.push({
+          path: targetPath,
+          filename: String(att.filename || safeId),
+        });
+      }
+    } catch (err) {
+      console.warn("[runner] failed to save attachment:", safeId, err.message);
+    }
+  }
+  return saved;
+}
+
+function materializeCloudSkill(cloudSkill) {
+  if (!cloudSkill || !cloudSkill.id || !cloudSkill.content) return null;
+  const safeId = path.basename(String(cloudSkill.id)).replace(/[\\/:*?"<>|]/g, "_");
+  const skillDir = path.join(os.tmpdir(), "talktalk-cloud-skills", safeId);
+  const skillPath = path.join(skillDir, "SKILL.md");
+  try {
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(skillPath, String(cloudSkill.content), "utf8");
+    return skillPath;
+  } catch (err) {
+    console.warn("[runner] failed to materialize cloud skill:", safeId, err.message);
+    return null;
+  }
+}
+
 function runTask(msg) {
-  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
+  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
   const effectiveSessionId = sessionId || roomId;
   const kind = sessionKind === "workspace" ? "workspace" : "assistant";
   const bot = botId ? BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" } : null;
@@ -724,18 +874,96 @@ function runTask(msg) {
   const displayActor = bot ? bot.name : "工作台";
   const effectiveCwd = resolveTaskCwd(projectPath);
 
-  const prompt = buildPrompt({
-    bot,
-    sessionKind: kind,
-    userText,
-    senderLabel: senderLabel || "老板",
-    missedMessages,
-    totalMissedCount,
-    hasExistingConversation: Boolean(existingConvId),
-    lastInvokedBotId,
-    projectName: project || "",
-    effectiveCwd,
-  });
+  const savedAttachments = saveIncomingAttachments(attachments);
+  let effectiveUserText = (userText || "").trim();
+  if (savedAttachments.length > 0) {
+    const lines = savedAttachments.map((a, idx) => `${idx + 1}. ${a.path} (原文件名: ${a.filename})`);
+    effectiveUserText = `${effectiveUserText}\n\n[老板随消息发送了 ${savedAttachments.length} 张图片，已保存到本机路径，请务必先调用 read_file 工具查看这些图片再作答]\n${lines.join("\n")}`.trim();
+  }
+
+  // Handle pure /compact command directly via `agy conversations compact -y <convId>`
+  if (/^\/compact\s*$/i.test(effectiveUserText)) {
+    if (!existingConvId) {
+      sendJson({
+        type: "task_done",
+        taskId,
+        text: "当前是全新会话，还没有历史上下文可压缩。",
+        durationSec: 0,
+      });
+      return;
+    }
+    const startTs = Date.now();
+    sendJson({
+      type: "task_status",
+      taskId,
+      statusText: `${NODE_NAME} 正在压缩当前会话上下文...`,
+    });
+    const compactChild = spawn(AGY_BIN, ["conversations", "compact", "-y", existingConvId], {
+      cwd: effectiveCwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    });
+    runningChildren.set(taskId, compactChild);
+    let outBuf = "";
+    let errBuf = "";
+    compactChild.stdout.on("data", (c) => (outBuf += c.toString("utf8")));
+    compactChild.stderr.on("data", (c) => (errBuf += c.toString("utf8")));
+    compactChild.on("error", (err) => {
+      runningChildren.delete(taskId);
+      sendJson({ type: "task_error", taskId, error: `压缩上下文失败：${err.message}` });
+    });
+    compactChild.on("close", (code) => {
+      runningChildren.delete(taskId);
+      const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+      const summary = (outBuf || errBuf || "").trim();
+      if (code === 0) {
+        sendJson({
+          type: "task_done",
+          taskId,
+          text: summary
+            ? `上下文压缩完成：\n\`\`\`\n${summary}\n\`\`\``
+            : "当前会话上下文已压缩完成（原记录已自动保留备份）。",
+          durationSec: sec,
+        });
+      } else {
+        sendJson({
+          type: "task_error",
+          taskId,
+          error: summary || `压缩失败（退出码 ${code}）`,
+        });
+      }
+    });
+    return;
+  }
+
+  // Materialize cloud-hosted skill into temp dir (zero local residue, works on any fresh machine!)
+  const localCloudSkillPath = materializeCloudSkill(cloudSkill);
+  if (localCloudSkillPath) {
+    const taskBody = (cloudSkill.userArgs || "").trim() || "请按照该技能规范引导老板开始操作。";
+    const attachmentNote =
+      savedAttachments.length > 0
+        ? `\n\n[随消息附带的图片路径，请先用 read_file 查看]\n${savedAttachments.map((a, idx) => `${idx + 1}. ${a.path} (${a.filename})`).join("\n")}`
+        : "";
+    effectiveUserText = `[调用云端统一托管技能：${cloudSkill.name}（分类：${cloudSkill.category || "自建技能"}）]\n请先调用 read_file 读取以下从云端同步的最新 SKILL.md 规范并严格执行：\n- ${localCloudSkillPath}\n\n[老板的具体任务]\n${taskBody}${attachmentNote}`;
+  }
+
+  // Pass built-in slash commands (/plan, /boost, /goal, etc.) raw at the start so agy expands them natively
+  const isBuiltinSlashCommand = !localCloudSkillPath && /^\/[^\s/]+/.test(effectiveUserText);
+  const prompt = isBuiltinSlashCommand
+    ? effectiveUserText
+    : buildPrompt({
+        bot,
+        sessionKind: kind,
+        userText: effectiveUserText,
+        senderLabel: senderLabel || "老板",
+        missedMessages,
+        totalMissedCount,
+        hasExistingConversation: Boolean(existingConvId),
+        lastInvokedBotId,
+        projectName: project || "",
+        effectiveCwd,
+      });
 
   const args = [
     "--model",
@@ -1014,6 +1242,7 @@ async function connectRelay() {
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
     syncProjectsToRelay();
+    syncSkillsToRelay();
     syncAccountsToRelay();
   });
 
@@ -1042,6 +1271,7 @@ async function connectRelay() {
 
     if (msg.type === "refresh_projects") {
       syncProjectsToRelay();
+    syncSkillsToRelay();
       return;
     }
 

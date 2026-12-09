@@ -1,17 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
   Clock,
   Copy,
   Cpu,
+  Download,
   RefreshCw,
   Sparkles,
+  X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import { MarkdownContent } from "@/components/MarkdownContent";
 import { MediaAttachments } from "@/components/MediaAttachments";
-import { cn, formatTime } from "@/lib/utils";
+import { apiUrl, cn, formatTime } from "@/lib/utils";
 import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
 
 interface MessageListProps {
@@ -77,11 +79,60 @@ export function MessageList({
   token,
   onQuickPrompt,
 }: MessageListProps) {
-  const endRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const stickToBottomRef = useRef(true);
+  const ignoreScrollUntilRef = useRef(0);
+  const [lightboxImg, setLightboxImg] = useState<{ url: string; filename: string } | null>(null);
 
+  const snapToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    ignoreScrollUntilRef.current = performance.now() + 80;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  const handleScroll = () => {
+    if (performance.now() < ignoreScrollUntilRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom < 120;
+  };
+
+  // Instant jump to bottom before paint when switching sessions
+  useLayoutEffect(() => {
+    const sid = session?.id || null;
+    if (sid !== lastSessionIdRef.current) {
+      lastSessionIdRef.current = sid;
+      stickToBottomRef.current = true;
+      snapToBottom();
+    }
+  }, [session?.id, messages.length]);
+
+  // Follow new messages / streaming deltas when stuck to bottom
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, messages[messages.length - 1]?.text, messages[messages.length - 1]?.statusText]);
+    if (!stickToBottomRef.current) return;
+    snapToBottom();
+  }, [
+    messages.length,
+    messages[messages.length - 1]?.text,
+    messages[messages.length - 1]?.statusText,
+  ]);
+
+  // Keep snapped to bottom when async videos/images expand content height
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        snapToBottom();
+      }
+    });
+    ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [session?.id, messages.length > 0]);
 
   const getBot = (id?: string | null) => bots.find((b) => b.id === id) || null;
 
@@ -139,8 +190,12 @@ export function MessageList({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 pt-4 pb-6 md:px-6">
-      <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      className="flex-1 overflow-y-auto px-4 pt-4 pb-6 md:px-6"
+    >
+      <div ref={contentRef} className="mx-auto flex max-w-[780px] flex-col gap-5">
         {messages.map((msg) => {
           if (msg.role === "system") {
             return (
@@ -153,17 +208,43 @@ export function MessageList({
           }
 
           if (msg.role === "user") {
+            const imgs = Array.isArray(msg.attachments) ? msg.attachments : [];
             return (
               <div
                 key={msg.id}
                 className="group flex flex-col items-end animate-fade-up"
               >
-                <div
-                  className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
-                  style={{ boxShadow: "var(--shadow-soft)" }}
-                >
-                  {msg.text}
-                </div>
+                {imgs.length > 0 && (
+                  <div className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-2 md:max-w-[72%]">
+                    {imgs.map((att) => {
+                      const imgSrc = `${apiUrl(att.url)}?token=${encodeURIComponent(token)}`;
+                      return (
+                        <button
+                          key={att.id}
+                          type="button"
+                          onClick={() => setLightboxImg({ url: imgSrc, filename: att.filename })}
+                          className="group/img relative overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-soft)] transition-transform hover:scale-[1.02]"
+                          title={`查看大图：${att.filename}`}
+                        >
+                          <img
+                            src={imgSrc}
+                            alt={att.filename}
+                            loading="lazy"
+                            className="max-h-[220px] max-w-[240px] object-cover"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {msg.text && (
+                  <div
+                    className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
+                    style={{ boxShadow: "var(--shadow-soft)" }}
+                  >
+                    {msg.text}
+                  </div>
+                )}
                 <div className="mt-1 flex items-center gap-1.5 pr-1 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
                   <span>{formatTime(msg.createdAt)}</span>
                 </div>
@@ -281,8 +362,45 @@ export function MessageList({
             </div>
           );
         })}
-        <div ref={endRef} className="h-1" />
+        <div className="h-1" />
       </div>
+
+      {/* User Image Lightbox */}
+      {lightboxImg && (
+        <div
+          onClick={() => setLightboxImg(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-3"
+          >
+            <img
+              src={lightboxImg.url}
+              alt={lightboxImg.filename}
+              className="max-h-[82vh] max-w-[90vw] rounded-[16px] object-contain shadow-2xl"
+            />
+            <div className="flex items-center gap-2 rounded-full bg-black/60 px-3.5 py-1.5 text-[12px] text-white/90 backdrop-blur-md">
+              <span className="max-w-[220px] truncate">{lightboxImg.filename}</span>
+              <a
+                href={lightboxImg.url}
+                download={lightboxImg.filename}
+                className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-white hover:bg-white/25"
+              >
+                <Download size={12} />
+                <span>下载</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setLightboxImg(null)}
+                className="rounded-full p-1 hover:bg-white/20"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

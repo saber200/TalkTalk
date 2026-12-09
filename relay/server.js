@@ -9,6 +9,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
 const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
+const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+const CLOUD_SKILLS_DIR = path.join(DATA_DIR, "skills");
+const CLOUD_SKILLS_CATALOG_FILE = path.join(DATA_DIR, "skills-catalog.json");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const PROJECTS_FILE = path.join(DATA_DIR, "projects.json");
@@ -21,7 +24,14 @@ const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, ""
 // Optional legacy static runner token (deprecated in favor of cloud-managed per-device tokens)
 const LEGACY_RUNNER_TOKEN = (process.env.TALKTALK_RUNNER_TOKEN || "").trim();
 
+// Hindsight Cloud Memory API (co-located on 127.0.0.1:8888 in cloud; overridable via env)
+const HINDSIGHT_API_URL = (process.env.HINDSIGHT_API_URL || "http://127.0.0.1:8888").replace(/\/+$/, "");
+const HINDSIGHT_BANK_ID = (process.env.HINDSIGHT_BANK_ID || "antigravity").trim();
+const HINDSIGHT_API_TOKEN = (process.env.HINDSIGHT_API_TOKEN || "").trim();
+
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(CLOUD_SKILLS_DIR, { recursive: true });
 
 // Persistent HMAC signing secret for 90-day user sessions
 function loadOrCreateSecret() {
@@ -312,6 +322,377 @@ function readJsonBody(req, maxBytes = 16 * 1024) {
 function sendJson(res, status, obj) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(obj));
+}
+
+// ---- Hindsight Cloud Memory Proxy ----
+async function hindsightRequest(apiPath, options = {}) {
+  const url = `${HINDSIGHT_API_URL}${apiPath}`;
+  const headers = {
+    Accept: "application/json",
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(HINDSIGHT_API_TOKEN ? { Authorization: `Bearer ${HINDSIGHT_API_TOKEN}` } : {}),
+    ...(options.headers || {}),
+  };
+  const resp = await fetch(url, {
+    ...options,
+    headers,
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await resp.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!resp.ok) {
+    const detail = (json && (json.detail || json.error || json.message)) || text || `HTTP ${resp.status}`;
+    const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    err.statusCode = resp.status;
+    throw err;
+  }
+  return json;
+}
+
+function parseEntitiesField(raw) {
+  if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function makeShortLabel(text, maxLen = 28) {
+  const clean = String(text || "").split("|")[0].replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen - 1) + "…";
+}
+
+async function fetchMemoryGraphData() {
+  const bankEnc = encodeURIComponent(HINDSIGHT_BANK_ID);
+  const [listData, graphData] = await Promise.all([
+    hindsightRequest(`/v1/default/banks/${bankEnc}/memories/list?limit=2000`),
+    hindsightRequest(`/v1/default/banks/${bankEnc}/graph?limit=2000`),
+  ]);
+
+  const items = Array.isArray(listData?.items) ? listData.items : [];
+  const rawEdges = Array.isArray(graphData?.edges) ? graphData.edges : [];
+
+  const nodeMap = new Map();
+  const tagCounts = new Map();
+  const byType = { observation: 0, world: 0, experience: 0 };
+  let validCount = 0;
+  let invalidatedCount = 0;
+
+  for (const item of items) {
+    const id = String(item.id || "");
+    if (!id) continue;
+    const factType = item.fact_type || "world";
+    const state = item.state || "valid";
+    const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean) : [];
+    const entities = parseEntitiesField(item.entities);
+    const sourceMemoryIds = Array.isArray(item.source_memory_ids)
+      ? item.source_memory_ids.map(String)
+      : [];
+
+    if (factType === "observation") byType.observation += 1;
+    else if (factType === "experience") byType.experience += 1;
+    else byType.world += 1;
+
+    if (state === "invalidated") invalidatedCount += 1;
+    else validCount += 1;
+
+    for (const t of tags) {
+      tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+    }
+
+    nodeMap.set(id, {
+      id,
+      label: makeShortLabel(item.text, 26),
+      text: String(item.text || ""),
+      factType,
+      context: item.context || "",
+      date: item.date || item.mentioned_at || item.updated_at || "",
+      mentionedAt: item.mentioned_at || null,
+      occurredStart: item.occurred_start || null,
+      occurredEnd: item.occurred_end || null,
+      entities,
+      tags,
+      state,
+      invalidationReason: item.invalidation_reason || null,
+      documentId: item.document_id || null,
+      sourceMemoryIds,
+      degree: 0,
+    });
+  }
+
+  // Merge edges: 1) derived edges from observation.source_memory_ids
+  const edgeDedup = new Map();
+  for (const node of nodeMap.values()) {
+    for (const srcId of node.sourceMemoryIds) {
+      if (!nodeMap.has(srcId) || srcId === node.id) continue;
+      const key = `derived:${node.id}->${srcId}`;
+      if (!edgeDedup.has(key)) {
+        edgeDedup.set(key, {
+          id: key,
+          source: node.id,
+          target: srcId,
+          linkType: "derived",
+          weight: 1.0,
+          entityName: "",
+        });
+      }
+    }
+  }
+
+  // 2) native graph edges from Hindsight
+  for (const raw of rawEdges) {
+    const d = raw?.data || raw;
+    if (!d) continue;
+    const source = String(d.source || "");
+    const target = String(d.target || "");
+    if (!source || !target || source === target) continue;
+    if (!nodeMap.has(source) || !nodeMap.has(target)) continue;
+
+    const linkType = String(d.linkType || "semantic");
+    const weight = Number(d.weight ?? 0.5);
+    const entityName = String(d.entityName || "");
+    const directed = linkType === "caused_by" || linkType === "derived";
+    const [a, b] = directed ? [source, target] : source < target ? [source, target] : [target, source];
+    const key = `${linkType}:${a}<->${b}`;
+    const existing = edgeDedup.get(key);
+    if (!existing || weight > existing.weight) {
+      edgeDedup.set(key, {
+        id: key,
+        source: a,
+        target: b,
+        linkType,
+        weight,
+        entityName: entityName || existing?.entityName || "",
+      });
+    } else if (entityName && existing.entityName && !existing.entityName.includes(entityName)) {
+      existing.entityName = `${existing.entityName}, ${entityName}`;
+    }
+  }
+
+  // Prune ultra-dense non-structural edges per node to keep the network legible & fast
+  const allEdges = Array.from(edgeDedup.values());
+  const structural = [];
+  const soft = [];
+  for (const e of allEdges) {
+    if (e.linkType === "derived" || e.linkType === "caused_by") {
+      structural.push(e);
+    } else {
+      soft.push(e);
+    }
+  }
+  soft.sort((a, b) => b.weight - a.weight);
+
+  const perNodeTypeCount = new Map();
+  const MAX_PER_NODE_TYPE = { entity: 8, semantic: 6, temporal: 4 };
+  const keptEdges = [...structural];
+
+  for (const e of soft) {
+    const cap = MAX_PER_NODE_TYPE[e.linkType] || 6;
+    const kA = `${e.source}:${e.linkType}`;
+    const kB = `${e.target}:${e.linkType}`;
+    const cA = perNodeTypeCount.get(kA) || 0;
+    const cB = perNodeTypeCount.get(kB) || 0;
+    if (cA >= cap && cB >= cap) continue;
+    perNodeTypeCount.set(kA, cA + 1);
+    perNodeTypeCount.set(kB, cB + 1);
+    keptEdges.push(e);
+  }
+
+  const edgeCounts = { derived: 0, caused_by: 0, entity: 0, semantic: 0, temporal: 0 };
+  for (const e of keptEdges) {
+    edgeCounts[e.linkType] = (edgeCounts[e.linkType] || 0) + 1;
+    const nA = nodeMap.get(e.source);
+    const nB = nodeMap.get(e.target);
+    if (nA) nA.degree += 1;
+    if (nB) nB.degree += 1;
+  }
+
+  const topTags = Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 24)
+    .map(([tag, count]) => ({ tag, count }));
+
+  return {
+    bankId: HINDSIGHT_BANK_ID,
+    fetchedAt: new Date().toISOString(),
+    nodes: Array.from(nodeMap.values()),
+    edges: keptEdges,
+    stats: {
+      total: nodeMap.size,
+      valid: validCount,
+      invalidated: invalidatedCount,
+      byType,
+      topTags,
+      edgeCounts,
+    },
+  };
+}
+
+// ---- Cloud-Hosted Unified Skills Registry ----
+const DEFAULT_SKILL_META = {
+  "jimeng-drama": {
+    category: "影视与短片创作",
+    hint: "短剧/漫剧全流程：剧本、分镜、角色场景图与成片",
+  },
+  "dreamina-canvas-cli": {
+    category: "影视与短片创作",
+    hint: "即梦画布创作：文生图、图生图、文生视频与配音音乐",
+  },
+  "libtv-cli": {
+    category: "影视与短片创作",
+    hint: "LibTV 官方 CLI：画布、节点、模型与素材管理",
+  },
+  "laotang-storycraft-zh": {
+    category: "影视与短片创作",
+    hint: "中文故事与剧本创作：构思、扩写、续写与剧本诊断",
+  },
+  "导演运镜与机位构图": {
+    category: "影视与短片创作",
+    hint: "剧本/提示词转专业机位、运镜与竖屏 9:16 分镜方案",
+  },
+  "video-link-analyzer": {
+    category: "影视与短片创作",
+    hint: "B站/抖音/小红书/YouTube 链接拉片与竞品拆解",
+  },
+  "huashu-nuwa": {
+    category: "思维视角与人物蒸馏",
+    hint: "女娲造人：深度调研并蒸馏人物思维框架生成专属 Skill",
+  },
+  "elon-musk-perspective": {
+    category: "思维视角与人物蒸馏",
+    hint: "马斯克视角：第一性原理、成本拆解与五步算法分析",
+  },
+  "tim-burton-perspective": {
+    category: "思维视角与人物蒸馏",
+    hint: "蒂姆·波顿美学视角：强轮廓视觉意象与暗黑童话分镜顾问",
+  },
+  "douyin-open-cli": {
+    category: "平台运营与效率工具",
+    hint: "抖音开放平台 CLI：作品分析、评论查询与 AI 分身管理",
+  },
+  "skill-distiller": {
+    category: "平台运营与效率工具",
+    hint: "审查、精简与脱水重构外部或冗长的 SKILL.md 文档",
+  },
+  "tencent-lighthouse-expert": {
+    category: "平台运营与效率工具",
+    hint: "腾讯云轻量应用服务器（Lighthouse）运维与管理专家",
+  },
+};
+
+const SKILL_CATEGORY_ORDER = [
+  "影视与短片创作",
+  "思维视角与人物蒸馏",
+  "平台运营与效率工具",
+  "其他云端技能",
+];
+
+function parseSkillMdMeta(filePath, fallbackName) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").slice(0, 4096);
+    const fmMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+    if (!fmMatch) return { name: fallbackName, description: "" };
+    const block = fmMatch[1];
+    let name = fallbackName;
+    const nameMatch = block.match(/^name:\s*(.+)$/m);
+    if (nameMatch) name = nameMatch[1].trim().replace(/^["']|["']$/g, "");
+    let description = "";
+    const lines = block.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^description:\s*(.*)$/);
+      if (m) {
+        const parts = [];
+        const first = m[1].trim();
+        if (first && first !== "|" && first !== ">") parts.push(first.replace(/^["']|["']$/g, ""));
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^\s+/.test(lines[j])) parts.push(lines[j].trim());
+          else break;
+        }
+        description = parts.join(" ").replace(/\s+/g, " ").trim();
+        break;
+      }
+    }
+    if (description.length > 52) {
+      const cut = description.search(/[。；;!！\n]/);
+      description = cut > 8 && cut <= 54 ? description.slice(0, cut) : description.slice(0, 50) + "…";
+    }
+    return { name: name || fallbackName, description };
+  } catch {
+    return { name: fallbackName, description: "" };
+  }
+}
+
+function loadSkillCatalogOverrides() {
+  try {
+    if (fs.existsSync(CLOUD_SKILLS_CATALOG_FILE)) {
+      return JSON.parse(fs.readFileSync(CLOUD_SKILLS_CATALOG_FILE, "utf8")) || {};
+    }
+  } catch {}
+  return {};
+}
+
+function loadCloudSkills() {
+  if (!fs.existsSync(CLOUD_SKILLS_DIR)) return [];
+  const overrides = loadSkillCatalogOverrides();
+  const entries = fs.readdirSync(CLOUD_SKILLS_DIR, { withFileTypes: true });
+  const skills = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name.startsWith("@")) continue;
+    const skillMd = path.join(CLOUD_SKILLS_DIR, ent.name, "SKILL.md");
+    if (!fs.existsSync(skillMd)) continue;
+    const parsed = parseSkillMdMeta(skillMd, ent.name);
+    const preset = overrides[ent.name] || overrides[parsed.name] || DEFAULT_SKILL_META[ent.name] || DEFAULT_SKILL_META[parsed.name] || {};
+    skills.push({
+      id: ent.name,
+      name: parsed.name || ent.name,
+      category: preset.category || "其他云端技能",
+      description: preset.hint || parsed.description || "云端托管自建技能",
+      source: "cloud",
+    });
+  }
+  skills.sort((a, b) => {
+    const ca = SKILL_CATEGORY_ORDER.indexOf(a.category);
+    const cb = SKILL_CATEGORY_ORDER.indexOf(b.category);
+    const oa = ca === -1 ? 99 : ca;
+    const ob = cb === -1 ? 99 : cb;
+    if (oa !== ob) return oa - ob;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+  return skills;
+}
+
+function resolveCloudSkillForText(userText) {
+  const m = String(userText || "").trim().match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return null;
+  const cmdName = m[1].trim();
+  const restArgs = (m[2] || "").trim();
+  const all = loadCloudSkills();
+  const matched = all.find(
+    (s) => s.id.toLowerCase() === cmdName.toLowerCase() || s.name.toLowerCase() === cmdName.toLowerCase()
+  );
+  if (!matched) return null;
+  const skillDir = path.join(CLOUD_SKILLS_DIR, matched.id);
+  const skillMd = path.join(skillDir, "SKILL.md");
+  if (!fs.existsSync(skillMd)) return null;
+  try {
+    const content = fs.readFileSync(skillMd, "utf8").slice(0, 48000);
+    return {
+      id: matched.id,
+      name: matched.name,
+      category: matched.category,
+      description: matched.description,
+      content,
+      userArgs: restArgs,
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ---- Bots, Sessions & Models ----
@@ -687,7 +1068,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板" }) {
+function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [] }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -775,6 +1156,32 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
   runner.busyTasks.add(taskId);
   broadcastNodes();
 
+  // Hydrate image attachments from UPLOADS_DIR so the target Runner can save locally for agy read_file
+  const runnerAttachments = [];
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    for (const att of attachments.slice(0, 4)) {
+      const safeId = path.basename(String(att.id || ""));
+      if (!safeId) continue;
+      const diskPath = path.join(UPLOADS_DIR, safeId);
+      if (diskPath.startsWith(UPLOADS_DIR) && fs.existsSync(diskPath)) {
+        try {
+          const buf = fs.readFileSync(diskPath);
+          runnerAttachments.push({
+            id: safeId,
+            filename: String(att.filename || safeId),
+            mime: String(att.mime || "image/png"),
+            dataBase64: buf.toString("base64"),
+          });
+        } catch (err) {
+          console.warn("[relay] failed to read attachment for runner:", safeId, err.message);
+        }
+      }
+    }
+  }
+
+  // Hydrate cloud-hosted skill if user invoked /<cloud-skill>
+  const cloudSkill = resolveCloudSkillForText(userText);
+
   safeSend(runner.ws, {
     type: "run_task",
     taskId,
@@ -787,6 +1194,8 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     project: session.project || null,
     projectPath: session.projectPath || null,
     userText,
+    attachments: runnerAttachments,
+    cloudSkill,
     senderLabel,
     targetSeq: botMsg.seq,
     missedMessages,
@@ -1141,7 +1550,21 @@ function handleClientEvent(ws, user, msg) {
     const targetId = msg.sessionId || msg.roomId;
     const sess = findSession(targetId);
     const text = String(msg.text || "").trim();
-    if (!sess || !text) return;
+    const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+    const attachments = rawAttachments
+      .slice(0, 4)
+      .map((a) => {
+        const safeId = path.basename(String(a?.id || ""));
+        if (!safeId) return null;
+        return {
+          id: safeId,
+          filename: String(a?.filename || safeId).slice(0, 120),
+          mime: String(a?.mime || "image/png").slice(0, 64),
+          url: `/api/upload/${encodeURIComponent(safeId)}`,
+        };
+      })
+      .filter(Boolean);
+    if (!sess || (!text && attachments.length === 0)) return;
 
     if (sess.kind === "workspace" && Object.prototype.hasOwnProperty.call(msg, "invokeBotId")) {
       sess.invokeBotId = msg.invokeBotId && BOTS.some((b) => b.id === msg.invokeBotId) ? msg.invokeBotId : null;
@@ -1149,7 +1572,7 @@ function handleClientEvent(ws, user, msg) {
 
     const hadMessages = getRoomMessages(sess.id).some((m) => m.role === "user");
     if (!sess.customTitle && !hadMessages) {
-      sess.title = makeTitleFromText(text);
+      sess.title = text ? makeTitleFromText(text) : "图片对话";
     }
     sess.updatedAt = Date.now();
     scheduleSaveSessions();
@@ -1161,6 +1584,7 @@ function handleClientEvent(ws, user, msg) {
       roomId: sess.id,
       role: "user",
       text,
+      attachments: attachments.length > 0 ? attachments : undefined,
       createdAt: Date.now(),
     });
     broadcastClients({ type: "message_new", message: userMsg });
@@ -1169,9 +1593,10 @@ function handleClientEvent(ws, user, msg) {
       session: sess,
       nodeId: msg.nodeId || null,
       model: msg.model || null,
-      userText: text,
+      userText: text || "请查看我发送的图片并回复。",
       userSeq: userMsg.seq,
       senderLabel: "老板",
+      attachments,
     });
     return;
   }
@@ -1585,6 +2010,190 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ---- Authenticated User Image Upload & Serving APIs ----
+  if (relPath === "/api/upload" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 18 * 1024 * 1024);
+      const mime = String(body.mime || "").toLowerCase().trim();
+      const allowedExts = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+      };
+      const ext = allowedExts[mime];
+      if (!ext) {
+        sendJson(res, 400, { error: "目前仅支持 PNG / JPG / WEBP / GIF 图片" });
+        return;
+      }
+      const rawB64 = String(body.dataBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+      if (!rawB64) {
+        sendJson(res, 400, { error: "图片内容为空" });
+        return;
+      }
+      const buf = Buffer.from(rawB64, "base64");
+      if (!buf.length || buf.length > 12 * 1024 * 1024) {
+        sendJson(res, 400, { error: "单张图片不能超过 12MB" });
+        return;
+      }
+      const id = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${ext}`;
+      const fullPath = path.join(UPLOADS_DIR, id);
+      fs.writeFileSync(fullPath, buf);
+      const filename = String(body.filename || `image.${ext}`).slice(0, 120);
+      sendJson(res, 200, {
+        id,
+        filename,
+        mime,
+        size: buf.length,
+        url: `/api/upload/${encodeURIComponent(id)}`,
+      });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message || "图片上传失败" });
+    }
+    return;
+  }
+
+  if (relPath.startsWith("/api/upload/") && req.method === "GET") {
+    const queryToken = parsed.searchParams.get("token") || "";
+    const user = getBearerUser(req) || verifySessionToken(queryToken);
+    if (!user) {
+      res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Unauthorized");
+      return;
+    }
+    const rawName = decodeURIComponent(relPath.slice("/api/upload/".length));
+    const safeName = path.basename(rawName);
+    const fullPath = path.join(UPLOADS_DIR, safeName);
+    if (!safeName || !fullPath.startsWith(UPLOADS_DIR) || !fs.existsSync(fullPath)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    const imgMime =
+      ext === ".png"
+        ? "image/png"
+        : ext === ".webp"
+          ? "image/webp"
+          : ext === ".gif"
+            ? "image/gif"
+            : "image/jpeg";
+    res.writeHead(200, {
+      "Content-Type": imgMime,
+      "Cache-Control": "private, max-age=86400",
+    });
+    fs.createReadStream(fullPath).pipe(res);
+    return;
+  }
+
+  // ---- Authenticated Cloud Skills API ----
+  if (relPath === "/api/skills" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    sendJson(res, 200, { skills: loadCloudSkills() });
+    return;
+  }
+
+  // ---- Authenticated Hindsight Memory Graph APIs ----
+  if (relPath === "/api/memory/graph" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const data = await fetchMemoryGraphData();
+      sendJson(res, 200, data);
+    } catch (err) {
+      sendJson(res, 502, { error: `记忆库连接失败：${err.message}` });
+    }
+    return;
+  }
+
+  if (relPath === "/api/memory/item" && req.method === "PATCH") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 64 * 1024);
+      const memoryId = String(body.memoryId || "").trim();
+      if (!memoryId) {
+        sendJson(res, 400, { error: "缺少 memoryId" });
+        return;
+      }
+      const payload = {};
+      if (typeof body.text === "string") payload.text = body.text;
+      if (typeof body.context === "string") payload.context = body.context;
+      if (typeof body.factType === "string" && (body.factType === "world" || body.factType === "experience")) {
+        payload.fact_type = body.factType;
+      }
+      if (Array.isArray(body.entities)) {
+        payload.entities = body.entities.map((e) => String(e).trim()).filter(Boolean);
+        payload.resolve_entities = body.resolveEntities === true;
+      }
+      if (Object.keys(payload).length === 0) {
+        sendJson(res, 400, { error: "没有可更新的字段" });
+        return;
+      }
+      const result = await hindsightRequest(
+        `/v1/default/banks/${encodeURIComponent(HINDSIGHT_BANK_ID)}/memories/${encodeURIComponent(memoryId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        }
+      );
+      sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      sendJson(res, err.statusCode || 502, { error: err.message || "更新记忆失败" });
+    }
+    return;
+  }
+
+  if (relPath === "/api/memory/invalidate" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const memoryId = String(body.memoryId || "").trim();
+      if (!memoryId) {
+        sendJson(res, 400, { error: "缺少 memoryId" });
+        return;
+      }
+      const restore = body.restore === true;
+      const payload = {
+        state: restore ? "valid" : "invalidated",
+      };
+      if (!restore && typeof body.reason === "string" && body.reason.trim()) {
+        payload.reason = body.reason.trim();
+      }
+      const result = await hindsightRequest(
+        `/v1/default/banks/${encodeURIComponent(HINDSIGHT_BANK_ID)}/memories/${encodeURIComponent(memoryId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        }
+      );
+      sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      sendJson(res, err.statusCode || 502, { error: err.message || "状态更新失败" });
+    }
+    return;
+  }
+
   // ---- Static Files ----
   let fileRel = relPath === "/" ? "/index.html" : relPath;
   const safePath = path.normalize(fileRel).replace(/^(\.\.[/\\])+/, "");
@@ -1716,6 +2325,7 @@ server.on("upgrade", (req, socket, head) => {
         bots: BOTS,
         sessions: publicSessions(),
         projects: projectsByNode,
+        cloudSkills: loadCloudSkills(),
         accountsByNode,
         models: MODELS,
         nodes: publicNodes(),

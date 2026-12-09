@@ -1,26 +1,129 @@
-import { useEffect, useMemo, useRef, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import {
   ArrowUp,
   Brain,
   Check,
   ChevronDown,
   Cpu,
+  ImagePlus,
   Layers,
+  Loader2,
+  Slash,
   Sparkles,
   Square,
+  Terminal,
   Wand2,
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import { Popover } from "@/components/ui/Popover";
-import { cn, cleanNodeName } from "@/lib/utils";
-import type { BotInfo, DeviceInfo, ModelInfo, RunnerNode, SessionInfo } from "@/types";
+import { apiUrl, cn, cleanNodeName } from "@/lib/utils";
+import type {
+  BotInfo,
+  ChatAttachment,
+  CloudSkillInfo,
+  DeviceInfo,
+  ModelInfo,
+  RunnerNode,
+  SessionInfo,
+} from "@/types";
+
+interface SlashCommandItem {
+  id: string;
+  cmd: string;
+  category: string;
+  description: string;
+  kind: "builtin" | "cloud";
+  standalone?: boolean;
+}
+
+const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    id: "builtin-compact",
+    cmd: "/compact",
+    category: "agy 内置命令",
+    description: "压缩当前对话上下文，释放窗口并省 token",
+    kind: "builtin",
+    standalone: true,
+  },
+  {
+    id: "builtin-plan",
+    cmd: "/plan",
+    category: "agy 内置命令",
+    description: "先制定分步执行计划，确认后再动手改代码",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-boost",
+    cmd: "/boost",
+    category: "agy 内置命令",
+    description: "深度思考模式：战略规划 + 多视角 + 严格验收",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-goal",
+    cmd: "/goal",
+    category: "agy 内置命令",
+    description: "长任务攻坚模式：死磕到底，不达目标不收工",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-grill",
+    cmd: "/grill-me",
+    category: "agy 内置命令",
+    description: "交互式灵魂拷问：通过一问一答帮你理清方案细节",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-learn",
+    cmd: "/learn",
+    category: "agy 内置命令",
+    description: "把这次纠正或踩坑经验沉淀下来，以后自动遵守",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-browser",
+    cmd: "/browser",
+    category: "agy 内置命令",
+    description: "启用浏览器自动化，上网检索或操作网页应用",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-schedule",
+    cmd: "/schedule",
+    category: "agy 内置命令",
+    description: "设置一次性定时提醒或周期性自动巡检任务",
+    kind: "builtin",
+  },
+  {
+    id: "builtin-teamwork",
+    cmd: "/teamwork",
+    category: "agy 内置命令",
+    description: "召唤多 Agent 小队并行协作，适合大型复杂项目",
+    kind: "builtin",
+  },
+];
 
 interface ComposerProps {
   value: string;
   onChange: (val: string) => void;
   onSend: () => void;
   onStop: () => void;
+  token: string;
+  cloudSkills: CloudSkillInfo[];
+  attachments: ChatAttachment[];
+  onAddAttachment: (att: ChatAttachment) => void;
+  onRemoveAttachment: (id: string) => void;
+  onToast: (text: string, level?: "info" | "success" | "error") => void;
   connected: boolean;
   isBusy: boolean;
   session: SessionInfo | null;
@@ -67,11 +170,60 @@ function formatFamilyLabel(family: string, fallback?: string): string {
     .join(" ");
 }
 
+async function prepareImagePayload(file: File): Promise<{ mime: string; dataBase64: string; filename: string }> {
+  const filename = file.name || `image-${Date.now()}.png`;
+  // Keep GIF as-is; softly compress large PNG/JPG/WEBP above 1.8MB or >2048px so upload is instant
+  if (file.type === "image/gif" || file.size <= 1.8 * 1024 * 1024) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+    return {
+      mime: file.type || "image/png",
+      dataBase64: dataUrl,
+      filename,
+    };
+  }
+
+  const bitmapUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("解析图片失败"));
+      el.src = bitmapUrl;
+    });
+    const maxDim = 2048;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("画布初始化失败");
+    ctx.drawImage(img, 0, 0, w, h);
+    const outMime = file.type === "image/png" && file.size < 4 * 1024 * 1024 ? "image/png" : "image/jpeg";
+    const dataUrl = canvas.toDataURL(outMime, 0.88);
+    return { mime: outMime, dataBase64: dataUrl, filename };
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+}
+
 export function Composer({
   value,
   onChange,
   onSend,
   onStop,
+  token,
+  cloudSkills,
+  attachments,
+  onAddAttachment,
+  onRemoveAttachment,
+  onToast,
   connected,
   isBusy,
   session,
@@ -86,6 +238,70 @@ export function Composer({
   onSetInvokeBot,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [slashManualOpen, setSlashManualOpen] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+
+  // Detect `/query` at the beginning of input (before any whitespace)
+  const slashMatch = useMemo(() => {
+    const m = value.match(/^\/([^\s]*)$/);
+    return m ? m[1].toLowerCase() : null;
+  }, [value]);
+
+  const slashMenuOpen = slashMatch !== null || slashManualOpen;
+
+  const filteredSlashItems = useMemo(() => {
+    const cloudItems: SlashCommandItem[] = (cloudSkills || []).map((s) => ({
+      id: `cloud-${s.id}`,
+      cmd: `/${s.name}`,
+      category: s.category || "云端自建技能",
+      description: s.description || "云端托管自建技能",
+      kind: "cloud",
+    }));
+    const all = [...BUILTIN_SLASH_COMMANDS, ...cloudItems];
+    const q = (slashMatch || "").trim();
+    if (!q) return all;
+    return all.filter(
+      (item) =>
+        item.cmd.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+    );
+  }, [cloudSkills, slashMatch]);
+
+  const groupedSlashItems = useMemo(() => {
+    const groups: Array<{ category: string; items: Array<{ item: SlashCommandItem; flatIdx: number }> }> = [];
+    const map = new Map<string, Array<{ item: SlashCommandItem; flatIdx: number }>>();
+    filteredSlashItems.forEach((item, flatIdx) => {
+      let arr = map.get(item.category);
+      if (!arr) {
+        arr = [];
+        map.set(item.category, arr);
+        groups.push({ category: item.category, items: arr });
+      }
+      arr.push({ item, flatIdx });
+    });
+    return groups;
+  }, [filteredSlashItems]);
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [slashMatch, slashManualOpen]);
+
+  const applySlashItem = (item: SlashCommandItem) => {
+    const nextVal = item.standalone ? item.cmd : `${item.cmd} `;
+    onChange(nextVal);
+    setSlashManualOpen(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextVal.length, nextVal.length);
+      }
+    });
+  };
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -163,16 +379,118 @@ export function Composer({
       ? `自动 (${nodes.length})`
       : "无在线节点";
 
+  const uploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    const remaining = Math.max(0, 4 - attachments.length);
+    if (remaining === 0) {
+      onToast("每条消息最多附带 4 张图片", "info");
+      return;
+    }
+    const batch = files.slice(0, remaining);
+    setUploadingCount((c) => c + batch.length);
+    for (const file of batch) {
+      try {
+        const prepared = await prepareImagePayload(file);
+        const res = await fetch(apiUrl("/api/upload"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(prepared),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+        onAddAttachment({
+          id: json.id,
+          filename: json.filename,
+          mime: json.mime,
+          url: json.url,
+        });
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "图片上传失败", "error");
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      uploadFiles(imageFiles);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLFormElement>) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      setDragOver(true);
+    }
+  };
+
+  const handleDragLeave = () => setDragOver(false);
+
+  const handleDrop = (e: DragEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    if (e.dataTransfer?.files?.length) {
+      uploadFiles(e.dataTransfer.files);
+    }
+  };
+
+  const canSend =
+    (Boolean(value.trim()) || attachments.length > 0) &&
+    uploadingCount === 0 &&
+    connected &&
+    Boolean(session);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!value.trim() || !connected || !session) return;
+    if (!canSend) return;
     onSend();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMenuOpen && filteredSlashItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashActiveIdx((idx) => (idx + 1) % filteredSlashItems.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashActiveIdx((idx) => (idx - 1 + filteredSlashItems.length) % filteredSlashItems.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashManualOpen(false);
+        return;
+      }
+      if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && !e.nativeEvent.isComposing) {
+        const activeItem = filteredSlashItems[slashActiveIdx] || filteredSlashItems[0];
+        if (activeItem && value.trim() !== activeItem.cmd) {
+          e.preventDefault();
+          applySlashItem(activeItem);
+          return;
+        }
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (value.trim() && connected && session) {
+      if (canSend) {
+        setSlashManualOpen(false);
         onSend();
       }
     }
@@ -180,17 +498,155 @@ export function Composer({
 
   return (
     <div className="shrink-0 px-3 pt-1 pb-3 md:px-6 md:pb-5">
+      <div className="relative mx-auto max-w-[780px]">
+        {/* Slash Commands & Cloud Skills Popover Menu */}
+        {slashMenuOpen && (
+          <div
+            className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 backdrop-blur-2xl"
+            style={{ boxShadow: "var(--shadow-popover)" }}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <Terminal size={12.5} strokeWidth={1.85} />
+                <span>命令与云端技能库</span>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  · 支持输入中英文关键词筛选
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSlashManualOpen(false)}
+                className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X size={12} />
+              </button>
+            </div>
+
+            <div className="max-h-[300px] overflow-y-auto p-1.5">
+              {groupedSlashItems.length === 0 ? (
+                <div className="px-3 py-5 text-center text-[12.5px] text-[var(--text-muted)]">
+                  未匹配到相关命令或云端技能
+                </div>
+              ) : (
+                groupedSlashItems.map((group) => (
+                  <div key={group.category} className="mb-1.5 last:mb-0">
+                    <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-wide text-[var(--text-muted)]">
+                      {group.category}
+                    </div>
+                    <div className="space-y-0.5">
+                      {group.items.map(({ item, flatIdx }) => {
+                        const isActive = flatIdx === slashActiveIdx;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onMouseEnter={() => setSlashActiveIdx(flatIdx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applySlashItem(item);
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-3 rounded-[12px] px-2.5 py-2 text-left transition-colors",
+                              isActive
+                                ? "bg-[var(--bg-surface-hover)]"
+                                : "hover:bg-[var(--bg-surface-soft)]"
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                              <span className="shrink-0 font-mono text-[12.5px] font-semibold text-[var(--text-primary)]">
+                                {item.cmd}
+                              </span>
+                              <span className="min-w-0 truncate text-[11.5px] text-[var(--text-muted)]">
+                                {item.description}
+                              </span>
+                            </div>
+                            <span
+                              className={cn(
+                                "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                                item.kind === "cloud"
+                                  ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
+                                  : "bg-[var(--bg-surface-soft)] text-[var(--text-muted)]"
+                              )}
+                            >
+                              {item.kind === "cloud" ? "云端" : "内置"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
       <form
         onSubmit={handleSubmit}
-        className="mx-auto max-w-[780px] rounded-[26px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 pt-3 pb-2.5 transition-all focus-within:border-[var(--border-strong)] focus-within:ring-4 focus-within:ring-[var(--ring-focus)]"
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={cn(
+          "rounded-[26px] border bg-[var(--bg-surface)] px-3.5 pt-3 pb-2.5 transition-all focus-within:border-[var(--border-strong)] focus-within:ring-4 focus-within:ring-[var(--ring-focus)]",
+          dragOver
+            ? "border-[var(--border-strong)] ring-4 ring-[var(--ring-focus)]"
+            : "border-[var(--border-subtle)]"
+        )}
         style={{ boxShadow: "var(--shadow-float)" }}
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              uploadFiles(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
+
+        {/* Pending image attachments strip */}
+        {(attachments.length > 0 || uploadingCount > 0) && (
+          <div className="mb-2.5 flex flex-wrap items-center gap-2 px-1">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="group relative h-16 w-16 overflow-hidden rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]"
+              >
+                <img
+                  src={`${apiUrl(att.url)}?token=${encodeURIComponent(token)}`}
+                  alt={att.filename}
+                  className="h-full w-full object-cover"
+                />
+                <button
+                  type="button"
+                  onClick={() => onRemoveAttachment(att.id)}
+                  title="移除图片"
+                  className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white opacity-90 transition-opacity hover:bg-black/85"
+                >
+                  <X size={11} strokeWidth={2.2} />
+                </button>
+              </div>
+            ))}
+            {uploadingCount > 0 && (
+              <div className="flex h-16 w-16 flex-col items-center justify-center gap-1 rounded-[12px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface-soft)] text-[10.5px] text-[var(--text-muted)]">
+                <Loader2 size={15} className="animate-spin" />
+                <span>上传中</span>
+              </div>
+            )}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           rows={1}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           placeholder={placeholder}
           disabled={!connected || !session}
           className="max-h-[160px] min-h-[26px] w-full resize-none bg-transparent px-1.5 text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-50"
@@ -199,6 +655,32 @@ export function Composer({
         {/* Bottom inline toolbar */}
         <div className="mt-2 flex items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* Slash Commands & Cloud Skills Quick Button */}
+            <button
+              type="button"
+              onClick={() => setSlashManualOpen((v) => !v)}
+              disabled={!connected || !session}
+              title="内置命令与云端自建 Skills（也可直接输入 / 触发）"
+              className={cn(
+                "inline-flex h-8 w-8 items-center justify-center rounded-full border transition-colors disabled:opacity-40",
+                slashMenuOpen
+                  ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <Slash size={13.5} strokeWidth={2} />
+            </button>
+
+            {/* Image Upload Button */}
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!connected || !session || attachments.length >= 4}
+              title="上传图片（也支持直接粘贴截图或拖拽图片）"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            >
+              <ImagePlus size={14.5} strokeWidth={1.8} />
+            </button>
             {/* Workspace Mode: Invoke Assistant Ability Selector */}
             {session?.kind === "workspace" && (
               <div className="inline-flex items-center">
@@ -508,7 +990,7 @@ export function Composer({
             )}
             <button
               type="submit"
-              disabled={!value.trim() || !connected || !session}
+              disabled={!canSend}
               title="发送"
               className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)] transition-all hover:opacity-90 active:scale-95 disabled:opacity-25"
             >
@@ -517,6 +999,7 @@ export function Composer({
           </div>
         </div>
       </form>
+      </div>
     </div>
   );
 }

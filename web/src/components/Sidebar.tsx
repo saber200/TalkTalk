@@ -11,6 +11,7 @@ import {
   LogOut,
   MessageSquare,
   Moon,
+  Network,
   PanelLeftClose,
   Pencil,
   Plus,
@@ -26,6 +27,7 @@ import { cleanNodeName, cn, formatShortDate } from "@/lib/utils";
 import type {
   BotInfo,
   DeviceInfo,
+  MainViewMode,
   PendingPairing,
   ProjectInfo,
   RunnerNode,
@@ -73,6 +75,8 @@ interface SidebarProps {
   onOpenMoveSession: (sess: SessionInfo) => void;
   onRenameSession: (sess: SessionInfo) => void;
   onDeleteSession: (sess: SessionInfo) => void;
+  mainView: MainViewMode;
+  onOpenMemoryNetwork: () => void;
   onOpenDevices: () => void;
   onLogout: () => void;
 }
@@ -109,6 +113,8 @@ export function Sidebar({
   onOpenMoveSession,
   onRenameSession,
   onDeleteSession,
+  mainView,
+  onOpenMemoryNetwork,
   onOpenDevices,
   onLogout,
 }: SidebarProps) {
@@ -754,8 +760,42 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Bottom Dock: Layer 1 Status Pill + Account */}
+        {/* Bottom Dock: Memory Network + Layer 1 Status Pill + Account */}
         <div className="space-y-2 border-t border-[var(--border-subtle)] p-3">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenMemoryNetwork();
+              onClose();
+            }}
+            className={cn(
+              "flex w-full items-center gap-2.5 rounded-[14px] border px-3 py-2 text-left transition-all",
+              mainView === "memory"
+                ? "border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xs"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
+            )}
+          >
+            <div
+              className={cn(
+                "flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors",
+                mainView === "memory"
+                  ? "bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                  : "bg-[var(--bg-surface-soft)] text-[var(--text-secondary)]"
+              )}
+            >
+              <Network size={14} strokeWidth={1.8} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                记忆网络
+              </div>
+              <div className="truncate text-[11px] text-[var(--text-muted)]">
+                全景星图与节点关联管理
+              </div>
+            </div>
+            <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
+          </button>
+
           <button
             type="button"
             onClick={onOpenDevices}

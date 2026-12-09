@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Menu,
+  Network,
   PanelLeftOpen,
   Pencil,
   Plus,
@@ -12,14 +13,18 @@ import { AuthScreen } from "@/components/AuthScreen";
 import { AvatarOrb, getAmbientHalo } from "@/components/AvatarOrb";
 import { Composer } from "@/components/Composer";
 import { DevicesDialog } from "@/components/DevicesDialog";
+import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
 import { apiUrl, cleanNodeName, cn, wsUrl } from "@/lib/utils";
 import type {
   BotInfo,
+  ChatAttachment,
   ChatMessage,
+  CloudSkillInfo,
   DeviceInfo,
+  MainViewMode,
   ModelInfo,
   NodeAccountsState,
   PendingPairing,
@@ -54,6 +59,7 @@ export default function App() {
   const [bots, setBots] = useState<BotInfo[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [projectsByNode, setProjectsByNode] = useState<Record<string, ProjectInfo[]>>({});
+  const [cloudSkills, setCloudSkills] = useState<CloudSkillInfo[]>([]);
   const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<RunnerNode[]>([]);
@@ -92,7 +98,9 @@ export default function App() {
     return Number.isFinite(saved) && saved >= 216 && saved <= 440 ? saved : 280;
   });
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [mainView, setMainView] = useState<MainViewMode>("chat");
   const [inputText, setInputText] = useState("");
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Dialog states (replacing native prompt / confirm)
@@ -344,6 +352,7 @@ export default function App() {
           setBots(msg.bots || []);
           setSessions(msg.sessions || []);
           setProjectsByNode(msg.projects || {});
+          setCloudSkills(Array.isArray(msg.cloudSkills) ? msg.cloudSkills : []);
           setAccountsByNode(msg.accountsByNode || {});
           setModels(msg.models || []);
           setNodes(msg.nodes || []);
@@ -579,19 +588,21 @@ export default function App() {
 
   const handleSend = () => {
     const text = inputText.trim();
-    if (!text || !activeSession || !connected) return;
+    if ((!text && pendingAttachments.length === 0) || !activeSession || !connected) return;
     const payload: Record<string, unknown> = {
       type: "send_message",
       sessionId: activeSession.id,
       nodeId: selectedNodeId || null,
       model: selectedModel,
       text,
+      attachments: pendingAttachments,
     };
     if (activeSession.kind === "workspace") {
       payload.invokeBotId = activeSession.invokeBotId || null;
     }
     sendWs(payload);
     setInputText("");
+    setPendingAttachments([]);
   };
 
   const handleSetInvokeBot = (botId: string | null) => {
@@ -706,10 +717,14 @@ export default function App() {
         devices={devices}
         pendingPairings={pendingPairings}
         onSelectSession={(id) => {
+          setMainView("chat");
           const s = sessions.find((x) => x.id === id);
           if (s) selectSession(s, true);
         }}
-        onSelectAssistant={handleSelectAssistant}
+        onSelectAssistant={(botId, nodeId) => {
+          setMainView("chat");
+          handleSelectAssistant(botId, nodeId);
+        }}
         onCreateWorkspaceSession={(nodeId, project, projectPath) => {
           if (connected) {
             sendWs({
@@ -739,11 +754,24 @@ export default function App() {
         }}
         onRenameSession={openRename}
         onDeleteSession={(s) => setDeleteTarget(s)}
+        mainView={mainView}
+        onOpenMemoryNetwork={() => setMainView("memory")}
         onOpenDevices={() => setDevicesOpen(true)}
         onLogout={handleLogout}
       />
 
       {/* Main Workspace Canvas */}
+      {mainView === "memory" ? (
+        <MemoryNetworkView
+          token={token}
+          theme={theme}
+          desktopSidebarCollapsed={desktopSidebarCollapsed}
+          onExpandDesktopSidebar={() => setDesktopSidebarCollapsed(false)}
+          onOpenMobileSidebar={() => setSidebarOpen(true)}
+          onBackToChat={() => setMainView("chat")}
+          onToast={pushToast}
+        />
+      ) : (
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
         {/* Meta Muse Atmospheric Ambient Halo */}
         <div
@@ -829,6 +857,15 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMainView("memory")}
+              title="打开记忆网络星图"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <Network size={13.5} strokeWidth={1.75} />
+              <span className="hidden sm:inline">记忆网络</span>
+            </button>
             {activeSession && (
               <button
                 type="button"
@@ -935,6 +972,16 @@ export default function App() {
                 sendWs({ type: "cancel_task", taskId: activeTaskId });
               }
             }}
+            token={token}
+            cloudSkills={cloudSkills}
+            attachments={pendingAttachments}
+            onAddAttachment={(att) =>
+              setPendingAttachments((prev) => (prev.length < 4 ? [...prev, att] : prev))
+            }
+            onRemoveAttachment={(id) =>
+              setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
+            }
+            onToast={pushToast}
             connected={connected}
             isBusy={Boolean(activeTaskId)}
             session={activeSession}
@@ -956,6 +1003,7 @@ export default function App() {
           />
         </div>
       </main>
+      )}
 
       {/* Devices & Accounts Management Dialog (Layer 3) */}
       <DevicesDialog

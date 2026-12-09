@@ -40,6 +40,13 @@ function getBaseName(p: string): string {
   return seg || clean;
 }
 
+function normalizeMediaKey(p: string): string {
+  let k = p.replace(/^file:\/\//i, "").replace(/\\/g, "/");
+  if (/^\/[A-Za-z]:\//.test(k)) k = k.slice(1);
+  if (/^[A-Za-z]:\//.test(k)) k = k[0].toLowerCase() + k.slice(1);
+  return k;
+}
+
 export function extractLocalMediaPaths(text: string): ExtractedMedia[] {
   if (!text) return [];
   const results: ExtractedMedia[] = [];
@@ -53,8 +60,9 @@ export function extractLocalMediaPaths(text: string): ExtractedMedia[] {
     if (!cleaned || /^https?:\/\//i.test(cleaned)) return;
     const kind = classifyExt(cleaned);
     if (!kind) return;
-    if (seen.has(cleaned)) return;
-    seen.add(cleaned);
+    const normKey = normalizeMediaKey(cleaned);
+    if (seen.has(normKey)) return;
+    seen.add(normKey);
     results.push({
       path: cleaned,
       filename: getBaseName(cleaned),
