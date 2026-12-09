@@ -1219,6 +1219,146 @@ async function waitForCloudApproval() {
   }
 }
 
+const IDE_EXCLUDED_KEYWORDS = ["product-portal", "xingyun-app", "joycode"];
+
+function decodePbtxtString(raw) {
+  if (!raw) return "";
+  // Decode octal byte escapes like \349\207\217 and standard escapes if present
+  try {
+    const bytes = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === "\\" && i + 1 < raw.length) {
+        const oct = raw.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(parseInt(oct, 8));
+          i += 3;
+          continue;
+        }
+        const next = raw[i + 1];
+        if (next === "n") { bytes.push(10); i++; continue; }
+        if (next === "r") { bytes.push(13); i++; continue; }
+        if (next === "t") { bytes.push(9); i++; continue; }
+        if (next === '"' || next === "\\") { bytes.push(next.charCodeAt(0)); i++; continue; }
+      }
+      const buf = Buffer.from(raw[i], "utf8");
+      for (const b of buf) bytes.push(b);
+    }
+    return Buffer.from(bytes).toString("utf8");
+  } catch {
+    return raw;
+  }
+}
+
+function cleanIdeUserText(raw) {
+  let s = String(raw || "");
+  const reqMatch = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (reqMatch) {
+    s = reqMatch[1];
+  } else {
+    s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "");
+    s = s.replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, "");
+  }
+  return s.trim();
+}
+
+function scanIdeActiveConversations() {
+  const ideRoot = path.join(os.homedir(), ".gemini", "antigravity");
+  const annDir = path.join(ideRoot, "annotations");
+  const brainDir = path.join(ideRoot, "brain");
+  if (!fs.existsSync(annDir) || !fs.existsSync(brainDir)) return [];
+
+  let files = [];
+  try {
+    files = fs.readdirSync(annDir).filter((f) => f.endsWith(".pbtxt"));
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (const fname of files) {
+    const ideConvId = fname.slice(0, -6);
+    const annPath = path.join(annDir, fname);
+    let txt = "";
+    try {
+      txt = fs.readFileSync(annPath, "utf8");
+    } catch {
+      continue;
+    }
+    // Skip archived conversations
+    if (/\barchived\s*:\s*true\b/.test(txt)) continue;
+
+    const transcriptPath = path.join(brainDir, ideConvId, ".system_generated", "logs", "transcript.jsonl");
+    if (!fs.existsSync(transcriptPath)) continue;
+
+    const titleMatch = txt.match(/title\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const title = (titleMatch ? decodePbtxtString(titleMatch[1]) : ideConvId.slice(0, 8)).trim() || ideConvId.slice(0, 8);
+    const pinned = /\bpinned\s*:\s*true\b/.test(txt);
+    const secMatch = txt.match(/last_user_view_time\s*:\s*\{[^}]*seconds\s*:\s*(\d+)/);
+    let updatedAt = secMatch ? Number(secMatch[1]) * 1000 : 0;
+    try {
+      const st = fs.statSync(transcriptPath);
+      if (st.mtimeMs > updatedAt) updatedAt = Math.floor(st.mtimeMs);
+    } catch {}
+
+    const lowerTitle = title.toLowerCase();
+    if (IDE_EXCLUDED_KEYWORDS.some((kw) => lowerTitle.includes(kw))) continue;
+
+    let rawLines = [];
+    try {
+      rawLines = fs.readFileSync(transcriptPath, "utf8").split(/\r?\n/);
+    } catch {
+      continue;
+    }
+
+    const messages = [];
+    let excludedByContent = false;
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith("{")) continue;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      const ts = obj.created_at ? Date.parse(obj.created_at) || updatedAt || Date.now() : updatedAt || Date.now();
+      if (obj.type === "USER_INPUT" && obj.source === "USER_EXPLICIT") {
+        const text = cleanIdeUserText(obj.content);
+        if (!text) continue;
+        const lowerText = text.toLowerCase();
+        if (messages.length < 3 && IDE_EXCLUDED_KEYWORDS.some((kw) => lowerText.includes(kw))) {
+          excludedByContent = true;
+          break;
+        }
+        messages.push({
+          role: "user",
+          text: text.slice(0, 12000),
+          createdAt: ts,
+        });
+      } else if (obj.type === "PLANNER_RESPONSE" && typeof obj.content === "string" && obj.content.trim()) {
+        messages.push({
+          role: "assistant",
+          text: obj.content.trim().slice(0, 12000),
+          createdAt: ts,
+        });
+      }
+    }
+
+    if (excludedByContent || messages.length === 0) continue;
+    const recentMsgs = messages.slice(-120);
+    out.push({
+      ideConvId,
+      title: title.slice(0, 80),
+      pinned,
+      updatedAt: updatedAt || Date.now(),
+      messages: recentMsgs,
+    });
+  }
+
+  out.sort((a, b) => Number(b.pinned) - Number(a.pinned) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  return out.slice(0, 30);
+}
+
 let reconnectTimer = null;
 
 function scheduleReconnect(delayMs) {
@@ -1327,7 +1467,28 @@ async function connectRelay() {
 
     if (msg.type === "refresh_projects") {
       syncProjectsToRelay();
-    syncSkillsToRelay();
+      syncSkillsToRelay();
+      return;
+    }
+
+    if (msg.type === "sync_ide_conversations") {
+      try {
+        const conversations = scanIdeActiveConversations();
+        console.log(`[runner] synced ${conversations.length} active Antigravity IDE conversations`);
+        sendJson({
+          type: "ide_conversations_synced",
+          requestId: msg.requestId || null,
+          conversations,
+        });
+      } catch (err) {
+        console.warn("[runner] sync_ide_conversations failed:", err.message);
+        sendJson({
+          type: "ide_conversations_synced",
+          requestId: msg.requestId || null,
+          error: err.message,
+          conversations: [],
+        });
+      }
       return;
     }
 

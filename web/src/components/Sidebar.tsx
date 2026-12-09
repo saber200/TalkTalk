@@ -15,6 +15,7 @@ import {
   PanelLeftClose,
   Pencil,
   Plus,
+  History,
   RefreshCw,
   Sparkles,
   Sun,
@@ -72,6 +73,7 @@ interface SidebarProps {
   onCreateWorkspaceSession: (nodeId?: string | null, project?: string | null, projectPath?: string | null) => void;
   onOpenAddProject: (nodeId: string) => void;
   onRefreshProjects: (nodeId: string) => void;
+  onSyncIdeConversations: (nodeId?: string | null) => void;
   onOpenMoveSession: (sess: SessionInfo) => void;
   onRenameSession: (sess: SessionInfo) => void;
   onDeleteSession: (sess: SessionInfo) => void;
@@ -110,6 +112,7 @@ export function Sidebar({
   onCreateWorkspaceSession,
   onOpenAddProject,
   onRefreshProjects,
+  onSyncIdeConversations,
   onOpenMoveSession,
   onRenameSession,
   onDeleteSession,
@@ -404,20 +407,31 @@ export function Sidebar({
         <div className="flex-1 overflow-y-auto px-3 pb-3">
           {sidebarTab === "sessions" ? (
             <div className="space-y-3">
-              <button
-                type="button"
-                onClick={() =>
-                  onCreateWorkspaceSession(
-                    defaultNewNodeId,
-                    defaultNewProject,
-                    defaultNewProjectPath
-                  )
-                }
-                className="flex w-full items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:shadow-xs active:scale-[0.99]"
-              >
-                <Plus size={15} strokeWidth={2} />
-                <span>新建工作台会话</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onCreateWorkspaceSession(
+                      defaultNewNodeId,
+                      defaultNewProject,
+                      defaultNewProjectPath
+                    )
+                  }
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:shadow-xs active:scale-[0.99]"
+                >
+                  <Plus size={15} strokeWidth={2} />
+                  <span>新建会话</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSyncIdeConversations(null)}
+                  title="同步所有在线设备中未归档的 Antigravity 桌面对话"
+                  className="flex shrink-0 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.99]"
+                >
+                  <History size={14} strokeWidth={1.9} />
+                  <span>同步桌面</span>
+                </button>
+              </div>
 
               {workspaceTree.map((dev) => {
                 const isDevCollapsed = Boolean(collapsedDevices[dev.key]);
@@ -463,14 +477,24 @@ export function Sidebar({
                             <FolderPlus size={12} strokeWidth={1.8} />
                           </button>
                           {dev.online && (
-                            <button
-                              type="button"
-                              title="重新扫描该设备项目目录"
-                              onClick={() => onRefreshProjects(dev.nodeId!)}
-                              className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                            >
-                              <RefreshCw size={11.5} strokeWidth={1.8} />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                title="同步该设备 Antigravity 未归档对话"
+                                onClick={() => onSyncIdeConversations(dev.nodeId!)}
+                                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                              >
+                                <History size={11.5} strokeWidth={1.85} />
+                              </button>
+                              <button
+                                type="button"
+                                title="重新扫描该设备项目目录"
+                                onClick={() => onRefreshProjects(dev.nodeId!)}
+                                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                              >
+                                <RefreshCw size={11.5} strokeWidth={1.8} />
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"

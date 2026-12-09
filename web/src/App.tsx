@@ -378,6 +378,15 @@ export default function App() {
           return;
         }
 
+        if (msg.type === "session_history" && (msg.sessionId || msg.roomId)) {
+          const sid = String(msg.sessionId || msg.roomId);
+          setHistory((prev) => ({
+            ...prev,
+            [sid]: Array.isArray(msg.messages) ? msg.messages : [],
+          }));
+          return;
+        }
+
         if (msg.type === "session_created" && msg.session) {
           const created: SessionInfo = msg.session;
           setSessions((prev) =>
@@ -746,6 +755,12 @@ export default function App() {
           if (connected) {
             sendWs({ type: "refresh_projects", nodeId });
             pushToast("已通知设备重新扫描项目目录", "info");
+          }
+        }}
+        onSyncIdeConversations={(nodeId) => {
+          if (connected) {
+            sendWs({ type: "sync_ide_conversations", nodeId: nodeId || null });
+            pushToast("正在同步 Antigravity 未归档对话...", "info");
           }
         }}
         onOpenMoveSession={(sess) => {
