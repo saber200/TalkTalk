@@ -77,7 +77,6 @@ interface SidebarProps {
   onLogout: () => void;
 }
 
-const UNASSIGNED_NODE_KEY = "__unassigned__";
 const DEFAULT_PROJECT_KEY = "__default__";
 
 export function Sidebar({
@@ -159,12 +158,11 @@ export function Sidebar({
   const toggleProject = (key: string) =>
     setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  // Build Device -> Project -> Sessions tree for workspace tab
+  // Build Device -> Project -> Sessions tree for workspace tab (strictly grouped by real devices)
   const workspaceTree = useMemo(() => {
-    const hasUnassigned = workspaceSessions.some((s) => !s.nodeId);
     const groups: Array<{
       key: string;
-      nodeId: string | null;
+      nodeId: string;
       name: string;
       online: boolean;
       busy: boolean;
@@ -182,37 +180,13 @@ export function Sidebar({
       }>;
     }> = [];
 
-    const allDeviceEntries: Array<{
-      key: string;
-      nodeId: string | null;
-      name: string;
-      online: boolean;
-      busy: boolean;
-    }> = [
-      ...deviceGroups.map((d) => ({
-        key: d.nodeId,
-        nodeId: d.nodeId,
-        name: d.name,
-        online: d.online,
-        busy: d.busy,
-      })),
-    ];
+    const fallbackNodeId = deviceGroups[0]?.nodeId || null;
 
-    if (hasUnassigned || allDeviceEntries.length === 0) {
-      allDeviceEntries.push({
-        key: UNASSIGNED_NODE_KEY,
-        nodeId: null,
-        name: "未分配设备",
-        online: false,
-        busy: false,
-      });
-    }
-
-    for (const dev of allDeviceEntries) {
+    for (const dev of deviceGroups) {
       const devSessions = workspaceSessions.filter(
-        (s) => (s.nodeId || null) === dev.nodeId
+        (s) => (s.nodeId || fallbackNodeId) === dev.nodeId
       );
-      const registeredProjects = dev.nodeId ? projectsByNode[dev.nodeId] || [] : [];
+      const registeredProjects = projectsByNode[dev.nodeId] || [];
       const projPathMap = new Map<string, string>();
       for (const p of registeredProjects) {
         if (p.path) projPathMap.set(p.name, p.path);
@@ -233,14 +207,13 @@ export function Sidebar({
         sessions: SessionInfo[];
       }> = [];
 
-      // Named projects that have sessions (sorted by latest session updatedAt)
       const namedEntries = Array.from(byProject.entries())
         .filter(([k]) => k !== DEFAULT_PROJECT_KEY)
         .sort((a, b) => (b[1][0]?.updatedAt || 0) - (a[1][0]?.updatedAt || 0));
 
       for (const [pName, list] of namedEntries) {
         activeProjects.push({
-          key: `${dev.key}::${pName}`,
+          key: `${dev.nodeId}::${pName}`,
           name: pName,
           projectValue: pName,
           path: list[0]?.projectPath || projPathMap.get(pName),
@@ -248,28 +221,30 @@ export function Sidebar({
         });
       }
 
-      // Default workspace bucket (sessions without a project)
       const defaultList = byProject.get(DEFAULT_PROJECT_KEY);
       if (defaultList && defaultList.length > 0) {
         activeProjects.push({
-          key: `${dev.key}::${DEFAULT_PROJECT_KEY}`,
+          key: `${dev.nodeId}::${DEFAULT_PROJECT_KEY}`,
           name: "默认工作区",
           projectValue: null,
           sessions: defaultList,
         });
       }
 
-      // Registered/scanned projects with 0 sessions yet
       const idleProjects = registeredProjects
         .filter((p) => !byProject.has(p.name))
         .map((p) => ({
-          key: `${dev.key}::idle::${p.name}`,
+          key: `${dev.nodeId}::idle::${p.name}`,
           name: p.name,
           path: p.path,
         }));
 
       groups.push({
-        ...dev,
+        key: dev.nodeId,
+        nodeId: dev.nodeId,
+        name: dev.name,
+        online: dev.online,
+        busy: dev.busy,
         activeProjects,
         idleProjects,
       });
@@ -278,43 +253,22 @@ export function Sidebar({
     return groups;
   }, [deviceGroups, workspaceSessions, projectsByNode]);
 
-  // Build Device -> Assistants groups for assistants tab
-  const assistantDeviceGroups = useMemo(() => {
-    const hasUnassignedAssistant = sessions.some(
-      (s) => s.kind === "assistant" && !s.nodeId
-    );
-    const list: Array<{
-      key: string;
-      nodeId: string | null;
-      name: string;
-      online: boolean;
-      busy: boolean;
-    }> = deviceGroups.map((d) => ({
-      key: d.nodeId,
-      nodeId: d.nodeId,
-      name: d.name,
-      online: d.online,
-      busy: d.busy,
-    }));
+  // Build Device -> Assistants groups strictly by real devices
+  const assistantDeviceGroups = useMemo(
+    () =>
+      deviceGroups.map((d) => ({
+        key: d.nodeId,
+        nodeId: d.nodeId,
+        name: d.name,
+        online: d.online,
+        busy: d.busy,
+      })),
+    [deviceGroups]
+  );
 
-    if (hasUnassignedAssistant || list.length === 0) {
-      list.push({
-        key: UNASSIGNED_NODE_KEY,
-        nodeId: null,
-        name: "通用 / 未分配设备",
-        online: false,
-        busy: false,
-      });
-    }
-    return list;
-  }, [deviceGroups, sessions]);
-
-  const countAssistantSessions = (botId: string, nodeId: string | null) =>
+  const countAssistantSessions = (botId: string, nodeId: string) =>
     sessions.filter(
-      (s) =>
-        s.kind === "assistant" &&
-        s.botId === botId &&
-        (s.nodeId || null) === nodeId
+      (s) => s.kind === "assistant" && s.botId === botId && s.nodeId === nodeId
     ).length;
 
   const onlineCount = nodes.length;

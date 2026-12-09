@@ -1189,18 +1189,6 @@ export default function App() {
                   {d.name}
                 </button>
               ))}
-              <button
-                type="button"
-                onClick={() => setMoveNodeId("")}
-                className={cn(
-                  "rounded-full border px-3 py-1.5 text-[12.5px] transition-all",
-                  !moveNodeId
-                    ? "border-[var(--bg-bubble-user)] bg-[var(--bg-bubble-user)] font-medium text-[var(--text-bubble-user)]"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                )}
-              >
-                未分配
-              </button>
             </div>
           </div>
 

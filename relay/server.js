@@ -538,6 +538,19 @@ function loadSessions() {
     }
   }
 
+  // Auto-assign legacy sessions without nodeId to their last-used device (or first active device)
+  const fallbackDeviceNodeId =
+    devices.find((d) => d.status === "active")?.nodeId || null;
+  if (fallbackDeviceNodeId) {
+    for (const s of list) {
+      if (!s.nodeId) {
+        const msgs = historyByRoom[s.id] || [];
+        const lastWithNode = [...msgs].reverse().find((m) => m && m.nodeId);
+        s.nodeId = lastWithNode?.nodeId || fallbackDeviceNodeId;
+      }
+    }
+  }
+
   return list;
 }
 
@@ -1171,6 +1184,7 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".webp": "image/webp",

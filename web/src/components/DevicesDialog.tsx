@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowLeftRight,
   Check,
@@ -58,6 +58,40 @@ export function DevicesDialog({
 }: DevicesDialogProps) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  // nodeId -> previous updatedAt timestamp when refresh was clicked
+  const [refreshingMap, setRefreshingMap] = useState<Record<string, number>>({});
+
+  // Auto-clear refreshing spinner once new updatedAt arrives from server
+  useEffect(() => {
+    setRefreshingMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [nodeId, prevTs] of Object.entries(prev)) {
+        const curTs = accountsByNode[nodeId]?.updatedAt || 0;
+        if (curTs && curTs !== prevTs) {
+          delete next[nodeId];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [accountsByNode]);
+
+  const handleRefreshClick = (nodeId: string) => {
+    if (Object.prototype.hasOwnProperty.call(refreshingMap, nodeId)) return;
+    const prevTs = accountsByNode[nodeId]?.updatedAt || 0;
+    setRefreshingMap((prev) => ({ ...prev, [nodeId]: prevTs }));
+    onRefreshAccounts(nodeId);
+    // Fallback timeout in case device goes offline mid-refresh
+    window.setTimeout(() => {
+      setRefreshingMap((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, nodeId)) return prev;
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
+    }, 15000);
+  };
 
   // Merge active devices and live runner nodes
   const merged: Array<{
@@ -289,14 +323,32 @@ export function DevicesDialog({
                               {accState?.available ? ` (${accState.accounts.length})` : ""}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => onRefreshAccounts(n.nodeId)}
-                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                          >
-                            <RefreshCw size={11} strokeWidth={1.85} />
-                            <span>刷新额度</span>
-                          </button>
+                          {(() => {
+                            const isRefreshing = Object.prototype.hasOwnProperty.call(
+                              refreshingMap,
+                              n.nodeId
+                            );
+                            return (
+                              <button
+                                type="button"
+                                disabled={isRefreshing}
+                                onClick={() => handleRefreshClick(n.nodeId)}
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] transition-colors",
+                                  isRefreshing
+                                    ? "cursor-not-allowed text-[var(--text-muted)] opacity-65"
+                                    : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                )}
+                              >
+                                <RefreshCw
+                                  size={11}
+                                  strokeWidth={1.85}
+                                  className={cn(isRefreshing && "animate-spin")}
+                                />
+                                <span>{isRefreshing ? "刷新中..." : "刷新额度"}</span>
+                              </button>
+                            );
+                          })()}
                         </div>
 
                         {!accState ? (
