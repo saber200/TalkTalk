@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import { MarkdownContent } from "@/components/MarkdownContent";
+import { MediaAttachments } from "@/components/MediaAttachments";
 import { cn, formatTime } from "@/lib/utils";
 import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
 
@@ -17,6 +18,7 @@ interface MessageListProps {
   session: SessionInfo | null;
   messages: ChatMessage[];
   bots: BotInfo[];
+  token: string;
   onQuickPrompt: (text: string) => void;
 }
 
@@ -72,6 +74,7 @@ export function MessageList({
   session,
   messages,
   bots,
+  token,
   onQuickPrompt,
 }: MessageListProps) {
   const endRef = useRef<HTMLDivElement>(null);
@@ -254,7 +257,17 @@ export function MessageList({
                       </div>
                     )}
                     {msg.text ? (
-                      <MarkdownContent text={msg.text} />
+                      <>
+                        <MarkdownContent text={msg.text} />
+                        {!msg.streaming && (
+                          <MediaAttachments
+                            text={msg.text}
+                            nodeId={msg.nodeId || session?.nodeId}
+                            nodeName={msg.nodeName}
+                            token={token}
+                          />
+                        )}
+                      </>
                     ) : (
                       <div className="flex items-center gap-1.5 py-1">
                         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.25s]" />

@@ -921,6 +921,7 @@ export default function App() {
             session={activeSession}
             messages={activeMessages}
             bots={bots}
+            token={token}
             onQuickPrompt={(text) => setInputText(text)}
           />
 

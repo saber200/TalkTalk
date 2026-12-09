@@ -381,6 +381,100 @@ function syncCursorsToRelay() {
   sendJson({ type: "sync_cursors", cursors: exportCursors() });
 }
 
+const MEDIA_MIME = {
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".m4v": "video/mp4",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+};
+
+const MAX_MEDIA_CHUNK = 1024 * 1024; // 1 MB per WS frame
+
+function resolveMediaFilePath(rawPath) {
+  let p = String(rawPath || "").trim();
+  if (!p) return "";
+  if (p.startsWith("file://")) {
+    try {
+      p = decodeURIComponent(p.replace(/^file:\/\//i, ""));
+      if (os.platform() === "win32" && /^\/[a-zA-Z]:/.test(p)) {
+        p = p.slice(1);
+      }
+    } catch {
+      return "";
+    }
+  }
+  p = expandHome(p);
+  return path.resolve(p);
+}
+
+function handleMediaRead(msg) {
+  const { reqId, filePath, start = 0, end = null } = msg;
+  if (!reqId) return;
+  try {
+    const resolved = resolveMediaFilePath(filePath);
+    if (!resolved) {
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 400, error: "无效文件路径" });
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = MEDIA_MIME[ext];
+    if (!mime) {
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 403, error: "仅允许预览视频、图片或音频文件" });
+      return;
+    }
+    if (!fs.existsSync(resolved)) {
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 404, error: "文件不存在" });
+      return;
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      sendJson({ type: "media_chunk", reqId, ok: false, status: 400, error: "目标不是文件" });
+      return;
+    }
+    const totalSize = stat.size;
+    if (totalSize === 0) {
+      sendJson({ type: "media_chunk", reqId, ok: true, size: 0, start: 0, end: -1, mime, dataBase64: "" });
+      return;
+    }
+    const safeStart = Math.max(0, Math.min(Number(start) || 0, totalSize - 1));
+    const requestedEnd =
+      end !== null && end !== undefined && Number.isFinite(Number(end))
+        ? Math.min(Number(end), totalSize - 1)
+        : totalSize - 1;
+    const safeEnd = Math.min(requestedEnd, safeStart + MAX_MEDIA_CHUNK - 1, totalSize - 1);
+    const length = Math.max(0, safeEnd - safeStart + 1);
+
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(resolved, "r");
+    try {
+      const bytesRead = fs.readSync(fd, buf, 0, length, safeStart);
+      sendJson({
+        type: "media_chunk",
+        reqId,
+        ok: true,
+        size: totalSize,
+        start: safeStart,
+        end: safeStart + bytesRead - 1,
+        mime,
+        dataBase64: buf.subarray(0, bytesRead).toString("base64"),
+      });
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    sendJson({ type: "media_chunk", reqId, ok: false, status: 500, error: err.message });
+  }
+}
+
 function syncProjectsToRelay() {
   const projects = scanLocalProjects();
   sendJson({ type: "sync_projects", projects });
@@ -948,6 +1042,11 @@ async function connectRelay() {
 
     if (msg.type === "refresh_projects") {
       syncProjectsToRelay();
+      return;
+    }
+
+    if (msg.type === "media_read") {
+      handleMediaRead(msg);
       return;
     }
 

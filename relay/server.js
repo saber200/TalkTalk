@@ -619,8 +619,22 @@ function getRoomMessages(sessionId) {
 const clients = new Set();
 const runners = new Map();
 const activeTasks = new Map();
+// Pending media chunk requests: reqId -> { resolve, reject, timer }
+const pendingMediaRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
+
+function requestRunnerMediaChunk(runner, filePath, start = 0, end = null) {
+  return new Promise((resolve, reject) => {
+    const reqId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      pendingMediaRequests.delete(reqId);
+      reject(new Error("读取设备媒体超时"));
+    }, 15_000);
+    pendingMediaRequests.set(reqId, { resolve, reject, timer });
+    safeSend(runner.ws, { type: "media_read", reqId, filePath, start, end });
+  });
+}
 
 function broadcastAccounts() {
   broadcastClients({ type: "accounts_update", accountsByNode });
@@ -798,6 +812,16 @@ function handleRunnerEvent(runner, msg) {
 
   if (msg.type === "sync_projects" && Array.isArray(msg.projects)) {
     mergeScannedProjects(runner.nodeId, msg.projects);
+    return;
+  }
+
+  if (msg.type === "media_chunk" && msg.reqId) {
+    const pending = pendingMediaRequests.get(msg.reqId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingMediaRequests.delete(msg.reqId);
+      pending.resolve(msg);
+    }
     return;
   }
 
@@ -1393,6 +1417,112 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     sendJson(res, 410, { status: "expired" });
+    return;
+  }
+
+  // ---- Authenticated Device Media Streaming Proxy (supports HTTP Range for video/audio seeking) ----
+  if (relPath === "/api/media" && req.method === "GET") {
+    const queryToken = parsed.searchParams.get("token") || "";
+    const user = getBearerUser(req) || verifySessionToken(queryToken);
+    if (!user) {
+      res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Unauthorized");
+      return;
+    }
+
+    const nodeId = parsed.searchParams.get("nodeId") || "";
+    const filePath = parsed.searchParams.get("path") || "";
+    const download = parsed.searchParams.get("download") === "1";
+    const runner = runners.get(nodeId);
+    if (!runner) {
+      res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Target device offline");
+      return;
+    }
+    if (!filePath) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Missing path");
+      return;
+    }
+
+    try {
+      const rangeHeader = req.headers.range || "";
+      const filename = path.basename(filePath.replace(/\\/g, "/")) || "media";
+      const disposition = download
+        ? `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`
+        : "inline";
+
+      if (rangeHeader) {
+        const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+        const start = m && m[1] ? Number(m[1]) : 0;
+        const requestedEnd = m && m[2] ? Number(m[2]) : null;
+        const chunk = await requestRunnerMediaChunk(runner, filePath, start, requestedEnd);
+        if (!chunk.ok) {
+          res.writeHead(chunk.status || 404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(chunk.error || "Media read failed");
+          return;
+        }
+        const buf = Buffer.from(chunk.dataBase64 || "", "base64");
+        res.writeHead(206, {
+          "Content-Type": chunk.mime || "application/octet-stream",
+          "Content-Length": buf.length,
+          "Content-Range": `bytes ${chunk.start}-${chunk.end}/${chunk.size}`,
+          "Accept-Ranges": "bytes",
+          "Content-Disposition": disposition,
+          "Cache-Control": "private, max-age=300",
+        });
+        res.end(buf);
+        return;
+      }
+
+      // Full stream (images / downloads / non-range requests) in 1MB chunks
+      const first = await requestRunnerMediaChunk(runner, filePath, 0, null);
+      if (!first.ok) {
+        res.writeHead(first.status || 404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(first.error || "Media read failed");
+        return;
+      }
+      const totalSize = Number(first.size || 0);
+      res.writeHead(200, {
+        "Content-Type": first.mime || "application/octet-stream",
+        "Content-Length": totalSize,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": disposition,
+        "Cache-Control": "private, max-age=300",
+      });
+      if (totalSize === 0) {
+        res.end();
+        return;
+      }
+
+      let closed = false;
+      req.on("close", () => {
+        closed = true;
+      });
+
+      const firstBuf = Buffer.from(first.dataBase64 || "", "base64");
+      res.write(firstBuf);
+      let cursor = first.end + 1;
+
+      while (cursor < totalSize && !closed) {
+        const nextChunk = await requestRunnerMediaChunk(runner, filePath, cursor, null);
+        if (!nextChunk.ok) break;
+        const nextBuf = Buffer.from(nextChunk.dataBase64 || "", "base64");
+        if (!nextBuf.length) break;
+        res.write(nextBuf);
+        cursor = nextChunk.end + 1;
+      }
+      if (!closed) res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(err.message || "Media proxy error");
+      } else {
+        try {
+          res.end();
+        } catch {}
+      }
+    }
     return;
   }
 
