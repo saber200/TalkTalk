@@ -1,0 +1,580 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, "public");
+const BOTS_DIR = path.resolve(__dirname, "..", "bots");
+const DATA_DIR = path.join(__dirname, "data");
+const HISTORY_FILE = path.join(DATA_DIR, "history.json");
+
+const PORT = Number(process.env.TALKTALK_PORT || 3100);
+const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, "");
+const PASSCODE = process.env.TALKTALK_PASSCODE || "";
+const RUNNER_TOKEN = process.env.TALKTALK_RUNNER_TOKEN || "";
+
+if (!PASSCODE || !RUNNER_TOKEN) {
+  console.error("[relay] FATAL: TALKTALK_PASSCODE and TALKTALK_RUNNER_TOKEN must be set.");
+  process.exit(1);
+}
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function loadBots() {
+  if (!fs.existsSync(BOTS_DIR)) return [];
+  const files = fs.readdirSync(BOTS_DIR).filter((f) => f.endsWith(".json")).sort();
+  const bots = files.map((f) => {
+    const raw = JSON.parse(fs.readFileSync(path.join(BOTS_DIR, f), "utf8"));
+    return {
+      id: raw.id,
+      name: raw.name,
+      alias: raw.alias || [],
+      avatar: raw.avatar || "🤖",
+      color: raw.color || "#6c7cff",
+      role: raw.role || "",
+      bio: raw.bio || "",
+      defaultModel: raw.defaultModel || "gemini-4-neon-medium",
+      isCommander: Boolean(raw.isCommander),
+    };
+  });
+  bots.sort((a, b) => (b.isCommander ? 1 : 0) - (a.isCommander ? 1 : 0));
+  return bots;
+}
+
+const BOTS = loadBots();
+
+const ROOMS = [
+  {
+    id: "hq",
+    type: "group",
+    name: "指挥部",
+    avatar: "🏛️",
+    subtitle: "伊迪丝总指挥 · 马斯克待命",
+    botIds: BOTS.map((b) => b.id),
+  },
+  ...BOTS.map((b) => ({
+    id: `dm:${b.id}`,
+    type: "dm",
+    name: b.name,
+    avatar: b.avatar,
+    subtitle: b.role,
+    botIds: [b.id],
+    botId: b.id,
+  })),
+];
+
+const MODELS = [
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+];
+
+function loadHistory() {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read history:", err.message);
+  }
+  return {};
+}
+
+const historyByRoom = loadHistory();
+let saveTimer = null;
+
+function scheduleSaveHistory() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const tmp = HISTORY_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(historyByRoom, null, 2));
+      fs.renameSync(tmp, HISTORY_FILE);
+    } catch (err) {
+      console.warn("[relay] failed to save history:", err.message);
+    }
+  }, 400);
+}
+
+function appendMessage(roomId, msg) {
+  if (!historyByRoom[roomId]) historyByRoom[roomId] = [];
+  const arr = historyByRoom[roomId];
+  const idx = arr.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    arr[idx] = { ...arr[idx], ...msg };
+  } else {
+    arr.push(msg);
+    if (arr.length > 200) arr.splice(0, arr.length - 200);
+  }
+  scheduleSaveHistory();
+}
+
+function getRoomMessages(roomId) {
+  return historyByRoom[roomId] || [];
+}
+
+// Connected sockets
+const clients = new Set();
+// nodeId -> { ws, nodeId, nodeName, platform, connectedAt, busyTasks: Set, lastPong }
+const runners = new Map();
+// taskId -> { taskId, roomId, botId, nodeId, messageId, model, chainDepth }
+const activeTasks = new Map();
+
+function safeSend(ws, payload) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function broadcastClients(payload) {
+  const data = JSON.stringify(payload);
+  for (const ws of clients) {
+    if (ws.readyState === 1) ws.send(data);
+  }
+}
+
+function publicNodes() {
+  return Array.from(runners.values()).map((r) => ({
+    nodeId: r.nodeId,
+    nodeName: r.nodeName,
+    platform: r.platform,
+    online: true,
+    busy: r.busyTasks.size > 0,
+    connectedAt: r.connectedAt,
+  }));
+}
+
+function broadcastNodes() {
+  broadcastClients({ type: "nodes_update", nodes: publicNodes() });
+}
+
+function pickRunner(preferredNodeId) {
+  if (preferredNodeId && runners.has(preferredNodeId)) {
+    return runners.get(preferredNodeId);
+  }
+  const all = Array.from(runners.values());
+  if (!all.length) return null;
+  // Prefer handheld/win32 if no specific preference and available, else first online
+  return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
+}
+
+function detectTargetBot(room, text) {
+  if (room.type === "dm") return room.botId;
+  const trimmed = String(text || "").trim();
+  for (const bot of BOTS) {
+    const names = [bot.name, bot.id, ...(bot.alias || [])];
+    for (const n of names) {
+      const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`@${escaped}(?:\\s|$|[，。！？,:：])`, "i").test(trimmed)) {
+        return bot.id;
+      }
+    }
+  }
+  const commander = BOTS.find((b) => b.isCommander) || BOTS[0];
+  return commander.id;
+}
+
+function dispatchBotTurn({ roomId, botId, nodeId, model, userText, senderLabel = "老板", chainDepth = 0 }) {
+  const runner = pickRunner(nodeId);
+  const bot = BOTS.find((b) => b.id === botId) || BOTS[0];
+  const room = ROOMS.find((r) => r.id === roomId) || ROOMS[0];
+
+  if (!runner) {
+    const errMsg = {
+      id: crypto.randomUUID(),
+      roomId,
+      role: "system",
+      text: "当前没有在线的执行机器（家里掌机或 Mac 都未连接）。请先在掌机或 Mac 启动 TalkTalk Runner。",
+      createdAt: Date.now(),
+    };
+    appendMessage(roomId, errMsg);
+    broadcastClients({ type: "message_new", message: errMsg });
+    return;
+  }
+
+  const taskId = crypto.randomUUID();
+  const messageId = crypto.randomUUID();
+  const botMsg = {
+    id: messageId,
+    roomId,
+    role: "assistant",
+    botId: bot.id,
+    botName: bot.name,
+    botAvatar: bot.avatar,
+    nodeId: runner.nodeId,
+    nodeName: runner.nodeName,
+    model: model || bot.defaultModel,
+    text: "",
+    statusText: `正在连接 ${runner.nodeName}...`,
+    streaming: true,
+    taskId,
+    createdAt: Date.now(),
+  };
+
+  appendMessage(roomId, botMsg);
+  broadcastClients({ type: "message_new", message: botMsg });
+
+  const recentContext = getRoomMessages(roomId)
+    .filter((m) => m.id !== messageId && (m.role === "user" || (m.role === "assistant" && m.text)))
+    .slice(-10)
+    .map((m) => ({
+      role: m.role,
+      speaker: m.role === "user" ? "老板" : m.botName || m.botId,
+      text: m.text,
+    }));
+
+  activeTasks.set(taskId, {
+    taskId,
+    roomId,
+    botId: bot.id,
+    nodeId: runner.nodeId,
+    messageId,
+    model: botMsg.model,
+    chainDepth,
+    textAcc: "",
+  });
+  runner.busyTasks.add(taskId);
+  broadcastNodes();
+
+  safeSend(runner.ws, {
+    type: "run_task",
+    taskId,
+    roomId,
+    roomType: room.type,
+    botId: bot.id,
+    model: botMsg.model,
+    userText,
+    senderLabel,
+    recentContext,
+  });
+}
+
+function handleRunnerEvent(runner, msg) {
+  if (msg.type === "pong") {
+    runner.lastPong = Date.now();
+    return;
+  }
+
+  const task = activeTasks.get(msg.taskId);
+  if (!task) return;
+
+  if (msg.type === "task_status") {
+    broadcastClients({
+      type: "message_status",
+      roomId: task.roomId,
+      messageId: task.messageId,
+      taskId: task.taskId,
+      statusText: msg.statusText || "",
+    });
+    return;
+  }
+
+  if (msg.type === "task_delta") {
+    task.textAcc += msg.delta || "";
+    broadcastClients({
+      type: "message_delta",
+      roomId: task.roomId,
+      messageId: task.messageId,
+      taskId: task.taskId,
+      delta: msg.delta || "",
+      statusText: msg.statusText || "",
+    });
+    return;
+  }
+
+  if (msg.type === "task_done" || msg.type === "task_error") {
+    runner.busyTasks.delete(task.taskId);
+    activeTasks.delete(task.taskId);
+    broadcastNodes();
+
+    let finalText = msg.type === "task_done" ? (msg.text || task.textAcc || "") : `⚠️ 执行出错：${msg.error || "未知错误"}`;
+    let followUpCall = null;
+
+    // Commander group orchestration: [[CALL:musk:prompt]]
+    const room = ROOMS.find((r) => r.id === task.roomId);
+    if (msg.type === "task_done" && room?.type === "group" && task.chainDepth < 1) {
+      const match = finalText.match(/\[\[CALL:([a-z0-9_-]+):([\s\S]+?)\]\]\s*$/i);
+      if (match) {
+        const targetId = match[1].toLowerCase();
+        const promptForTarget = match[2].trim();
+        if (targetId !== task.botId && BOTS.some((b) => b.id === targetId)) {
+          followUpCall = { targetId, promptForTarget };
+          finalText = finalText.replace(match[0], "").trim();
+        }
+      }
+    }
+
+    const donePatch = {
+      id: task.messageId,
+      roomId: task.roomId,
+      text: finalText,
+      streaming: false,
+      statusText: msg.type === "task_done" ? "" : "执行失败",
+      durationSec: msg.durationSec || null,
+      error: msg.type === "task_error",
+    };
+    appendMessage(task.roomId, donePatch);
+    broadcastClients({
+      type: "message_done",
+      roomId: task.roomId,
+      messageId: task.messageId,
+      taskId: task.taskId,
+      text: finalText,
+      durationSec: msg.durationSec || null,
+      error: msg.type === "task_error",
+    });
+
+    if (followUpCall) {
+      const caller = BOTS.find((b) => b.id === task.botId);
+      dispatchBotTurn({
+        roomId: task.roomId,
+        botId: followUpCall.targetId,
+        nodeId: task.nodeId,
+        model: task.model,
+        userText: `（总指挥 ${caller?.name || "伊迪丝"} 在群里邀请你接力拆解）\n${followUpCall.promptForTarget}`,
+        senderLabel: caller?.name || "伊迪丝",
+        chainDepth: task.chainDepth + 1,
+      });
+    }
+  }
+}
+
+function handleClientEvent(ws, msg) {
+  if (msg.type === "send_message") {
+    const room = ROOMS.find((r) => r.id === msg.roomId);
+    const text = String(msg.text || "").trim();
+    if (!room || !text) return;
+
+    const userMsg = {
+      id: crypto.randomUUID(),
+      roomId: room.id,
+      role: "user",
+      text,
+      createdAt: Date.now(),
+    };
+    appendMessage(room.id, userMsg);
+    broadcastClients({ type: "message_new", message: userMsg });
+
+    const botId = detectTargetBot(room, text);
+    dispatchBotTurn({
+      roomId: room.id,
+      botId,
+      nodeId: msg.nodeId || null,
+      model: msg.model || null,
+      userText: text,
+      senderLabel: "老板",
+      chainDepth: 0,
+    });
+    return;
+  }
+
+  if (msg.type === "cancel_task") {
+    const task = activeTasks.get(msg.taskId);
+    if (!task) return;
+    const runner = runners.get(task.nodeId);
+    if (runner) safeSend(runner.ws, { type: "cancel_task", taskId: task.taskId });
+    return;
+  }
+
+  if (msg.type === "reset_room") {
+    const room = ROOMS.find((r) => r.id === msg.roomId);
+    if (!room) return;
+    historyByRoom[room.id] = [];
+    scheduleSaveHistory();
+    for (const r of runners.values()) {
+      safeSend(r.ws, { type: "reset_room", roomId: room.id });
+    }
+    broadcastClients({ type: "room_reset", roomId: room.id });
+    return;
+  }
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function stripBase(urlPathname) {
+  if (BASE_PATH && urlPathname === BASE_PATH) return "/";
+  if (BASE_PATH && urlPathname.startsWith(BASE_PATH + "/")) {
+    return urlPathname.slice(BASE_PATH.length) || "/";
+  }
+  return urlPathname;
+}
+
+const server = http.createServer((req, res) => {
+  const parsed = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const relPath = stripBase(parsed.pathname);
+
+  if (relPath === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, nodes: publicNodes().length, clients: clients.size }));
+    return;
+  }
+
+  if (relPath === "/api/config") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ basePath: BASE_PATH, bots: BOTS, rooms: ROOMS, models: MODELS }));
+    return;
+  }
+
+  let fileRel = relPath === "/" ? "/index.html" : relPath;
+  const safePath = path.normalize(fileRel).replace(/^(\.\.[/\\])+/, "");
+  const fullPath = path.join(PUBLIC_DIR, safePath);
+  if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not Found");
+    return;
+  }
+
+  const ext = path.extname(fullPath);
+  res.writeHead(200, {
+    "Content-Type": MIME[ext] || "application/octet-stream",
+    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=60",
+  });
+  fs.createReadStream(fullPath).pipe(res);
+});
+
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const parsed = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const relPath = stripBase(parsed.pathname);
+  if (relPath !== "/ws") {
+    socket.destroy();
+    return;
+  }
+
+  const role = parsed.searchParams.get("role");
+  if (role === "runner") {
+    const token = parsed.searchParams.get("token") || "";
+    if (token !== RUNNER_TOKEN) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const nodeId = (parsed.searchParams.get("nodeId") || crypto.randomUUID()).slice(0, 64);
+      const nodeName = (parsed.searchParams.get("nodeName") || nodeId).slice(0, 64);
+      const platform = (parsed.searchParams.get("platform") || "unknown").slice(0, 32);
+
+      const prev = runners.get(nodeId);
+      if (prev && prev.ws !== ws) {
+        try { prev.ws.close(4000, "replaced"); } catch {}
+      }
+
+      const runner = {
+        ws,
+        nodeId,
+        nodeName,
+        platform,
+        connectedAt: Date.now(),
+        lastPong: Date.now(),
+        busyTasks: new Set(),
+      };
+      runners.set(nodeId, runner);
+      console.log(`[relay] runner online: ${nodeName} (${nodeId}, ${platform})`);
+      safeSend(ws, { type: "welcome", nodeId, bots: BOTS.map((b) => b.id) });
+      broadcastNodes();
+
+      ws.on("message", (buf) => {
+        try {
+          handleRunnerEvent(runner, JSON.parse(buf.toString("utf8")));
+        } catch (err) {
+          console.warn("[relay] bad runner msg:", err.message);
+        }
+      });
+
+      ws.on("close", () => {
+        if (runners.get(nodeId)?.ws === ws) {
+          runners.delete(nodeId);
+          console.log(`[relay] runner offline: ${nodeName} (${nodeId})`);
+          // Fail any in-flight tasks on this node
+          for (const taskId of runner.busyTasks) {
+            const task = activeTasks.get(taskId);
+            if (task) {
+              activeTasks.delete(taskId);
+              const text = task.textAcc
+                ? `${task.textAcc}\n\n⚠️ （${nodeName} 临时断线，输出中断）`
+                : `⚠️ ${nodeName} 断开了连接。`;
+              appendMessage(task.roomId, { id: task.messageId, roomId: task.roomId, text, streaming: false, error: true });
+              broadcastClients({ type: "message_done", roomId: task.roomId, messageId: task.messageId, taskId, text, error: true });
+            }
+          }
+          broadcastNodes();
+        }
+      });
+    });
+    return;
+  }
+
+  if (role === "client") {
+    const passcode = parsed.searchParams.get("passcode") || "";
+    if (passcode !== PASSCODE) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      clients.add(ws);
+      safeSend(ws, {
+        type: "bootstrap",
+        bots: BOTS,
+        rooms: ROOMS,
+        models: MODELS,
+        nodes: publicNodes(),
+        history: historyByRoom,
+      });
+
+      ws.on("message", (buf) => {
+        try {
+          handleClientEvent(ws, JSON.parse(buf.toString("utf8")));
+        } catch (err) {
+          console.warn("[relay] bad client msg:", err.message);
+        }
+      });
+
+      ws.on("close", () => {
+        clients.delete(ws);
+      });
+    });
+    return;
+  }
+
+  socket.destroy();
+});
+
+// Keepalive ping for all runners & clients (prevents NAT/Nginx idle timeout)
+setInterval(() => {
+  const now = Date.now();
+  for (const [nodeId, runner] of runners.entries()) {
+    if (now - runner.lastPong > 65_000) {
+      console.warn(`[relay] runner heartbeat timeout: ${runner.nodeName}`);
+      try { runner.ws.terminate(); } catch {}
+      runners.delete(nodeId);
+      broadcastNodes();
+      continue;
+    }
+    safeSend(runner.ws, { type: "ping", ts: now });
+  }
+  for (const ws of clients) {
+    safeSend(ws, { type: "ping", ts: now });
+  }
+}, 20_000);
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`[relay] TalkTalk Relay listening on http://127.0.0.1:${PORT}${BASE_PATH}`);
+  console.log(`[relay] Loaded bots: ${BOTS.map((b) => `${b.avatar} ${b.name}`).join(", ")}`);
+});

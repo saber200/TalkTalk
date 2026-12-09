@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TalkTalk" />
+  <meta name="theme-color" content="#0e1017" />
+  <title>TalkTalk · 私人大师助理团</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <!-- Auth Overlay -->
+  <div id="auth-overlay" class="auth-overlay">
+    <div class="auth-card">
+      <div class="auth-logo">✨</div>
+      <h1>TalkTalk</h1>
+      <p class="auth-sub">伊迪丝总指挥 · 大师私人助理团</p>
+      <form id="auth-form">
+        <input id="passcode-input" type="password" placeholder="输入访问口令" autocomplete="current-password" required />
+        <button type="submit" id="auth-btn">连接指挥部</button>
+      </form>
+      <div id="auth-error" class="auth-error"></div>
+    </div>
+  </div>
+
+  <!-- Main App -->
+  <div id="app" class="app hidden">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot" id="conn-dot"></span>
+          <span class="brand-name">TalkTalk</span>
+        </div>
+        <button id="sidebar-close" class="icon-btn mobile-only" title="关闭侧栏">✕</button>
+      </div>
+
+      <div class="section-label">频道与助理</div>
+      <div id="room-list" class="room-list"></div>
+
+      <div class="section-label">在线执行机器</div>
+      <div id="node-list" class="node-list">
+        <div class="node-empty">等待机器上线...</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="ghost-btn">切换口令</button>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="menu-btn" class="icon-btn mobile-only" title="打开侧栏">☰</button>
+          <span id="room-avatar" class="room-avatar">🏛️</span>
+          <div class="room-meta">
+            <div id="room-title" class="room-title">指挥部</div>
+            <div id="room-subtitle" class="room-subtitle">伊迪丝总指挥 · 马斯克待命</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <select id="node-select" class="pill-select" title="选择执行机器">
+            <option value="">自动选择机器</option>
+          </select>
+          <select id="model-select" class="pill-select" title="选择模型"></select>
+          <button id="reset-btn" class="icon-btn" title="开启新对话">↻</button>
+        </div>
+      </header>
+
+      <section id="messages" class="messages"></section>
+
+      <footer class="composer-wrap">
+        <div id="quick-mentions" class="quick-mentions"></div>
+        <form id="composer" class="composer">
+          <textarea id="input" rows="1" placeholder="发消息给伊迪丝…（群里可 @马斯克）"></textarea>
+          <button type="button" id="stop-btn" class="stop-btn hidden" title="停止生成">■</button>
+          <button type="submit" id="send-btn" class="send-btn" title="发送">↑</button>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

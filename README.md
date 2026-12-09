@@ -1,32 +1,31 @@
-# TalkTalk
+# TalkTalk · 私人大师助理团
 
-阶段 0：Mac 窗口里的一个人。状态在 `data/person.json`，已 gitignore。
+跨平台（Win 掌机 + Mac + 手机）、任意网络秒连的私人多 Bot 助理系统。底层直接驱动本机官方 `agy`（完整继承 Antigravity 的 Gemini 额度、MCP/Hindsight 记忆、Skills 与本地文件/终端能力），通过极薄云端 WebSocket 中继彻底绕开 WebRTC / 公司防火墙限制。
 
-## 打开窗口
+## 架构
 
-Node 20+。在仓库根目录先装一次依赖：
+- `bots/`：大师与助理人格配置（首批：`edith.json` 伊迪丝总指挥 + `musk.json` 马斯克；新增大师只需放一个 `.json` 文件）
+- `relay/`：极薄云端中继 + 手机/桌面自适应 Web 聊天室（只做加密传话，绝不放模型与密钥）
+- `runner/`：Win + Mac 通用节点执行器（主动外连云端中继，自动心跳重连，驱动本机 `agy`）
 
-```bash
-npm install
-```
+## 启动本地执行节点（Win 掌机 / Mac 通用）
 
-密钥从环境变量进窗口，不进仓库：
+1. 安装依赖（Node 20+）：
+   ```bash
+   npm install
+   ```
+2. 在根目录创建 `.env`（参考 `.env.example`，绝不提交到 git）：
+   ```env
+   TALKTALK_RELAY_URL=ws://154.8.174.86/talk/ws
+   TALKTALK_RUNNER_TOKEN=你的节点令牌
+   TALKTALK_NODE_NAME=🏠 家里掌机
+   ```
+3. 启动 Runner：
+   ```bash
+   npm run runner
+   ```
 
-```bash
-export TALKTALK_MODEL=gemini-4-neon
-export TALKTALK_BASE_URL=https://sapi.zly168.cn/v1
-export TALKTALK_API_KEY=你的key
-npm start
-```
+## 安全红线
 
-`npm start` 会弹出窗口。不要把 key 写进仓库。
-
-## 第一次
-
-窗口里填写名字和初始语气，点「就他了」。之后窗口标题和顶栏都是这个名字。
-
-一场说完，点「这场结束」，才更新心情和对你的态度。直接关掉窗口不算结束这场，也不会改心情。
-
-## 阶段 0 没有的
-
-云端电脑、工具调用、技能总结、侧写改档、定时消息、记忆六层、语音、形象、多用户、支付。花钱、对外发消息、删除在 `src/gates.js` 里标成永远先问，阶段 0 没有这些工具。
+- `.env`、`data/`、`relay/data/` 均已加入 `.gitignore`，严禁将任何密钥提交进仓库。
+- 花钱、外发、删除三类动作由规则硬约束：必须先向老板文字确认，严禁擅自执行。

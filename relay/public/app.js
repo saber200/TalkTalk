@@ -1,0 +1,538 @@
+(() => {
+  const PASSCODE_KEY = "talktalk_passcode_v1";
+  const ROOM_KEY = "talktalk_room_v1";
+  const NODE_KEY = "talktalk_node_v1";
+  const MODEL_KEY = "talktalk_model_v1";
+
+  const state = {
+    passcode: localStorage.getItem(PASSCODE_KEY) || "",
+    ws: null,
+    connected: false,
+    reconnectTimer: null,
+    bots: [],
+    rooms: [],
+    models: [],
+    nodes: [],
+    history: {},
+    activeRoomId: localStorage.getItem(ROOM_KEY) || "hq",
+    selectedNodeId: localStorage.getItem(NODE_KEY) || "",
+    selectedModel: localStorage.getItem(MODEL_KEY) || "gemini-4-neon-medium",
+    activeTaskId: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const authOverlay = $("auth-overlay");
+  const authForm = $("auth-form");
+  const passcodeInput = $("passcode-input");
+  const authError = $("auth-error");
+  const appEl = $("app");
+  const connDot = $("conn-dot");
+  const sidebar = $("sidebar");
+  const sidebarBackdrop = $("sidebar-backdrop");
+  const roomListEl = $("room-list");
+  const nodeListEl = $("node-list");
+  const roomAvatarEl = $("room-avatar");
+  const roomTitleEl = $("room-title");
+  const roomSubtitleEl = $("room-subtitle");
+  const nodeSelect = $("node-select");
+  const modelSelect = $("model-select");
+  const messagesEl = $("messages");
+  const quickMentionsEl = $("quick-mentions");
+  const composerForm = $("composer");
+  const inputEl = $("input");
+  const sendBtn = $("send-btn");
+  const stopBtn = $("stop-btn");
+
+  function wsUrl(passcode) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const dir = location.pathname.replace(/\/[^/]*$/, "");
+    return `${proto}//${location.host}${dir}/ws?role=client&passcode=${encodeURIComponent(passcode)}`;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderMarkdown(raw) {
+    const text = String(raw || "");
+    if (!text) return "";
+    const codeBlocks = [];
+    let html = escapeHtml(text).replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${code.trimEnd()}</code></pre>`);
+      return `@@CODEBLOCK_${idx}@@`;
+    });
+
+    html = html
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/^### (.+)$/gm, "<h3>$1</h3>")
+      .replace(/^## (.+)$/gm, "<h2>$1</h2>")
+      .replace(/^# (.+)$/gm, "<h1>$1</h1>")
+      .replace(/^&gt; (.+)$/gm, "<blockquote>$1</blockquote>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+
+    const lines = html.split("\n");
+    const out = [];
+    let inUl = false;
+    for (const line of lines) {
+      const m = line.match(/^\s*[-*]\s+(.*)$/);
+      if (m) {
+        if (!inUl) { out.push("<ul>"); inUl = true; }
+        out.push(`<li>${m[1]}</li>`);
+      } else {
+        if (inUl) { out.push("</ul>"); inUl = false; }
+        if (/^<(h[1-3]|blockquote|pre)/.test(line) || /^@@CODEBLOCK_\d+@@$/.test(line)) {
+          out.push(line);
+        } else if (line.trim() === "") {
+          out.push("");
+        } else {
+          out.push(`<p>${line}</p>`);
+        }
+      }
+    }
+    if (inUl) out.push("</ul>");
+    html = out.join("\n").replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || "");
+    return html;
+  }
+
+  function formatTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function closeSidebar() {
+    sidebar.classList.remove("open");
+    sidebarBackdrop.classList.add("hidden");
+  }
+
+  function openSidebar() {
+    sidebar.classList.add("open");
+    sidebarBackdrop.classList.remove("hidden");
+  }
+
+  function renderRooms() {
+    roomListEl.innerHTML = "";
+    for (const room of state.rooms) {
+      const el = document.createElement("div");
+      el.className = `room-item${room.id === state.activeRoomId ? " active" : ""}`;
+      el.innerHTML = `
+        <div class="room-item-avatar">${escapeHtml(room.avatar)}</div>
+        <div class="room-item-info">
+          <div class="room-item-name">${escapeHtml(room.name)}</div>
+          <div class="room-item-sub">${escapeHtml(room.subtitle || "")}</div>
+        </div>
+      `;
+      el.onclick = () => {
+        state.activeRoomId = room.id;
+        localStorage.setItem(ROOM_KEY, room.id);
+        renderRooms();
+        renderHeader();
+        renderQuickMentions();
+        renderMessages();
+        closeSidebar();
+      };
+      roomListEl.appendChild(el);
+    }
+  }
+
+  function renderNodes() {
+    const prevVal = state.selectedNodeId;
+    nodeSelect.innerHTML = `<option value="">自动选择 (${state.nodes.length}在线)</option>`;
+    for (const n of state.nodes) {
+      const opt = document.createElement("option");
+      opt.value = n.nodeId;
+      opt.textContent = `🟢 ${n.nodeName}${n.busy ? " · 忙碌" : ""}`;
+      nodeSelect.appendChild(opt);
+    }
+    if (prevVal && state.nodes.some((n) => n.nodeId === prevVal)) {
+      nodeSelect.value = prevVal;
+    } else {
+      nodeSelect.value = "";
+    }
+
+    if (!state.nodes.length) {
+      nodeListEl.innerHTML = `<div class="node-empty">暂无在线机器（请启动掌机或 Mac Runner）</div>`;
+      return;
+    }
+    nodeListEl.innerHTML = "";
+    for (const n of state.nodes) {
+      const card = document.createElement("div");
+      card.className = `node-card${state.selectedNodeId === n.nodeId ? " selected" : ""}`;
+      card.innerHTML = `
+        <span class="node-dot${n.busy ? " busy" : ""}"></span>
+        <div class="node-meta">
+          <div class="node-name">${escapeHtml(n.nodeName)}</div>
+          <div class="node-sub">${escapeHtml(n.platform)} · ${n.busy ? "执行中" : "待命"}</div>
+        </div>
+      `;
+      card.onclick = () => {
+        state.selectedNodeId = state.selectedNodeId === n.nodeId ? "" : n.nodeId;
+        localStorage.setItem(NODE_KEY, state.selectedNodeId);
+        renderNodes();
+      };
+      nodeListEl.appendChild(card);
+    }
+  }
+
+  function renderModels() {
+    modelSelect.innerHTML = "";
+    for (const m of state.models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label;
+      modelSelect.appendChild(opt);
+    }
+    if (state.models.some((m) => m.id === state.selectedModel)) {
+      modelSelect.value = state.selectedModel;
+    }
+  }
+
+  function renderHeader() {
+    const room = state.rooms.find((r) => r.id === state.activeRoomId) || state.rooms[0];
+    if (!room) return;
+    roomAvatarEl.textContent = room.avatar;
+    roomTitleEl.textContent = room.name;
+    roomSubtitleEl.textContent = room.subtitle || "";
+    inputEl.placeholder =
+      room.type === "group"
+        ? "发消息到指挥部（默认伊迪丝接手，或点下方 @马斯克）"
+        : `发消息给 ${room.name}…`;
+  }
+
+  function renderQuickMentions() {
+    const room = state.rooms.find((r) => r.id === state.activeRoomId);
+    quickMentionsEl.innerHTML = "";
+    if (!room || room.type !== "group") return;
+    for (const bot of state.bots) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip";
+      chip.textContent = `${bot.avatar} @${bot.name}`;
+      chip.onclick = () => {
+        const prefix = `@${bot.name} `;
+        if (!inputEl.value.startsWith(prefix)) {
+          inputEl.value = prefix + inputEl.value;
+        }
+        inputEl.focus();
+      };
+      quickMentionsEl.appendChild(chip);
+    }
+  }
+
+  function createMessageEl(msg) {
+    const row = document.createElement("div");
+    row.className = `msg-row ${msg.role}`;
+    row.dataset.msgId = msg.id;
+
+    if (msg.role === "user") {
+      row.innerHTML = `
+        <div class="msg-body">
+          <div class="bubble">${escapeHtml(msg.text)}</div>
+        </div>
+      `;
+      return row;
+    }
+
+    if (msg.role === "system") {
+      row.innerHTML = `<div class="bubble">${escapeHtml(msg.text)}</div>`;
+      return row;
+    }
+
+    const statusHtml = msg.statusText
+      ? `<div class="status-pill" data-role="status">⚡ ${escapeHtml(msg.statusText)}</div>`
+      : `<div class="status-pill hidden" data-role="status"></div>`;
+
+    const tagParts = [];
+    if (msg.nodeName) tagParts.push(msg.nodeName);
+    if (msg.durationSec) tagParts.push(`${msg.durationSec.toFixed(1)}s`);
+
+    row.innerHTML = `
+      <div class="msg-avatar">${escapeHtml(msg.botAvatar || "✨")}</div>
+      <div class="msg-body">
+        <div class="msg-head">
+          <span class="msg-name">${escapeHtml(msg.botName || "伊迪丝")}</span>
+          ${tagParts.map((t) => `<span class="msg-tag">${escapeHtml(t)}</span>`).join("")}
+          <span>${formatTime(msg.createdAt)}</span>
+        </div>
+        <div class="bubble">
+          ${statusHtml}
+          <div class="md" data-role="content">${renderMarkdown(msg.text || (msg.streaming ? "" : ""))}</div>
+        </div>
+      </div>
+    `;
+    return row;
+  }
+
+  function updateComposerBusy() {
+    const msgs = state.history[state.activeRoomId] || [];
+    const running = [...msgs].reverse().find((m) => m.streaming && m.taskId);
+    state.activeTaskId = running ? running.taskId : null;
+    if (state.activeTaskId) {
+      stopBtn.classList.remove("hidden");
+    } else {
+      stopBtn.classList.add("hidden");
+    }
+  }
+
+  function renderMessages() {
+    const msgs = state.history[state.activeRoomId] || [];
+    messagesEl.innerHTML = "";
+    if (!msgs.length) {
+      const room = state.rooms.find((r) => r.id === state.activeRoomId);
+      const div = document.createElement("div");
+      div.className = "empty-welcome";
+      div.innerHTML = `
+        <div class="big-emoji">${escapeHtml(room?.avatar || "✨")}</div>
+        <div><strong>${escapeHtml(room?.name || "TalkTalk")}</strong> 已就位</div>
+        <div>发句话试试，只要有网就能直连你的掌机或 Mac 执行 Antigravity 全部能力。</div>
+      `;
+      messagesEl.appendChild(div);
+    } else {
+      for (const m of msgs) {
+        messagesEl.appendChild(createMessageEl(m));
+      }
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    updateComposerBusy();
+  }
+
+  function findMsgInHistory(roomId, messageId) {
+    const arr = state.history[roomId];
+    if (!arr) return null;
+    return arr.find((m) => m.id === messageId) || null;
+  }
+
+  function connect(passcode, isManual = false) {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (state.ws) {
+      try { state.ws.close(); } catch {}
+      state.ws = null;
+    }
+
+    authError.textContent = "";
+    const ws = new WebSocket(wsUrl(passcode));
+    state.ws = ws;
+    let opened = false;
+
+    ws.onopen = () => {
+      opened = true;
+      state.connected = true;
+      state.passcode = passcode;
+      localStorage.setItem(PASSCODE_KEY, passcode);
+      connDot.classList.add("online");
+      authOverlay.classList.add("hidden");
+      appEl.classList.remove("hidden");
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+
+      if (msg.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong" }));
+        return;
+      }
+
+      if (msg.type === "bootstrap") {
+        state.bots = msg.bots || [];
+        state.rooms = msg.rooms || [];
+        state.models = msg.models || [];
+        state.nodes = msg.nodes || [];
+        state.history = msg.history || {};
+        if (!state.rooms.some((r) => r.id === state.activeRoomId) && state.rooms[0]) {
+          state.activeRoomId = state.rooms[0].id;
+        }
+        renderRooms();
+        renderNodes();
+        renderModels();
+        renderHeader();
+        renderQuickMentions();
+        renderMessages();
+        return;
+      }
+
+      if (msg.type === "nodes_update") {
+        state.nodes = msg.nodes || [];
+        renderNodes();
+        return;
+      }
+
+      if (msg.type === "message_new") {
+        const m = msg.message;
+        if (!state.history[m.roomId]) state.history[m.roomId] = [];
+        state.history[m.roomId].push(m);
+        if (m.roomId === state.activeRoomId) {
+          if (messagesEl.querySelector(".empty-welcome")) messagesEl.innerHTML = "";
+          messagesEl.appendChild(createMessageEl(m));
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+          updateComposerBusy();
+        }
+        return;
+      }
+
+      if (msg.type === "message_status") {
+        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        if (m) m.statusText = msg.statusText;
+        if (msg.roomId === state.activeRoomId) {
+          const row = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
+          const st = row?.querySelector('[data-role="status"]');
+          if (st) {
+            if (msg.statusText) {
+              st.textContent = `⚡ ${msg.statusText}`;
+              st.classList.remove("hidden");
+            } else {
+              st.classList.add("hidden");
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "message_delta") {
+        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        if (m) {
+          m.text = (m.text || "") + (msg.delta || "");
+          if (msg.statusText !== undefined) m.statusText = msg.statusText;
+        }
+        if (msg.roomId === state.activeRoomId) {
+          const row = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
+          const content = row?.querySelector('[data-role="content"]');
+          if (content && m) content.innerHTML = renderMarkdown(m.text);
+          const st = row?.querySelector('[data-role="status"]');
+          if (st && m && !m.statusText) st.classList.add("hidden");
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+        return;
+      }
+
+      if (msg.type === "message_done") {
+        const m = findMsgInHistory(msg.roomId, msg.messageId);
+        if (m) {
+          m.text = msg.text;
+          m.streaming = false;
+          m.statusText = "";
+          m.durationSec = msg.durationSec;
+          m.error = msg.error;
+        }
+        if (msg.roomId === state.activeRoomId) {
+          const oldRow = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
+          if (oldRow && m) {
+            oldRow.replaceWith(createMessageEl(m));
+          }
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+          updateComposerBusy();
+        }
+        return;
+      }
+
+      if (msg.type === "room_reset") {
+        state.history[msg.roomId] = [];
+        if (msg.roomId === state.activeRoomId) renderMessages();
+      }
+    };
+
+    ws.onclose = () => {
+      state.connected = false;
+      connDot.classList.remove("online");
+      if (!opened && isManual) {
+        authError.textContent = "口令错误或无法连接到中继服务";
+        return;
+      }
+      if (!opened && !isManual) {
+        authOverlay.classList.remove("hidden");
+        appEl.classList.add("hidden");
+        authError.textContent = "自动连接失败，请重新输入口令";
+        return;
+      }
+      state.reconnectTimer = setTimeout(() => {
+        if (state.passcode) connect(state.passcode, false);
+      }, 2500);
+    };
+  }
+
+  authForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = passcodeInput.value.trim();
+    if (!val) return;
+    connect(val, true);
+  });
+
+  composerForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = inputEl.value.trim();
+    if (!text || !state.connected) return;
+    state.ws.send(JSON.stringify({
+      type: "send_message",
+      roomId: state.activeRoomId,
+      nodeId: state.selectedNodeId || null,
+      model: state.selectedModel,
+      text,
+    }));
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+  });
+
+  inputEl.addEventListener("input", () => {
+    inputEl.style.height = "auto";
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 150) + "px";
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      composerForm.requestSubmit();
+    }
+  });
+
+  stopBtn.addEventListener("click", () => {
+    if (state.activeTaskId && state.connected) {
+      state.ws.send(JSON.stringify({ type: "cancel_task", taskId: state.activeTaskId }));
+    }
+  });
+
+  nodeSelect.addEventListener("change", () => {
+    state.selectedNodeId = nodeSelect.value;
+    localStorage.setItem(NODE_KEY, state.selectedNodeId);
+    renderNodes();
+  });
+
+  modelSelect.addEventListener("change", () => {
+    state.selectedModel = modelSelect.value;
+    localStorage.setItem(MODEL_KEY, state.selectedModel);
+  });
+
+  $("reset-btn").addEventListener("click", () => {
+    if (!state.connected) return;
+    if (!confirm("清空当前频道记录并开启全新对话？")) return;
+    state.ws.send(JSON.stringify({ type: "reset_room", roomId: state.activeRoomId }));
+  });
+
+  $("menu-btn").addEventListener("click", openSidebar);
+  $("sidebar-close").addEventListener("click", closeSidebar);
+  sidebarBackdrop.addEventListener("click", closeSidebar);
+
+  $("logout-btn").addEventListener("click", () => {
+    localStorage.removeItem(PASSCODE_KEY);
+    state.passcode = "";
+    if (state.ws) try { state.ws.close(); } catch {}
+    appEl.classList.add("hidden");
+    authOverlay.classList.remove("hidden");
+    passcodeInput.value = "";
+    passcodeInput.focus();
+  });
+
+  if (state.passcode) {
+    connect(state.passcode, false);
+  } else {
+    passcodeInput.focus();
+  }
+})();

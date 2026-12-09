@@ -6,12 +6,17 @@
   "description": "TalkTalk stage 0: one person, a Mac window.",
   "main": "src/main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "relay": "node relay/server.js",
+    "runner": "node runner/runner.js"
   },
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
     "electron": "^33.2.1"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
   }
 }
