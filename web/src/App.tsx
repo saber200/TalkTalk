@@ -21,6 +21,7 @@ import type {
   ChatMessage,
   DeviceInfo,
   ModelInfo,
+  NodeAccountsState,
   PendingPairing,
   ProjectInfo,
   RunnerNode,
@@ -53,6 +54,7 @@ export default function App() {
   const [bots, setBots] = useState<BotInfo[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [projectsByNode, setProjectsByNode] = useState<Record<string, ProjectInfo[]>>({});
+  const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<RunnerNode[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
@@ -342,6 +344,7 @@ export default function App() {
           setBots(msg.bots || []);
           setSessions(msg.sessions || []);
           setProjectsByNode(msg.projects || {});
+          setAccountsByNode(msg.accountsByNode || {});
           setModels(msg.models || []);
           setNodes(msg.nodes || []);
           setDevices(msg.devices || []);
@@ -352,6 +355,11 @@ export default function App() {
 
         if (msg.type === "projects_update") {
           setProjectsByNode(msg.projects || {});
+          return;
+        }
+
+        if (msg.type === "accounts_update") {
+          setAccountsByNode(msg.accountsByNode || {});
           return;
         }
 
@@ -948,13 +956,14 @@ export default function App() {
         </div>
       </main>
 
-      {/* Devices & Pairing Management Dialog (Layer 3) */}
+      {/* Devices & Accounts Management Dialog (Layer 3) */}
       <DevicesDialog
         open={devicesOpen}
         onClose={() => setDevicesOpen(false)}
         nodes={nodes}
         devices={devices}
         pendingPairings={pendingPairings}
+        accountsByNode={accountsByNode}
         selectedNodeId={selectedNodeId}
         onSelectNode={(id) => {
           setSelectedNodeId(id);
@@ -963,6 +972,12 @@ export default function App() {
         onApprovePairing={(pairId) => sendWs({ type: "approve_pairing", pairId })}
         onRejectPairing={(pairId) => sendWs({ type: "reject_pairing", pairId })}
         onRevokeDevice={(deviceId) => sendWs({ type: "revoke_device", deviceId })}
+        onRefreshAccounts={(nodeId) =>
+          sendWs({ type: "refresh_accounts", nodeId, forceRefresh: true })
+        }
+        onSwitchAccount={(nodeId, accountId) =>
+          sendWs({ type: "switch_account", nodeId, accountId })
+        }
       />
 
       {/* Rename Session Dialog */}
@@ -1252,7 +1267,9 @@ export default function App() {
                 "rounded-full border px-4 py-2 text-[13px] shadow-md animate-fade-up",
                 t.level === "error"
                   ? "border-red-500/30 bg-red-600 text-white"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                  : t.level === "success"
+                    ? "border-emerald-500/30 bg-emerald-600 text-white"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
               )}
             >
               {t.text}

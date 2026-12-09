@@ -60,6 +60,8 @@ const AGY_SKIP_PERMISSIONS = !/^(0|false|no)$/i.test(
   String(process.env.TALKTALK_SKIP_PERMISSIONS ?? "1").trim()
 );
 const AGY_CWD = process.env.TALKTALK_CWD || os.homedir();
+const ENV_AGY_TOOLS_URL = (process.env.ANTIGRAVITY_TOOLS_URL || "").trim().replace(/\/+$/, "");
+const ENV_AGY_TOOLS_TOKEN = (process.env.ANTIGRAVITY_TOOLS_TOKEN || "").trim();
 const PROJECT_SCAN_DIRS = (process.env.TALKTALK_PROJECTS_DIRS || "")
   .split(",")
   .map((s) => s.trim())
@@ -384,6 +386,226 @@ function syncProjectsToRelay() {
   sendJson({ type: "sync_projects", projects });
 }
 
+// ---- Antigravity Tools Local Management API (strictly sanitized, tokens never leave machine) ----
+function resolveAgyToolsConfig() {
+  let url = ENV_AGY_TOOLS_URL;
+  let token = ENV_AGY_TOOLS_TOKEN;
+
+  if (!url || !token) {
+    try {
+      const cfgPath = path.join(os.homedir(), ".antigravity_tools", "gui_config.json");
+      if (fs.existsSync(cfgPath)) {
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        const port = cfg?.proxy?.port || cfg?.port || 8045;
+        if (!url) url = `http://127.0.0.1:${port}`;
+        if (!token) {
+          token = String(
+            cfg?.proxy?.api_key ||
+              cfg?.proxy?.admin_token ||
+              cfg?.api_key ||
+              cfg?.admin_token ||
+              ""
+          ).trim();
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+
+  return {
+    url: (url || "http://127.0.0.1:8045").replace(/\/+$/, ""),
+    token,
+  };
+}
+
+function agyToolsHeaders(token) {
+  const h = { "Content-Type": "application/json" };
+  if (token) {
+    h["x-admin-token"] = token;
+    h["Authorization"] = `Bearer ${token}`;
+  }
+  return h;
+}
+
+function normalizeQuotaList(raw) {
+  const out = [];
+  const src = raw?.quota?.models || raw?.quotas || raw?.models || raw?.quota || null;
+  if (Array.isArray(src)) {
+    for (const m of src) {
+      if (!m || typeof m !== "object") continue;
+      const name = String(m.name || m.model || m.id || m.label || "").trim();
+      const pct =
+        typeof m.percentage === "number"
+          ? m.percentage
+          : typeof m.remaining === "number"
+            ? m.remaining
+            : typeof m.percent === "number"
+              ? m.percent
+              : null;
+      if (!name && pct === null) continue;
+      out.push({
+        name: name || "model",
+        percentage: pct !== null ? Math.max(0, Math.min(100, Math.round(pct))) : null,
+        resetTime: m.reset_time || m.resetTime || null,
+      });
+    }
+  } else if (src && typeof src === "object") {
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v === "number") {
+        out.push({ name: k, percentage: Math.max(0, Math.min(100, Math.round(v))), resetTime: null });
+      } else if (v && typeof v === "object") {
+        const pct =
+          typeof v.percentage === "number"
+            ? v.percentage
+            : typeof v.remaining === "number"
+              ? v.remaining
+              : typeof v.percent === "number"
+                ? v.percent
+                : null;
+        if (pct !== null) {
+          out.push({
+            name: String(v.name || k),
+            percentage: Math.max(0, Math.min(100, Math.round(pct))),
+            resetTime: v.reset_time || v.resetTime || null,
+          });
+        }
+      }
+    }
+  }
+  return out.slice(0, 6);
+}
+
+function sanitizeAccount(raw, currentId) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || raw.accountId || raw.account_id || raw.email || "").trim();
+  if (!id) return null;
+  const email = String(raw.email || "").trim();
+  const name = String(raw.name || raw.nickname || raw.label || email || id).trim();
+  const isCurrent = Boolean(
+    raw.is_current ||
+      raw.isCurrent ||
+      raw.active ||
+      raw.current ||
+      (currentId && (id === currentId || (email && email === currentId)))
+  );
+  return {
+    id,
+    email,
+    name,
+    tier: String(raw.subscription_tier || raw.tier || raw.plan || "").trim(),
+    isCurrent,
+    disabled: Boolean(raw.disabled || raw.is_forbidden || raw.forbidden),
+    quotas: normalizeQuotaList(raw),
+  };
+}
+
+async function fetchAgyToolsAccounts({ forceRefresh = false } = {}) {
+  const { url, token } = resolveAgyToolsConfig();
+  const headers = agyToolsHeaders(token);
+  try {
+    if (forceRefresh) {
+      await fetch(`${url}/api/accounts/refresh`, {
+        method: "POST",
+        headers,
+      }).catch(() => {});
+    }
+
+    const res = await fetch(`${url}/api/accounts`, {
+      method: "GET",
+      headers,
+    });
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        available: false,
+        reason: "needs_token",
+        message: "本机 Antigravity Tools 鉴权未通过，请在 .env 检查 ANTIGRAVITY_TOOLS_TOKEN",
+        accounts: [],
+      };
+    }
+    if (!res.ok) {
+      return {
+        available: false,
+        reason: "http_error",
+        message: `Antigravity Tools 返回 HTTP ${res.status}`,
+        accounts: [],
+      };
+    }
+
+    const data = await res.json().catch(() => null);
+    let currentId = "";
+    try {
+      const curRes = await fetch(`${url}/api/accounts/current`, {
+        method: "GET",
+        headers,
+      });
+      if (curRes.ok) {
+        const curData = await curRes.json().catch(() => null);
+        const curObj = curData?.account || curData?.data || curData;
+        currentId = String(curObj?.id || curObj?.accountId || curObj?.account_id || curObj?.email || "").trim();
+      }
+    } catch {}
+
+    const rawList = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.accounts)
+        ? data.accounts
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+
+    const accounts = rawList.map((item) => sanitizeAccount(item, currentId)).filter(Boolean);
+    return {
+      available: true,
+      reason: "ok",
+      message: "",
+      accounts,
+      updatedAt: Date.now(),
+    };
+  } catch {
+    return {
+      available: false,
+      reason: "unreachable",
+      message: `未检测到本地 Antigravity Tools (${url})`,
+      accounts: [],
+    };
+  }
+}
+
+async function syncAccountsToRelay({ forceRefresh = false } = {}) {
+  const payload = await fetchAgyToolsAccounts({ forceRefresh });
+  sendJson({ type: "sync_accounts", ...payload });
+  return payload;
+}
+
+async function switchAgyToolsAccount(accountId) {
+  const { url, token } = resolveAgyToolsConfig();
+  try {
+    const res = await fetch(`${url}/api/accounts/switch`, {
+      method: "POST",
+      headers: agyToolsHeaders(token),
+      body: JSON.stringify({
+        accountId,
+        account_id: accountId,
+        id: accountId,
+        targetIde: "agy",
+      }),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: "鉴权失败，请检查本机 Antigravity Tools 配置" };
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      return { ok: false, error: `切号失败 (HTTP ${res.status})${txt ? `: ${txt.slice(0, 120)}` : ""}` };
+    }
+    await syncAccountsToRelay({ forceRefresh: false });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `无法连接本地 Antigravity Tools: ${err.message}` };
+  }
+}
+
 function resolveTaskCwd(projectPath) {
   if (projectPath) {
     const expanded = expandHome(String(projectPath).trim());
@@ -698,6 +920,7 @@ async function connectRelay() {
     console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
     syncProjectsToRelay();
+    syncAccountsToRelay();
   });
 
   ws.on("unexpected-response", (_req, res) => {
@@ -725,6 +948,35 @@ async function connectRelay() {
 
     if (msg.type === "refresh_projects") {
       syncProjectsToRelay();
+      return;
+    }
+
+    if (msg.type === "refresh_accounts") {
+      syncAccountsToRelay({ forceRefresh: Boolean(msg.forceRefresh) }).then((res) => {
+        if (msg.requestId) {
+          sendJson({
+            type: "account_action_result",
+            requestId: msg.requestId,
+            action: "refresh",
+            ok: res.available,
+            message: res.available ? `${NODE_NAME} 账号与额度已刷新` : res.message,
+          });
+        }
+      });
+      return;
+    }
+
+    if (msg.type === "switch_account" && msg.accountId) {
+      console.log(`[runner] switching Antigravity account -> ${msg.accountId}`);
+      switchAgyToolsAccount(String(msg.accountId)).then((res) => {
+        sendJson({
+          type: "account_action_result",
+          requestId: msg.requestId || null,
+          action: "switch",
+          ok: res.ok,
+          message: res.ok ? `${NODE_NAME} 已切换 Antigravity 账号` : res.error,
+        });
+      });
       return;
     }
 

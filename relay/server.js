@@ -606,6 +606,12 @@ function getRoomMessages(sessionId) {
 const clients = new Set();
 const runners = new Map();
 const activeTasks = new Map();
+// In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
+const accountsByNode = {};
+
+function broadcastAccounts() {
+  broadcastClients({ type: "accounts_update", accountsByNode });
+}
 
 function safeSend(ws, payload) {
   if (ws && ws.readyState === 1) {
@@ -779,6 +785,27 @@ function handleRunnerEvent(runner, msg) {
 
   if (msg.type === "sync_projects" && Array.isArray(msg.projects)) {
     mergeScannedProjects(runner.nodeId, msg.projects);
+    return;
+  }
+
+  if (msg.type === "sync_accounts") {
+    accountsByNode[runner.nodeId] = {
+      available: Boolean(msg.available),
+      reason: String(msg.reason || ""),
+      message: String(msg.message || ""),
+      updatedAt: Number(msg.updatedAt || Date.now()),
+      accounts: Array.isArray(msg.accounts) ? msg.accounts : [],
+    };
+    broadcastAccounts();
+    return;
+  }
+
+  if (msg.type === "account_action_result") {
+    broadcastClients({
+      type: "toast",
+      level: msg.ok ? "success" : "error",
+      text: String(msg.message || (msg.ok ? "操作成功" : "操作失败")),
+    });
     return;
   }
 
@@ -978,6 +1005,41 @@ function handleClientEvent(ws, user, msg) {
         safeSend(r.ws, { type: "refresh_projects" });
       }
     }
+    return;
+  }
+
+  if (msg.type === "refresh_accounts") {
+    const nodeId = String(msg.nodeId || "").trim();
+    const requestId = crypto.randomUUID();
+    if (nodeId && runners.has(nodeId)) {
+      safeSend(runners.get(nodeId).ws, {
+        type: "refresh_accounts",
+        forceRefresh: Boolean(msg.forceRefresh),
+        requestId,
+      });
+    } else {
+      for (const r of runners.values()) {
+        safeSend(r.ws, {
+          type: "refresh_accounts",
+          forceRefresh: Boolean(msg.forceRefresh),
+          requestId,
+        });
+      }
+    }
+    return;
+  }
+
+  if (msg.type === "switch_account" && msg.nodeId && msg.accountId) {
+    const runner = runners.get(String(msg.nodeId));
+    if (!runner) {
+      safeSend(ws, { type: "toast", level: "error", text: "目标设备当前不在线，无法远程切号" });
+      return;
+    }
+    safeSend(runner.ws, {
+      type: "switch_account",
+      accountId: String(msg.accountId),
+      requestId: crypto.randomUUID(),
+    });
     return;
   }
 
@@ -1510,6 +1572,7 @@ server.on("upgrade", (req, socket, head) => {
         bots: BOTS,
         sessions: publicSessions(),
         projects: projectsByNode,
+        accountsByNode,
         models: MODELS,
         nodes: publicNodes(),
         devices: publicDevices(),

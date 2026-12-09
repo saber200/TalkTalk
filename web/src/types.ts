@@ -22,6 +22,30 @@ export interface ProjectInfo {
   manual?: boolean;
 }
 
+export interface AccountQuota {
+  name: string;
+  percentage: number | null;
+  resetTime?: string | null;
+}
+
+export interface AccountInfo {
+  id: string;
+  email: string;
+  name: string;
+  tier?: string;
+  isCurrent: boolean;
+  disabled?: boolean;
+  quotas?: AccountQuota[];
+}
+
+export interface NodeAccountsState {
+  available: boolean;
+  reason?: string;
+  message?: string;
+  updatedAt?: number;
+  accounts: AccountInfo[];
+}
+
 export interface SessionInfo {
   id: string;
   kind: "workspace" | "assistant";

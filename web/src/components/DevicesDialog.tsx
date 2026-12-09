@@ -1,8 +1,22 @@
 import { useState } from "react";
-import { Check, Laptop, ShieldAlert, Trash2, X } from "lucide-react";
+import {
+  ArrowLeftRight,
+  Check,
+  KeyRound,
+  Laptop,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Dialog } from "@/components/ui/Dialog";
-import { cn } from "@/lib/utils";
-import type { DeviceInfo, PendingPairing, RunnerNode } from "@/types";
+import { cleanNodeName, cn } from "@/lib/utils";
+import type {
+  DeviceInfo,
+  NodeAccountsState,
+  PendingPairing,
+  RunnerNode,
+} from "@/types";
 
 interface DevicesDialogProps {
   open: boolean;
@@ -10,11 +24,21 @@ interface DevicesDialogProps {
   nodes: RunnerNode[];
   devices: DeviceInfo[];
   pendingPairings: PendingPairing[];
+  accountsByNode: Record<string, NodeAccountsState>;
   selectedNodeId: string;
   onSelectNode: (nodeId: string) => void;
   onApprovePairing: (pairId: string) => void;
   onRejectPairing: (pairId: string) => void;
   onRevokeDevice: (deviceId: string) => void;
+  onRefreshAccounts: (nodeId: string) => void;
+  onSwitchAccount: (nodeId: string, accountId: string) => void;
+}
+
+function quotaTone(pct: number | null): string {
+  if (pct === null) return "bg-stone-400";
+  if (pct >= 50) return "bg-emerald-500";
+  if (pct >= 20) return "bg-amber-500";
+  return "bg-red-500";
 }
 
 export function DevicesDialog({
@@ -23,13 +47,17 @@ export function DevicesDialog({
   nodes,
   devices,
   pendingPairings,
+  accountsByNode,
   selectedNodeId,
   onSelectNode,
   onApprovePairing,
   onRejectPairing,
   onRevokeDevice,
+  onRefreshAccounts,
+  onSwitchAccount,
 }: DevicesDialogProps) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
 
   // Merge active devices and live runner nodes
   const merged: Array<{
@@ -51,7 +79,7 @@ export function DevicesDialog({
     merged.push({
       nodeId: d.nodeId,
       deviceId: d.deviceId,
-      nodeName: live?.nodeName || d.nodeName,
+      nodeName: cleanNodeName(live?.nodeName || d.nodeName),
       platform: live?.platform || d.platform,
       ephemeral: Boolean(live?.ephemeral ?? d.ephemeral),
       online: Boolean(live),
@@ -63,7 +91,7 @@ export function DevicesDialog({
       merged.push({
         nodeId: n.nodeId,
         deviceId: n.deviceId || null,
-        nodeName: n.nodeName,
+        nodeName: cleanNodeName(n.nodeName),
         platform: n.platform,
         ephemeral: Boolean(n.ephemeral),
         online: true,
@@ -77,13 +105,14 @@ export function DevicesDialog({
       open={open}
       onClose={() => {
         setConfirmRevokeId(null);
+        setSwitchingKey(null);
         onClose();
       }}
-      title="执行机器与配对管理"
-      description="点击在线设备可固定为优先执行节点；吊销工牌会立即踢下线并失效。"
-      maxWidthClass="max-w-lg"
+      title="执行机器与账号管理"
+      description="管理已授权设备，或通过本机 Antigravity Tools 远程查看额度并一键切换账号。"
+      maxWidthClass="max-w-xl"
     >
-      <div className="max-h-[65vh] space-y-5 overflow-y-auto pr-1">
+      <div className="max-h-[70vh] space-y-5 overflow-y-auto pr-1">
         {pendingPairings.length > 0 && (
           <div className="space-y-2.5">
             <div className="flex items-center gap-2 text-[12px] font-medium text-amber-600 dark:text-amber-400">
@@ -98,7 +127,7 @@ export function DevicesDialog({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="truncate text-[14px] font-medium text-[var(--text-primary)]">
-                      {p.nodeName}
+                      {cleanNodeName(p.nodeName)}
                     </div>
                     <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
                       {p.platform}
@@ -132,7 +161,7 @@ export function DevicesDialog({
           </div>
         )}
 
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-muted)]">
             <span>已授权机器 ({merged.length})</span>
             {selectedNodeId && (
@@ -151,90 +180,216 @@ export function DevicesDialog({
               暂无已授权机器，在 Mac 或掌机启动 Runner 即可发起配对。
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-3">
               {merged.map((n) => {
                 const isSelected = n.online && selectedNodeId === n.nodeId;
                 const isConfirming = confirmRevokeId === n.deviceId;
+                const accState = accountsByNode[n.nodeId];
+
                 return (
                   <div
                     key={n.deviceId || n.nodeId}
-                    onClick={() => {
-                      if (!n.online) return;
-                      onSelectNode(isSelected ? "" : n.nodeId);
-                    }}
                     className={cn(
-                      "flex items-center gap-3 rounded-[16px] border p-3 transition-all",
-                      n.online ? "cursor-pointer" : "opacity-60",
+                      "rounded-[18px] border transition-all",
+                      !n.online && "opacity-65",
                       isSelected
-                        ? "border-emerald-500/40 bg-emerald-500/8"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] hover:bg-[var(--bg-surface-hover)]"
+                        ? "border-emerald-500/40 bg-emerald-500/6"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]"
                     )}
                   >
-                    <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs">
-                      <Laptop size={16} strokeWidth={1.75} />
-                      <span
-                        className={cn(
-                          "absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)]",
-                          !n.online
-                            ? "bg-stone-400"
-                            : n.busy
-                              ? "bg-amber-500"
-                              : "bg-emerald-500"
-                        )}
-                      />
-                    </div>
+                    {/* Device Header Row */}
+                    <div
+                      onClick={() => {
+                        if (!n.online) return;
+                        onSelectNode(isSelected ? "" : n.nodeId);
+                      }}
+                      className={cn(
+                        "flex items-center gap-3 p-3.5",
+                        n.online && "cursor-pointer"
+                      )}
+                    >
+                      <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs">
+                        <Laptop size={16} strokeWidth={1.75} />
+                        <span
+                          className={cn(
+                            "absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)]",
+                            !n.online
+                              ? "bg-stone-400"
+                              : n.busy
+                                ? "bg-amber-500"
+                                : "bg-emerald-500"
+                          )}
+                        />
+                      </div>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
-                          {n.nodeName}
-                        </span>
-                        {isSelected && (
-                          <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                            当前指定
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
+                            {n.nodeName}
                           </span>
-                        )}
+                          {isSelected && (
+                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              默认节点
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          {n.platform} · {n.online ? (n.busy ? "执行中" : "在线待命") : "已离线"}
+                          {n.ephemeral ? " · 临时" : ""}
+                        </div>
                       </div>
-                      <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                        {n.platform} · {n.online ? (n.busy ? "执行中" : "在线待命") : "已离线"}
-                        {n.ephemeral ? " · 临时" : ""}
-                      </div>
+
+                      {n.deviceId && (
+                        <div
+                          className="shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {isConfirming ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onRevokeDevice(n.deviceId!);
+                                  setConfirmRevokeId(null);
+                                }}
+                                className="rounded-lg bg-red-600 px-2.5 py-1 text-[12px] font-medium text-white hover:bg-red-700"
+                              >
+                                确认吊销
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRevokeId(null)}
+                                className="rounded-lg px-2 py-1 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeId(n.deviceId)}
+                              title="吊销设备工牌"
+                              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                            >
+                              <Trash2 size={14} strokeWidth={1.75} />
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {n.deviceId && (
-                      <div
-                        className="shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {isConfirming ? (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onRevokeDevice(n.deviceId!);
-                                setConfirmRevokeId(null);
-                              }}
-                              className="rounded-lg bg-red-600 px-2.5 py-1 text-[12px] font-medium text-white hover:bg-red-700"
-                            >
-                              确认吊销
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmRevokeId(null)}
-                              className="rounded-lg px-2 py-1 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
-                            >
-                              取消
-                            </button>
+                    {/* Antigravity Tools Accounts Sub-panel (for online devices) */}
+                    {n.online && (
+                      <div className="border-t border-[var(--border-subtle)] px-3.5 py-3">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                            <KeyRound size={12.5} strokeWidth={1.8} />
+                            <span>
+                              Antigravity 账号
+                              {accState?.available ? ` (${accState.accounts.length})` : ""}
+                            </span>
                           </div>
-                        ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmRevokeId(n.deviceId)}
-                            title="吊销设备工牌"
-                            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                            onClick={() => onRefreshAccounts(n.nodeId)}
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                           >
-                            <Trash2 size={14} strokeWidth={1.75} />
+                            <RefreshCw size={11} strokeWidth={1.85} />
+                            <span>刷新额度</span>
                           </button>
+                        </div>
+
+                        {!accState ? (
+                          <div className="text-[12px] text-[var(--text-muted)]">
+                            当前 Runner 尚未上报账号（请先升级并重启该设备 Runner）。
+                          </div>
+                        ) : !accState.available ? (
+                          <div className="rounded-[12px] bg-[var(--bg-surface)] px-3 py-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                            {accState.message || "未连接到本机 Antigravity Tools"}
+                          </div>
+                        ) : accState.accounts.length === 0 ? (
+                          <div className="text-[12px] text-[var(--text-muted)]">
+                            Antigravity Tools 中暂无已登录账号。
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {accState.accounts.map((acc) => {
+                              const key = `${n.nodeId}::${acc.id}`;
+                              const isSwitching = switchingKey === key;
+                              return (
+                                <div
+                                  key={acc.id}
+                                  className={cn(
+                                    "rounded-[12px] border px-3 py-2 transition-colors",
+                                    acc.isCurrent
+                                      ? "border-emerald-500/35 bg-[var(--bg-surface)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/70"
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                                          {acc.email || acc.name}
+                                        </span>
+                                        {acc.tier && (
+                                          <span className="shrink-0 rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10.5px] text-[var(--text-muted)]">
+                                            {acc.tier}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {acc.quotas && acc.quotas.length > 0 && (
+                                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                          {acc.quotas.slice(0, 4).map((q) => (
+                                            <span
+                                              key={q.name}
+                                              className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
+                                            >
+                                              <span
+                                                className={cn(
+                                                  "h-1.5 w-1.5 rounded-full",
+                                                  quotaTone(q.percentage)
+                                                )}
+                                              />
+                                              <span className="max-w-[90px] truncate">{q.name}</span>
+                                              {q.percentage !== null && (
+                                                <span className="font-mono font-medium">
+                                                  {q.percentage}%
+                                                </span>
+                                              )}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {acc.isCurrent ? (
+                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                        <Check size={12} strokeWidth={2.2} />
+                                        <span>当前使用</span>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isSwitching || acc.disabled}
+                                        onClick={() => {
+                                          setSwitchingKey(key);
+                                          onSwitchAccount(n.nodeId, acc.id);
+                                          window.setTimeout(() => {
+                                            setSwitchingKey((cur) => (cur === key ? null : cur));
+                                          }, 3500);
+                                        }}
+                                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)] disabled:opacity-45"
+                                      >
+                                        <ArrowLeftRight size={11.5} strokeWidth={1.9} />
+                                        <span>{isSwitching ? "切换中..." : "切换"}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
                         )}
                       </div>
                     )}
