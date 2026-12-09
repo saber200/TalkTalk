@@ -980,12 +980,7 @@ export default function App() {
         )}
 
         {/* Messages Stream */}
-        <div
-          className={cn(
-            "relative z-10 flex min-h-0 flex-1 flex-col transition-[padding] duration-300",
-            haloBotId === "edith" && !edithHeroCompact && activeMessages.length > 0 && "pt-8 md:pt-12"
-          )}
-        >
+        <div className="relative z-10 flex min-h-0 flex-1 flex-col">
           <MessageList
             session={activeSession}
             messages={activeMessages}
