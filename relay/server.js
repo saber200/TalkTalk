@@ -10,19 +10,131 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const BOTS_DIR = path.resolve(__dirname, "..", "bots");
 const DATA_DIR = path.join(__dirname, "data");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const SECRET_FILE = path.join(DATA_DIR, "session_secret");
 
 const PORT = Number(process.env.TALKTALK_PORT || 3100);
 const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, "");
-const PASSCODE = process.env.TALKTALK_PASSCODE || "";
 const RUNNER_TOKEN = process.env.TALKTALK_RUNNER_TOKEN || "";
 
-if (!PASSCODE || !RUNNER_TOKEN) {
-  console.error("[relay] FATAL: TALKTALK_PASSCODE and TALKTALK_RUNNER_TOKEN must be set.");
+if (!RUNNER_TOKEN) {
+  console.error("[relay] FATAL: TALKTALK_RUNNER_TOKEN must be set.");
   process.exit(1);
 }
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
+// Persistent HMAC signing secret for 90-day user sessions
+function loadOrCreateSecret() {
+  if (process.env.TALKTALK_SESSION_SECRET) return process.env.TALKTALK_SESSION_SECRET;
+  if (fs.existsSync(SECRET_FILE)) {
+    const s = fs.readFileSync(SECRET_FILE, "utf8").trim();
+    if (s.length >= 32) return s;
+  }
+  const s = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(SECRET_FILE, s, { mode: 0o600 });
+  return s;
+}
+
+const SESSION_SECRET = loadOrCreateSecret();
+const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+// ---- User Store (scrypt salted hash) ----
+function loadUsers() {
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const arr = JSON.parse(fs.readFileSync(USERS_FILE, "utf8"));
+      if (Array.isArray(arr)) return arr;
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read users:", err.message);
+  }
+  return [];
+}
+
+let users = loadUsers();
+
+function saveUsers() {
+  const tmp = USERS_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(users, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, USERS_FILE);
+}
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, expectedHex] = String(stored || "").split(":");
+  if (!salt || !expectedHex) return false;
+  const actual = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, "hex");
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function signSessionToken(user) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: user.id,
+      username: user.username,
+      ver: user.tokenVersion || 1,
+      exp: Date.now() + SESSION_TTL_MS,
+    })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.exp || data.exp < Date.now()) return null;
+    const user = users.find((u) => u.id === data.uid && (u.tokenVersion || 1) === data.ver);
+    return user || null;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonBody(req, maxBytes = 16 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+      } catch {
+        reject(new Error("Invalid JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(obj));
+}
+
+// ---- Bots, Rooms & Models ----
 function loadBots() {
   if (!fs.existsSync(BOTS_DIR)) return [];
   const files = fs.readdirSync(BOTS_DIR).filter((f) => f.endsWith(".json")).sort();
@@ -122,9 +234,7 @@ function getRoomMessages(roomId) {
 
 // Connected sockets
 const clients = new Set();
-// nodeId -> { ws, nodeId, nodeName, platform, connectedAt, busyTasks: Set, lastPong }
 const runners = new Map();
-// taskId -> { taskId, roomId, botId, nodeId, messageId, model, chainDepth }
 const activeTasks = new Map();
 
 function safeSend(ws, payload) {
@@ -161,7 +271,6 @@ function pickRunner(preferredNodeId) {
   }
   const all = Array.from(runners.values());
   if (!all.length) return null;
-  // Prefer handheld/win32 if no specific preference and available, else first online
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
@@ -294,10 +403,12 @@ function handleRunnerEvent(runner, msg) {
     activeTasks.delete(task.taskId);
     broadcastNodes();
 
-    let finalText = msg.type === "task_done" ? (msg.text || task.textAcc || "") : `⚠️ 执行出错：${msg.error || "未知错误"}`;
+    let finalText =
+      msg.type === "task_done"
+        ? msg.text || task.textAcc || ""
+        : `⚠️ 执行出错：${msg.error || "未知错误"}`;
     let followUpCall = null;
 
-    // Commander group orchestration: [[CALL:musk:prompt]]
     const room = ROOMS.find((r) => r.id === task.roomId);
     if (msg.type === "task_done" && room?.type === "group" && task.chainDepth < 1) {
       const match = finalText.match(/\[\[CALL:([a-z0-9_-]+):([\s\S]+?)\]\]\s*$/i);
@@ -414,22 +525,116 @@ function stripBase(urlPathname) {
   return urlPathname;
 }
 
-const server = http.createServer((req, res) => {
+function getBearerUser(req) {
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  return verifySessionToken(auth.slice(7).trim());
+}
+
+const server = http.createServer(async (req, res) => {
   const parsed = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const relPath = stripBase(parsed.pathname);
 
   if (relPath === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, nodes: publicNodes().length, clients: clients.size }));
+    sendJson(res, 200, {
+      ok: true,
+      initialized: users.length > 0,
+      nodes: publicNodes().length,
+      clients: clients.size,
+    });
     return;
   }
 
-  if (relPath === "/api/config") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ basePath: BASE_PATH, bots: BOTS, rooms: ROOMS, models: MODELS }));
+  // ---- Auth APIs ----
+  if (relPath === "/api/auth/status" && req.method === "GET") {
+    sendJson(res, 200, { initialized: users.length > 0 });
     return;
   }
 
+  if (relPath === "/api/auth/setup" && req.method === "POST") {
+    if (users.length > 0) {
+      sendJson(res, 403, { error: "管理员账号已创建，请直接登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const username = String(body.username || "").trim();
+      const password = String(body.password || "");
+      if (username.length < 2 || username.length > 32) {
+        sendJson(res, 400, { error: "用户名长度需在 2–32 个字符之间" });
+        return;
+      }
+      if (password.length < 4 || password.length > 128) {
+        sendJson(res, 400, { error: "密码长度至少 4 位" });
+        return;
+      }
+      const user = {
+        id: crypto.randomUUID(),
+        username,
+        role: "owner",
+        passwordHash: hashPassword(password),
+        tokenVersion: 1,
+        createdAt: new Date().toISOString(),
+      };
+      users.push(user);
+      saveUsers();
+      console.log(`[relay] owner account initialized: ${username}`);
+      const token = signSessionToken(user);
+      sendJson(res, 200, { token, user: { id: user.id, username: user.username, role: user.role } });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/auth/login" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const username = String(body.username || "").trim();
+      const password = String(body.password || "");
+      const user = users.find((u) => u.username.toLowerCase() === username.toLowerCase());
+      if (!user || !verifyPassword(password, user.passwordHash)) {
+        sendJson(res, 401, { error: "用户名或密码不正确" });
+        return;
+      }
+      const token = signSessionToken(user);
+      sendJson(res, 200, { token, user: { id: user.id, username: user.username, role: user.role } });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/auth/password" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const oldPassword = String(body.oldPassword || "");
+      const newPassword = String(body.newPassword || "");
+      if (!verifyPassword(oldPassword, user.passwordHash)) {
+        sendJson(res, 400, { error: "原密码不正确" });
+        return;
+      }
+      if (newPassword.length < 4 || newPassword.length > 128) {
+        sendJson(res, 400, { error: "新密码至少 4 位" });
+        return;
+      }
+      user.passwordHash = hashPassword(newPassword);
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
+      saveUsers();
+      const token = signSessionToken(user);
+      sendJson(res, 200, { ok: true, token });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  // ---- Static Files ----
   let fileRel = relPath === "/" ? "/index.html" : relPath;
   const safePath = path.normalize(fileRel).replace(/^(\.\.[/\\])+/, "");
   const fullPath = path.join(PUBLIC_DIR, safePath);
@@ -442,7 +647,7 @@ const server = http.createServer((req, res) => {
   const ext = path.extname(fullPath);
   res.writeHead(200, {
     "Content-Type": MIME[ext] || "application/octet-stream",
-    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=60",
+    "Cache-Control": "no-cache",
   });
   fs.createReadStream(fullPath).pipe(res);
 });
@@ -501,7 +706,6 @@ server.on("upgrade", (req, socket, head) => {
         if (runners.get(nodeId)?.ws === ws) {
           runners.delete(nodeId);
           console.log(`[relay] runner offline: ${nodeName} (${nodeId})`);
-          // Fail any in-flight tasks on this node
           for (const taskId of runner.busyTasks) {
             const task = activeTasks.get(taskId);
             if (task) {
@@ -521,8 +725,9 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   if (role === "client") {
-    const passcode = parsed.searchParams.get("passcode") || "";
-    if (passcode !== PASSCODE) {
+    const token = parsed.searchParams.get("token") || "";
+    const user = verifySessionToken(token);
+    if (!user) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -531,6 +736,7 @@ server.on("upgrade", (req, socket, head) => {
       clients.add(ws);
       safeSend(ws, {
         type: "bootstrap",
+        user: { id: user.id, username: user.username, role: user.role },
         bots: BOTS,
         rooms: ROOMS,
         models: MODELS,
@@ -556,7 +762,6 @@ server.on("upgrade", (req, socket, head) => {
   socket.destroy();
 });
 
-// Keepalive ping for all runners & clients (prevents NAT/Nginx idle timeout)
 setInterval(() => {
   const now = Date.now();
   for (const [nodeId, runner] of runners.entries()) {
@@ -576,5 +781,5 @@ setInterval(() => {
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[relay] TalkTalk Relay listening on http://127.0.0.1:${PORT}${BASE_PATH}`);
-  console.log(`[relay] Loaded bots: ${BOTS.map((b) => `${b.avatar} ${b.name}`).join(", ")}`);
+  console.log(`[relay] Users initialized: ${users.length} | Bots: ${BOTS.map((b) => `${b.avatar} ${b.name}`).join(", ")}`);
 });

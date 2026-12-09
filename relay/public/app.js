@@ -1,11 +1,13 @@
 (() => {
-  const PASSCODE_KEY = "talktalk_passcode_v1";
+  const TOKEN_KEY = "talktalk_session_token_v2";
   const ROOM_KEY = "talktalk_room_v1";
   const NODE_KEY = "talktalk_node_v1";
   const MODEL_KEY = "talktalk_model_v1";
 
   const state = {
-    passcode: localStorage.getItem(PASSCODE_KEY) || "",
+    token: localStorage.getItem(TOKEN_KEY) || "",
+    user: null,
+    initialized: true,
     ws: null,
     connected: false,
     reconnectTimer: null,
@@ -22,8 +24,13 @@
 
   const $ = (id) => document.getElementById(id);
   const authOverlay = $("auth-overlay");
+  const authTitle = $("auth-title");
+  const authSub = $("auth-sub");
   const authForm = $("auth-form");
-  const passcodeInput = $("passcode-input");
+  const usernameInput = $("username-input");
+  const passwordInput = $("password-input");
+  const password2Input = $("password2-input");
+  const authBtn = $("auth-btn");
   const authError = $("auth-error");
   const appEl = $("app");
   const connDot = $("conn-dot");
@@ -31,6 +38,7 @@
   const sidebarBackdrop = $("sidebar-backdrop");
   const roomListEl = $("room-list");
   const nodeListEl = $("node-list");
+  const userBadgeEl = $("user-badge");
   const roomAvatarEl = $("room-avatar");
   const roomTitleEl = $("room-title");
   const roomSubtitleEl = $("room-subtitle");
@@ -40,13 +48,19 @@
   const quickMentionsEl = $("quick-mentions");
   const composerForm = $("composer");
   const inputEl = $("input");
-  const sendBtn = $("send-btn");
   const stopBtn = $("stop-btn");
 
-  function wsUrl(passcode) {
+  function baseDir() {
+    return location.pathname.replace(/\/[^/]*$/, "");
+  }
+
+  function apiUrl(subPath) {
+    return `${baseDir()}${subPath}`;
+  }
+
+  function wsUrl(token) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const dir = location.pathname.replace(/\/[^/]*$/, "");
-    return `${proto}//${location.host}${dir}/ws?role=client&passcode=${encodeURIComponent(passcode)}`;
+    return `${proto}//${location.host}${baseDir()}/ws?role=client&token=${encodeURIComponent(token)}`;
   }
 
   function escapeHtml(str) {
@@ -114,6 +128,32 @@
   function openSidebar() {
     sidebar.classList.add("open");
     sidebarBackdrop.classList.remove("hidden");
+  }
+
+  function setAuthMode(initialized) {
+    state.initialized = initialized;
+    if (!initialized) {
+      authTitle.textContent = "创建老板专属账号";
+      authSub.textContent = "首次启用：设一个好记的账号密码，创建后自动关闭注册";
+      passwordInput.autocomplete = "new-password";
+      password2Input.classList.remove("hidden");
+      password2Input.required = true;
+      authBtn.textContent = "创建并进入指挥部";
+    } else {
+      authTitle.textContent = "TalkTalk";
+      authSub.textContent = "伊迪丝总指挥 · 大师私人助理团";
+      passwordInput.autocomplete = "current-password";
+      password2Input.classList.add("hidden");
+      password2Input.required = false;
+      authBtn.textContent = "登录指挥部";
+    }
+  }
+
+  function showAuthScreen(errText = "") {
+    appEl.classList.add("hidden");
+    authOverlay.classList.remove("hidden");
+    authError.textContent = errText;
+    usernameInput.focus();
   }
 
   function renderRooms() {
@@ -262,7 +302,7 @@
         </div>
         <div class="bubble">
           ${statusHtml}
-          <div class="md" data-role="content">${renderMarkdown(msg.text || (msg.streaming ? "" : ""))}</div>
+          <div class="md" data-role="content">${renderMarkdown(msg.text || "")}</div>
         </div>
       </div>
     `;
@@ -308,7 +348,7 @@
     return arr.find((m) => m.id === messageId) || null;
   }
 
-  function connect(passcode, isManual = false) {
+  function connectWs(token) {
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
@@ -318,16 +358,15 @@
       state.ws = null;
     }
 
-    authError.textContent = "";
-    const ws = new WebSocket(wsUrl(passcode));
+    const ws = new WebSocket(wsUrl(token));
     state.ws = ws;
     let opened = false;
 
     ws.onopen = () => {
       opened = true;
       state.connected = true;
-      state.passcode = passcode;
-      localStorage.setItem(PASSCODE_KEY, passcode);
+      state.token = token;
+      localStorage.setItem(TOKEN_KEY, token);
       connDot.classList.add("online");
       authOverlay.classList.add("hidden");
       appEl.classList.remove("hidden");
@@ -343,6 +382,10 @@
       }
 
       if (msg.type === "bootstrap") {
+        state.user = msg.user || null;
+        if (state.user) {
+          userBadgeEl.textContent = `👤 ${state.user.username}`;
+        }
         state.bots = msg.bots || [];
         state.rooms = msg.rooms || [];
         state.models = msg.models || [];
@@ -425,9 +468,7 @@
         }
         if (msg.roomId === state.activeRoomId) {
           const oldRow = messagesEl.querySelector(`[data-msg-id="${msg.messageId}"]`);
-          if (oldRow && m) {
-            oldRow.replaceWith(createMessageEl(m));
-          }
+          if (oldRow && m) oldRow.replaceWith(createMessageEl(m));
           messagesEl.scrollTop = messagesEl.scrollHeight;
           updateComposerBusy();
         }
@@ -443,27 +484,67 @@
     ws.onclose = () => {
       state.connected = false;
       connDot.classList.remove("online");
-      if (!opened && isManual) {
-        authError.textContent = "口令错误或无法连接到中继服务";
-        return;
-      }
-      if (!opened && !isManual) {
-        authOverlay.classList.remove("hidden");
-        appEl.classList.add("hidden");
-        authError.textContent = "自动连接失败，请重新输入口令";
+      if (!opened) {
+        localStorage.removeItem(TOKEN_KEY);
+        state.token = "";
+        initAuth();
         return;
       }
       state.reconnectTimer = setTimeout(() => {
-        if (state.passcode) connect(state.passcode, false);
+        if (state.token) connectWs(state.token);
       }, 2500);
     };
   }
 
-  authForm.addEventListener("submit", (e) => {
+  async function initAuth() {
+    try {
+      const res = await fetch(apiUrl("/api/auth/status"), { cache: "no-store" });
+      const data = await res.json();
+      setAuthMode(Boolean(data.initialized));
+      if (data.initialized && state.token) {
+        connectWs(state.token);
+      } else {
+        showAuthScreen();
+      }
+    } catch {
+      showAuthScreen("无法连接到中继服务，请稍后刷新");
+    }
+  }
+
+  authForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const val = passcodeInput.value.trim();
-    if (!val) return;
-    connect(val, true);
+    authError.textContent = "";
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    if (!username || !password) return;
+
+    if (!state.initialized) {
+      if (password !== password2Input.value) {
+        authError.textContent = "两次输入的密码不一致";
+        return;
+      }
+    }
+
+    authBtn.disabled = true;
+    try {
+      const endpoint = state.initialized ? "/api/auth/login" : "/api/auth/setup";
+      const res = await fetch(apiUrl(endpoint), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        authError.textContent = data.error || "操作失败";
+        return;
+      }
+      setAuthMode(true);
+      connectWs(data.token);
+    } catch {
+      authError.textContent = "网络请求失败，请重试";
+    } finally {
+      authBtn.disabled = false;
+    }
   });
 
   composerForm.addEventListener("submit", (e) => {
@@ -521,18 +602,12 @@
   sidebarBackdrop.addEventListener("click", closeSidebar);
 
   $("logout-btn").addEventListener("click", () => {
-    localStorage.removeItem(PASSCODE_KEY);
-    state.passcode = "";
+    localStorage.removeItem(TOKEN_KEY);
+    state.token = "";
     if (state.ws) try { state.ws.close(); } catch {}
-    appEl.classList.add("hidden");
-    authOverlay.classList.remove("hidden");
-    passcodeInput.value = "";
-    passcodeInput.focus();
+    passwordInput.value = "";
+    initAuth();
   });
 
-  if (state.passcode) {
-    connect(state.passcode, false);
-  } else {
-    passcodeInput.focus();
-  }
+  initAuth();
 })();

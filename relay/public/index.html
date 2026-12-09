@@ -11,15 +11,17 @@
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
-  <!-- Auth Overlay -->
+  <!-- Auth Overlay (Setup on first launch / Login afterwards) -->
   <div id="auth-overlay" class="auth-overlay">
     <div class="auth-card">
       <div class="auth-logo">✨</div>
-      <h1>TalkTalk</h1>
-      <p class="auth-sub">伊迪丝总指挥 · 大师私人助理团</p>
+      <h1 id="auth-title">TalkTalk</h1>
+      <p id="auth-sub" class="auth-sub">伊迪丝总指挥 · 大师私人助理团</p>
       <form id="auth-form">
-        <input id="passcode-input" type="password" placeholder="输入访问口令" autocomplete="current-password" required />
-        <button type="submit" id="auth-btn">连接指挥部</button>
+        <input id="username-input" name="username" type="text" placeholder="用户名" autocomplete="username" required />
+        <input id="password-input" name="password" type="password" placeholder="密码" autocomplete="current-password" required />
+        <input id="password2-input" name="password2" type="password" placeholder="再次确认密码" autocomplete="new-password" class="hidden" />
+        <button type="submit" id="auth-btn">登录指挥部</button>
       </form>
       <div id="auth-error" class="auth-error"></div>
     </div>
@@ -45,7 +47,8 @@
       </div>
 
       <div class="sidebar-footer">
-        <button id="logout-btn" class="ghost-btn">切换口令</button>
+        <div id="user-badge" class="user-badge"></div>
+        <button id="logout-btn" class="ghost-btn">退出登录</button>
       </div>
     </aside>
 
