@@ -1,0 +1,36 @@
+.env.example
+  h_6b6f2372d0e692 1-4
+.gitignore
+  h_6b6f2372d0e692 3,5
+README.md
+  h_6b6f2372d0e692 1,3,5,7-9,11,13-26,28,30-31
+bots/edith.json
+  h_6b6f2372d0e692 1-13
+bots/musk.json
+  h_6b6f2372d0e692 1-13
+package-lock.json
+  h_6b6f2372d0e692 10-12,865-885
+package.json
+  h_6b6f2372d0e692 9-11,18-20
+relay/public/app.css
+  h_6b6f2372d0e692 1-694
+relay/public/app.js
+  h_6b6f2372d0e692 1-538
+relay/public/index.html
+  h_6b6f2372d0e692 1-88
+relay/server.js
+  h_6b6f2372d0e692 1-580
+runner/runner.js
+  h_6b6f2372d0e692 1-391
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a24df1910bdfc388b94a037772b9e9f19212a38d",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
