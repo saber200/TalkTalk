@@ -1459,11 +1459,16 @@ function runTask(msg) {
     saveSessions();
     const resolvedFinalText = finalText || textAcc || "（无文本输出）";
     uploadReferencedDocsFromText(resolvedFinalText);
+    const wallSec = Math.max(0.1, (Date.now() - startTs) / 1000);
+    const safeDurationSec =
+      typeof durationSec === "number" && durationSec > 0 && durationSec <= wallSec * 3 + 30
+        ? durationSec
+        : wallSec;
     sendJson({
       type: "task_done",
       taskId,
       text: resolvedFinalText,
-      durationSec: durationSec || (Date.now() - startTs) / 1000,
+      durationSec: safeDurationSec,
     });
     finishSessionSlot(sessionKey, taskId, kind, displayActor);
   };

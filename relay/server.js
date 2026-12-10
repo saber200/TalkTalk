@@ -2482,11 +2482,22 @@ function handleClientEvent(ws, user, msg) {
       return;
     }
 
-    const sourceMsgs = getRoomMessages(sourceSess.id);
+    const allSourceMsgs = getRoomMessages(sourceSess.id);
+    const selectedIds = Array.isArray(msg.messageIds)
+      ? msg.messageIds.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const sourceMsgs =
+      selectedIds.length > 0
+        ? allSourceMsgs.filter((m) => selectedIds.includes(m.id))
+        : allSourceMsgs;
     const note = String(msg.note || "").trim().slice(0, 400);
     const compressed = compressSessionForHandoff(sourceSess, sourceMsgs, note);
     if (compressed.empty) {
-      safeSend(ws, { type: "toast", level: "error", text: "当前会话还没有可移交的对话内容" });
+      safeSend(ws, {
+        type: "toast",
+        level: "error",
+        text: selectedIds.length > 0 ? "选中的气泡没有可移交的文本内容" : "当前会话还没有可移交的对话内容",
+      });
       return;
     }
 

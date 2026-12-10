@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Brain,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -32,6 +33,10 @@ interface MessageListProps {
   onOpenWebUrl: (url: string) => void;
   onLinkContextMenu: (e: React.MouseEvent, info: LinkContextInfo, nodeId: string) => void;
   onJumpToSession?: (sessionId: string) => void;
+  selectionMode?: boolean;
+  selectedMessageIds?: string[];
+  onEnterSelectMode?: (initialMsgId: string) => void;
+  onToggleSelectMessage?: (msgId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -282,6 +287,10 @@ export const MessageList = memo(
     onOpenWebUrl,
     onLinkContextMenu,
     onJumpToSession,
+    selectionMode = false,
+    selectedMessageIds,
+    onEnterSelectMode,
+    onToggleSelectMessage,
   }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -289,6 +298,81 @@ export const MessageList = memo(
   const stickToBottomRef = useRef(true);
   const ignoreScrollUntilRef = useRef(0);
   const [lightboxImg, setLightboxImg] = useState<{ url: string; filename: string } | null>(null);
+  const [bubbleMenu, setBubbleMenu] = useState<{
+    msgId: string;
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const selectedSet = new Set(selectedMessageIds || []);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    touchOriginRef.current = null;
+  };
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectionMode) setBubbleMenu(null);
+  }, [selectionMode]);
+
+  const openBubbleMenuAt = (msgId: string, text: string, clientX: number, clientY: number) => {
+    const menuW = 148;
+    const menuH = text ? 88 : 48;
+    const x = Math.max(12, Math.min(clientX - menuW / 2, window.innerWidth - menuW - 12));
+    const y = Math.max(12, Math.min(clientY - menuH - 12, window.innerHeight - menuH - 12));
+    setBubbleMenu({ msgId, text, x, y });
+  };
+
+  const makeBubblePressHandlers = (msgId: string, text: string, selectable: boolean) => {
+    if (!selectable || selectionMode) return {};
+    return {
+      onTouchStart: (e: React.TouchEvent) => {
+        if (e.touches.length !== 1) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("a, button")) return;
+        const touch = e.touches[0];
+        touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
+        clearLongPress();
+        touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
+        longPressTimerRef.current = window.setTimeout(() => {
+          longPressTimerRef.current = null;
+          openBubbleMenuAt(msgId, text, touch.clientX, touch.clientY);
+        }, 450);
+      },
+      onTouchMove: (e: React.TouchEvent) => {
+        if (!touchOriginRef.current || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        const dx = Math.abs(touch.clientX - touchOriginRef.current.x);
+        const dy = Math.abs(touch.clientY - touchOriginRef.current.y);
+        if (dx > 10 || dy > 10) {
+          clearLongPress();
+        }
+      },
+      onTouchEnd: clearLongPress,
+      onTouchCancel: clearLongPress,
+      onContextMenu: (e: React.MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("a")) return;
+        const sel = window.getSelection()?.toString();
+        if (sel && sel.trim().length > 0) return;
+        e.preventDefault();
+        openBubbleMenuAt(msgId, text, e.clientX, e.clientY);
+      },
+    };
+  };
 
   const snapToBottom = () => {
     const el = scrollRef.current;
@@ -434,11 +518,42 @@ export const MessageList = memo(
               );
             }
             const imgs = Array.isArray(msg.attachments) ? msg.attachments : [];
+            const selectable = Boolean(String(msg.text || "").trim().length > 0 && onEnterSelectMode);
+            const isSelected = selectedSet.has(msg.id);
+            const pressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", selectable);
             return (
               <div
                 key={msg.id}
-                className="group flex flex-col items-end animate-fade-up"
+                onClick={
+                  selectionMode && selectable
+                    ? () => onToggleSelectMessage?.(msg.id)
+                    : undefined
+                }
+                className={cn(
+                  "group flex items-start gap-2.5 animate-fade-up rounded-[18px] transition-colors",
+                  selectionMode && selectable && "cursor-pointer px-2 py-1.5 -mx-2 hover:bg-[var(--bg-surface-hover)]/60",
+                  selectionMode && isSelected && "bg-violet-500/8"
+                )}
               >
+                {selectionMode && (
+                  <div className="mt-2.5 shrink-0">
+                    {selectable ? (
+                      <span
+                        className={cn(
+                          "flex h-5 w-5 items-center justify-center rounded-full border transition-colors",
+                          isSelected
+                            ? "border-violet-600 bg-violet-600 text-white"
+                            : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                        )}
+                      >
+                        {isSelected && <Check size={12} strokeWidth={2.6} />}
+                      </span>
+                    ) : (
+                      <span className="block h-5 w-5" />
+                    )}
+                  </div>
+                )}
+                <div className="flex min-w-0 flex-1 flex-col items-end">
                 {imgs.length > 0 && (
                   <div className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-2 md:max-w-[72%]">
                     {imgs.map((att) => {
@@ -447,7 +562,11 @@ export const MessageList = memo(
                         <button
                           key={att.id}
                           type="button"
-                          onClick={() => setLightboxImg({ url: imgSrc, filename: att.filename })}
+                          onClick={(e) => {
+                            if (selectionMode) return;
+                            e.stopPropagation();
+                            setLightboxImg({ url: imgSrc, filename: att.filename });
+                          }}
                           className="group/img relative overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-soft)] transition-transform hover:scale-[1.02]"
                           title={`查看大图：${att.filename}`}
                         >
@@ -464,6 +583,7 @@ export const MessageList = memo(
                 )}
                 {msg.text && (
                   <div
+                    {...pressHandlers}
                     className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
                     style={{ boxShadow: "var(--shadow-soft)" }}
                   >
@@ -473,6 +593,7 @@ export const MessageList = memo(
                 <div className="mt-1 flex items-center gap-1.5 pr-1 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
                   <span>{formatTime(msg.createdAt)}</span>
                 </div>
+                </div>
               </div>
             );
           }
@@ -480,12 +601,44 @@ export const MessageList = memo(
           // Assistant / Workspace reply
           const displayBotId = msg.botId || "workspace";
           const displayName = msg.botName || "工作台";
+          const aiSelectable = Boolean(
+            !msg.streaming && String(msg.text || "").trim().length > 0 && onEnterSelectMode
+          );
+          const aiSelected = selectedSet.has(msg.id);
+          const aiPressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", aiSelectable);
 
           return (
             <div
               key={msg.id}
-              className="group flex items-start gap-3 animate-fade-up"
+              onClick={
+                selectionMode && aiSelectable
+                  ? () => onToggleSelectMessage?.(msg.id)
+                  : undefined
+              }
+              className={cn(
+                "group flex items-start gap-3 animate-fade-up rounded-[18px] transition-colors",
+                selectionMode && aiSelectable && "cursor-pointer px-2 py-1.5 -mx-2 hover:bg-[var(--bg-surface-hover)]/60",
+                selectionMode && aiSelected && "bg-violet-500/8"
+              )}
             >
+              {selectionMode && (
+                <div className="mt-2 shrink-0">
+                  {aiSelectable ? (
+                    <span
+                      className={cn(
+                        "flex h-5 w-5 items-center justify-center rounded-full border transition-colors",
+                        aiSelected
+                          ? "border-violet-600 bg-violet-600 text-white"
+                          : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                      )}
+                    >
+                      {aiSelected && <Check size={12} strokeWidth={2.6} />}
+                    </span>
+                  ) : (
+                    <span className="block h-5 w-5" />
+                  )}
+                </div>
+              )}
               <AvatarOrb
                 botId={displayBotId}
                 size="sm"
@@ -550,6 +703,7 @@ export const MessageList = memo(
                 {/* Response Surface */}
                 {(msg.text || msg.streaming) && (
                   <div
+                    {...aiPressHandlers}
                     className={cn(
                       "rounded-[22px] rounded-tl-[6px] border px-4.5 py-3.5 transition-all",
                       msg.error
@@ -605,6 +759,54 @@ export const MessageList = memo(
         <div className="h-1" />
       </div>
 
+      {/* Bubble Long-Press / Right-Click Action Menu */}
+      {bubbleMenu && (
+        <div
+          className="fixed inset-0 z-50"
+          onClick={() => setBubbleMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setBubbleMenu(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ left: bubbleMenu.x, top: bubbleMenu.y }}
+            className="fixed w-[148px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[13px] text-[var(--text-primary)] shadow-xl backdrop-blur-md"
+          >
+            {bubbleMenu.text && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(bubbleMenu.text);
+                  } catch {
+                    // ignore clipboard errors
+                  }
+                  setBubbleMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Copy size={14} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>复制文字</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const id = bubbleMenu.msgId;
+                setBubbleMenu(null);
+                onEnterSelectMode?.(id);
+              }}
+              className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+            >
+              <CheckSquare size={14} strokeWidth={1.8} className="text-violet-600 dark:text-violet-400" />
+              <span>多选</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* User Image Lightbox */}
       {lightboxImg && (
         <div
@@ -650,5 +852,7 @@ export const MessageList = memo(
     prev.session?.invokeBotId === next.session?.invokeBotId &&
     prev.messages === next.messages &&
     prev.bots === next.bots &&
-    prev.token === next.token
+    prev.token === next.token &&
+    prev.selectionMode === next.selectionMode &&
+    prev.selectedMessageIds === next.selectedMessageIds
 );

@@ -156,6 +156,9 @@ export default function App() {
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SessionInfo | null>(null);
   const [handoffSourceSession, setHandoffSourceSession] = useState<SessionInfo | null>(null);
+  const [handoffSelectMode, setHandoffSelectMode] = useState(false);
+  const [selectedHandoffMsgIds, setSelectedHandoffMsgIds] = useState<string[]>([]);
+  const [handoffTargetMessageIds, setHandoffTargetMessageIds] = useState<string[] | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   // Add project & Move session dialogs
@@ -213,6 +216,22 @@ export default function App() {
     if (wsRef.current && wsRef.current.connected) {
       wsRef.current.emit("msg", payload);
     }
+  }, []);
+
+  useEffect(() => {
+    setHandoffSelectMode(false);
+    setSelectedHandoffMsgIds([]);
+  }, [activeSessionId]);
+
+  const handleEnterHandoffSelect = useCallback((initialMsgId: string) => {
+    setHandoffSelectMode(true);
+    setSelectedHandoffMsgIds([initialMsgId]);
+  }, []);
+
+  const handleToggleHandoffSelect = useCallback((msgId: string) => {
+    setSelectedHandoffMsgIds((prev) =>
+      prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
+    );
   }, []);
 
   const workspaceSessions = useMemo(
@@ -1480,10 +1499,13 @@ export default function App() {
               <Network size={13.5} strokeWidth={1.75} />
               <span className="hidden sm:inline">记忆网络</span>
             </button>
-            {activeSession && (
+            {activeSession && activeSession.kind === "workspace" && (
               <button
                 type="button"
-                onClick={() => setHandoffSourceSession(activeSession)}
+                onClick={() => {
+                  setHandoffTargetMessageIds(null);
+                  setHandoffSourceSession(activeSession);
+                }}
                 disabled={activeMessages.filter((m) => m.role === "user" || m.role === "assistant").length === 0}
                 title="压缩当前会话并发送给指定助理继续聊"
                 className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
@@ -1608,6 +1630,10 @@ export default function App() {
             onOpenLocalDoc={handleOpenLocalDocPanel}
             onOpenWebUrl={handleOpenWebInSideBrowser}
             onLinkContextMenu={handleLinkContextMenu}
+            selectionMode={handoffSelectMode}
+            selectedMessageIds={selectedHandoffMsgIds}
+            onEnterSelectMode={handleEnterHandoffSelect}
+            onToggleSelectMessage={handleToggleHandoffSelect}
             onJumpToSession={(targetSessionId) => {
               const target = sessions.find((s) => s.id === targetSessionId);
               if (target) {
@@ -1619,7 +1645,47 @@ export default function App() {
             }}
           />
 
-          {/* Floating Muse Composer */}
+          {/* Floating Muse Composer OR Multi-Select Partial Handoff Bar */}
+          {handoffSelectMode ? (
+            <div className="shrink-0 px-4 pt-2 pb-[calc(env(safe-area-inset-bottom)+14px)] md:px-6">
+              <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 rounded-[22px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-soft)]">
+                <div className="flex items-center gap-2 text-[13.5px] text-[var(--text-primary)]">
+                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-violet-600 px-2 text-[12px] font-semibold text-white">
+                    {selectedHandoffMsgIds.length}
+                  </span>
+                  <span>已选对话气泡</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHandoffSelectMode(false);
+                      setSelectedHandoffMsgIds([]);
+                    }}
+                    className="inline-flex h-9 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-4 text-[13px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedHandoffMsgIds.length === 0 || !activeSession}
+                    onClick={() => {
+                      if (!activeSession || selectedHandoffMsgIds.length === 0) return;
+                      const orderedIds = activeMessages
+                        .filter((m) => selectedHandoffMsgIds.includes(m.id))
+                        .map((m) => m.id);
+                      setHandoffTargetMessageIds(orderedIds);
+                      setHandoffSourceSession(activeSession);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-violet-600 px-4 text-[13px] font-medium text-white shadow-xs transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Forward size={14} strokeWidth={2} />
+                    <span>移交给助理</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
           <Composer
             value={inputText}
             onChange={setInputText}
@@ -1662,6 +1728,7 @@ export default function App() {
             }}
             onSetInvokeBot={handleSetInvokeBot}
           />
+          )}
         </div>
       </main>
       )}
@@ -1827,17 +1894,22 @@ export default function App() {
       {/* Session Handoff to Assistant Dialog */}
       <HandoffDialog
         open={Boolean(handoffSourceSession)}
-        onClose={() => setHandoffSourceSession(null)}
+        onClose={() => {
+          setHandoffSourceSession(null);
+          setHandoffTargetMessageIds(null);
+        }}
         sourceSession={handoffSourceSession}
         sourceMessageCount={
-          handoffSourceSession
-            ? (history[handoffSourceSession.id] || []).filter(
-                (m) =>
-                  (m.role === "user" || m.role === "assistant") &&
-                  !m.streaming &&
-                  String(m.text || "").trim().length > 0
-              ).length
-            : 0
+          handoffTargetMessageIds && handoffTargetMessageIds.length > 0
+            ? handoffTargetMessageIds.length
+            : handoffSourceSession
+              ? (history[handoffSourceSession.id] || []).filter(
+                  (m) =>
+                    (m.role === "user" || m.role === "assistant") &&
+                    !m.streaming &&
+                    String(m.text || "").trim().length > 0
+                ).length
+              : 0
         }
         bots={bots}
         sessions={sessions}
@@ -1852,10 +1924,17 @@ export default function App() {
             targetBotId: payload.targetBotId,
             targetSessionMode: payload.targetSessionMode,
             targetSessionId: payload.targetSessionId,
+            messageIds:
+              handoffTargetMessageIds && handoffTargetMessageIds.length > 0
+                ? handoffTargetMessageIds
+                : undefined,
             note: payload.note,
             nodeId: selectedNodeId || undefined,
             model: selectedModel || undefined,
           });
+          setHandoffTargetMessageIds(null);
+          setHandoffSelectMode(false);
+          setSelectedHandoffMsgIds([]);
         }}
       />
 
