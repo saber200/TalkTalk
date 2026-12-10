@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Bot, Layers, Orbit, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -69,7 +69,7 @@ export function getAccentSoftBg(botId?: string | null): string {
   return "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/20";
 }
 
-export function AvatarOrb({
+export const AvatarOrb = memo(function AvatarOrb({
   botId,
   size = "md",
   breathing = false,
@@ -144,4 +144,4 @@ export function AvatarOrb({
       )}
     </div>
   );
-}
+});

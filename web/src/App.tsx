@@ -1604,7 +1604,7 @@ export default function App() {
             messages={activeMessages}
             bots={bots}
             token={token}
-            onQuickPrompt={(text) => setInputText(text)}
+            onQuickPrompt={setInputText}
             onOpenLocalDoc={handleOpenLocalDocPanel}
             onOpenWebUrl={handleOpenWebInSideBrowser}
             onLinkContextMenu={handleLinkContextMenu}

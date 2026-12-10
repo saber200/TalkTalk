@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -271,17 +271,18 @@ function HandoffContextCard({
   );
 }
 
-export function MessageList({
-  session,
-  messages,
-  bots,
-  token,
-  onQuickPrompt,
-  onOpenLocalDoc,
-  onOpenWebUrl,
-  onLinkContextMenu,
-  onJumpToSession,
-}: MessageListProps) {
+export const MessageList = memo(
+  function MessageList({
+    session,
+    messages,
+    bots,
+    token,
+    onQuickPrompt,
+    onOpenLocalDoc,
+    onOpenWebUrl,
+    onLinkContextMenu,
+    onJumpToSession,
+  }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const lastSessionIdRef = useRef<string | null>(null);
@@ -642,4 +643,12 @@ export function MessageList({
       )}
     </div>
   );
-}
+},
+  (prev, next) =>
+    prev.session?.id === next.session?.id &&
+    prev.session?.title === next.session?.title &&
+    prev.session?.invokeBotId === next.session?.invokeBotId &&
+    prev.messages === next.messages &&
+    prev.bots === next.bots &&
+    prev.token === next.token
+);

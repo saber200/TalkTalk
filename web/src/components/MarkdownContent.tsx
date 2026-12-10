@@ -1,4 +1,4 @@
-import { useState, type ComponentPropsWithoutRef } from "react";
+import { memo, useState, type ComponentPropsWithoutRef } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
@@ -70,17 +70,18 @@ export interface LinkContextInfo {
   previewable?: boolean;
 }
 
-export function MarkdownContent({
-  text,
-  onOpenLocalDoc,
-  onOpenWebUrl,
-  onLinkContextMenu,
-}: {
-  text: string;
-  onOpenLocalDoc?: (href: string, label: string) => void;
-  onOpenWebUrl?: (url: string) => void;
-  onLinkContextMenu?: (e: React.MouseEvent, info: LinkContextInfo) => void;
-}) {
+export const MarkdownContent = memo(
+  function MarkdownContent({
+    text,
+    onOpenLocalDoc,
+    onOpenWebUrl,
+    onLinkContextMenu,
+  }: {
+    text: string;
+    onOpenLocalDoc?: (href: string, label: string) => void;
+    onOpenWebUrl?: (url: string) => void;
+    onLinkContextMenu?: (e: React.MouseEvent, info: LinkContextInfo) => void;
+  }) {
   return (
     <div className="muse-prose">
       <ReactMarkdown
@@ -186,4 +187,6 @@ export function MarkdownContent({
       </ReactMarkdown>
     </div>
   );
-}
+},
+  (prev, next) => prev.text === next.text
+);
