@@ -1,0 +1,495 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const TZ_OFFSET_MS = 8 * 60 * 60 * 1000; // Asia/Shanghai (UTC+8)
+
+function toShanghaiParts(ts = Date.now()) {
+  const d = new Date(ts + TZ_OFFSET_MS);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    second: d.getUTCSeconds(),
+    dayOfWeek: d.getUTCDay(),
+  };
+}
+
+function fromShanghaiParts({ year, month, day, hour, minute, second = 0 }) {
+  return Date.UTC(year, month - 1, day, hour, minute, second) - TZ_OFFSET_MS;
+}
+
+export function formatShanghaiTime(ts) {
+  const now = toShanghaiParts(Date.now());
+  const p = toShanghaiParts(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  const hm = `${pad(p.hour)}:${pad(p.minute)}`;
+  const todayStart = fromShanghaiParts({ year: now.year, month: now.month, day: now.day, hour: 0, minute: 0 });
+  const diffDays = Math.floor((ts - todayStart) / 86400000);
+  if (diffDays === 0) return `今天 ${hm}`;
+  if (diffDays === 1) return `明天 ${hm}`;
+  if (diffDays === 2) return `后天 ${hm}`;
+  return `${p.month}/${p.day} ${hm}`;
+}
+
+// ---- Natural-language Chinese reminder parser ----
+function parseNaturalReminder(rawText, nowTs = Date.now()) {
+  const text = String(rawText || "").trim();
+  if (!text || text.length > 260) return null;
+  if (!/(提醒我|叫我|喊我|定个?闹钟|设个?提醒|定时提醒)/.test(text)) return null;
+
+  let triggerAt = null;
+  let repeat = "none";
+
+  // 1) Relative: "10分钟后" / "2小时后" / "30秒后"
+  const relMatch = text.match(/(\d+(?:\.\d+)?)\s*(秒钟?|分钟|分|个小时|小时)\s*(?:之?后|以后)/);
+  if (relMatch) {
+    const val = Number(relMatch[1]);
+    const unit = relMatch[2];
+    if (Number.isFinite(val) && val > 0) {
+      let ms = 0;
+      if (unit.startsWith("秒")) ms = val * 1000;
+      else if (unit.startsWith("分")) ms = val * 60 * 1000;
+      else ms = val * 3600 * 1000;
+      if (ms >= 10000 && ms <= 30 * 86400000) {
+        triggerAt = nowTs + Math.round(ms);
+      }
+    }
+  }
+
+  // 2) Absolute or recurring time: "每天17:30", "明天下午3点半", "今晚21点", "18:00提醒我"
+  if (!triggerAt) {
+    const isDaily = /每天|每日/.test(text);
+    const isWeekly = /每周|每星期/.test(text);
+    if (isDaily) repeat = "daily";
+    else if (isWeekly) repeat = "weekly";
+
+    let dayOffset = 0;
+    if (/后天/.test(text)) dayOffset = 2;
+    else if (/明天|明早|明晚/.test(text)) dayOffset = 1;
+
+    const timeMatch = text.match(
+      /(早上|上午|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*(\d{1,2})\s*(?:[:：](\d{1,2})|[点时]\s*(半|(\d{1,2})\s*分?)?)/
+    );
+    if (timeMatch) {
+      const period = timeMatch[1] || "";
+      let hour = Number(timeMatch[2]);
+      let minute = 0;
+      if (timeMatch[3] !== undefined) {
+        minute = Number(timeMatch[3]);
+      } else if (timeMatch[4] === "半") {
+        minute = 30;
+      } else if (timeMatch[5] !== undefined) {
+        minute = Number(timeMatch[5]);
+      }
+
+      if (Number.isFinite(hour) && Number.isFinite(minute) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+        if (/(下午|傍晚|晚上|今晚|明晚)/.test(period) && hour >= 1 && hour <= 11) {
+          hour += 12;
+        } else if (period === "中午" && hour >= 1 && hour <= 4) {
+          hour += 12;
+        }
+        const nowParts = toShanghaiParts(nowTs);
+        let candidate = fromShanghaiParts({
+          year: nowParts.year,
+          month: nowParts.month,
+          day: nowParts.day + dayOffset,
+          hour,
+          minute,
+        });
+        if (dayOffset === 0 && candidate <= nowTs + 15000) {
+          candidate += 86400000;
+        }
+        triggerAt = candidate;
+      }
+    }
+  }
+
+  if (!triggerAt || !Number.isFinite(triggerAt)) return null;
+
+  // Extract clean reminder content after trigger verb
+  let content = "";
+  const afterVerb = text.match(/(?:提醒我|叫我|喊我|定个?闹钟|设个?提醒|定时提醒)[：:，,\s]*(.+)$/);
+  if (afterVerb && afterVerb[1]) {
+    content = afterVerb[1].trim();
+  } else {
+    content = text;
+  }
+  content = content
+    .replace(/^[去要该记得一下]+/, "")
+    .replace(/[。！!？?]+$/, "")
+    .trim()
+    .slice(0, 120);
+  if (!content) content = text.slice(0, 80);
+
+  return {
+    title: content.slice(0, 32),
+    content,
+    triggerAt,
+    repeat,
+  };
+}
+
+// ---- Value gate for silent background memory extraction ----
+const MCODE_FORBIDDEN_RE = /\b(product-portal|xingyun-app|joycode)\b/i;
+const TRIVIAL_USER_RE =
+  /^(好的?|嗯+|哦+|收到|谢谢|感谢|可以|行|继续|ok|yes|no|1|2|3|a|b|c|重启|pull.*|git\s+pull.*|同步|刷新|测试|试试|在吗|你好|哈喽|早安|晚安|没问题|知道了|明白|干吧|开工吧|跑吧|加上|接上|停掉.*)[!！。.~～?？]*$/i;
+
+const SIGNAL_RULES = [
+  {
+    category: "偏好",
+    context: "preferences",
+    tags: ["assistant-auto", "preferences"],
+    re: /(以后|每次|习惯|喜欢|不喜欢|偏好|风格|别再|不要用|不要|禁止|一律|默认|称呼|口吻|格式|太长|简短)/,
+  },
+  {
+    category: "决策",
+    context: "decisions",
+    tags: ["assistant-auto", "decisions"],
+    re: /(拍板|决定|定下来|定了|作废|推翻|废弃|停用|不续|改用|切换到|迁移到|统一|架构|原则|铁律|红线|方案|优先级|暂缓|归档)/,
+  },
+  {
+    category: "待办",
+    context: "workflow",
+    tags: ["assistant-auto", "workflow"],
+    re: /(提醒我|待办|计划|下周|明天|下个月|5号|月底|到期|买|续费|deadline|记得|帮我记住|别忘了)/,
+  },
+  {
+    category: "项目",
+    context: "projects",
+    tags: ["assistant-auto", "projects"],
+    re: /(项目|上线|验收|大咪|福宝|幕间|TalkTalk|Hindsight|抖音|小红书|短剧|漫剧|剧本|房车|插件|画布|即梦)/i,
+  },
+];
+
+function evaluateSilentMemoryCandidate(userText, replyText) {
+  const u = String(userText || "").trim();
+  const r = String(replyText || "").trim();
+  if (!u || u.length < 8) return null;
+  if (u.startsWith("/")) return null;
+  if (TRIVIAL_USER_RE.test(u)) return null;
+  if (MCODE_FORBIDDEN_RE.test(u) || MCODE_FORBIDDEN_RE.test(r)) return null;
+  if (u.includes("[会话移交指令")) return null;
+  if (/^(刚是不是|为啥|为什么|怎么|断连|loading|卡了|报错)/i.test(u) && u.length < 28) return null;
+
+  let matched = null;
+  for (const rule of SIGNAL_RULES) {
+    if (rule.re.test(u)) {
+      matched = rule;
+      break;
+    }
+  }
+  if (!matched) {
+    // Only capture longer substantive statements even without explicit keywords
+    if (u.length < 48) return null;
+    matched = {
+      category: "对话要点",
+      context: "experience",
+      tags: ["assistant-auto", "workflow"],
+    };
+  }
+
+  const cleanUser = u.replace(/\s+/g, " ").slice(0, 260);
+  const cleanReply = r
+    .replace(/```[\s\S]*?```/g, "[代码]")
+    .replace(/\s+/g, " ")
+    .slice(0, 180);
+
+  const summary = cleanUser.length > 42 ? `${cleanUser.slice(0, 41)}…` : cleanUser;
+  const content = cleanReply
+    ? `老板在助理对话中提出：${cleanUser}\n助理回应要点：${cleanReply}`
+    : `老板在助理对话中提出：${cleanUser}`;
+
+  return {
+    category: matched.category,
+    context: matched.context,
+    tags: matched.tags,
+    summary,
+    content,
+  };
+}
+
+export function createAssistantButler({
+  dataDir,
+  hindsightRequest,
+  hindsightBankId,
+  onReminderFired,
+  onRemindersChanged,
+}) {
+  const remindersFile = path.join(dataDir, "reminders.json");
+  let reminders = [];
+  let saveTimer = null;
+  let heartbeatTimer = null;
+
+  function loadReminders() {
+    try {
+      if (fs.existsSync(remindersFile)) {
+        const arr = JSON.parse(fs.readFileSync(remindersFile, "utf8"));
+        if (Array.isArray(arr)) return arr;
+      }
+    } catch (err) {
+      console.warn("[butler] failed to load reminders:", err.message);
+    }
+    return [];
+  }
+
+  function scheduleSaveReminders() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      try {
+        const tmp = remindersFile + ".tmp";
+        fs.writeFileSync(tmp, JSON.stringify(reminders, null, 2), "utf8");
+        fs.renameSync(tmp, remindersFile);
+      } catch (err) {
+        console.warn("[butler] failed to save reminders:", err.message);
+      }
+    }, 300);
+  }
+
+  reminders = loadReminders();
+
+  function publicReminders() {
+    return reminders
+      .slice()
+      .sort((a, b) => {
+        if (a.status === "pending" && b.status !== "pending") return -1;
+        if (a.status !== "pending" && b.status === "pending") return 1;
+        return (a.triggerAt || 0) - (b.triggerAt || 0);
+      })
+      .slice(0, 100);
+  }
+
+  function createReminder({
+    sessionId,
+    botId = "edith",
+    title,
+    content,
+    triggerAt,
+    repeat = "none",
+    wakeAssistant = false,
+    source = "manual",
+  }) {
+    const item = {
+      id: `rem_${crypto.randomBytes(6).toString("hex")}`,
+      sessionId: String(sessionId || ""),
+      botId: String(botId || "edith"),
+      title: String(title || content || "定时提醒").trim().slice(0, 48),
+      content: String(content || title || "定时提醒").trim().slice(0, 200),
+      triggerAt: Number(triggerAt),
+      repeat: ["none", "daily", "weekly"].includes(repeat) ? repeat : "none",
+      wakeAssistant: Boolean(wakeAssistant),
+      source,
+      status: "pending",
+      createdAt: Date.now(),
+      lastFiredAt: null,
+    };
+    reminders.unshift(item);
+    if (reminders.length > 200) reminders.splice(200);
+    scheduleSaveReminders();
+    onRemindersChanged?.(publicReminders());
+    return item;
+  }
+
+  function cancelReminder(id) {
+    const target = reminders.find((r) => r.id === id);
+    if (!target) return null;
+    target.status = "cancelled";
+    scheduleSaveReminders();
+    onRemindersChanged?.(publicReminders());
+    return target;
+  }
+
+  function deleteReminder(id) {
+    const idx = reminders.findIndex((r) => r.id === id);
+    if (idx < 0) return false;
+    reminders.splice(idx, 1);
+    scheduleSaveReminders();
+    onRemindersChanged?.(publicReminders());
+    return true;
+  }
+
+  // ---- 1) Pre-turn auto recall & reminder injection (assistant sessions ONLY) ----
+  async function buildAutoInjectContext({ session, userText, autoCreatedReminder }) {
+    if (!session || session.kind !== "assistant") return { contextText: "", recalledCount: 0 };
+    const query = String(userText || "").trim();
+    const sections = [];
+    let recalledCount = 0;
+
+    if (autoCreatedReminder) {
+      const repeatLabel =
+        autoCreatedReminder.repeat === "daily"
+          ? "（每天重复）"
+          : autoCreatedReminder.repeat === "weekly"
+            ? "（每周重复）"
+            : "";
+      sections.push(
+        `[云端提醒已自动创建] 时间：${formatShanghaiTime(autoCreatedReminder.triggerAt)}${repeatLabel} · 内容：${autoCreatedReminder.content}（请顺口向老板确认已设好提醒，无需重复调用定时器工具）。`
+      );
+    }
+
+    // Include upcoming pending reminders within 48h
+    const now = Date.now();
+    const upcoming = reminders
+      .filter((r) => r.status === "pending" && r.triggerAt > now && r.triggerAt <= now + 48 * 3600000)
+      .sort((a, b) => a.triggerAt - b.triggerAt)
+      .slice(0, 3);
+    if (upcoming.length > 0) {
+      sections.push(
+        `[老板近期云端定时提醒]\n${upcoming
+          .map((r) => `- ${formatShanghaiTime(r.triggerAt)}：${r.content}`)
+          .join("\n")}`
+      );
+    }
+
+    // Recall top relevant memories from co-located Hindsight (fast 1800ms timeout)
+    if (query.length >= 4 && !query.startsWith("/") && !TRIVIAL_USER_RE.test(query)) {
+      try {
+        const bankEnc = encodeURIComponent(hindsightBankId);
+        const res = await Promise.race([
+          hindsightRequest(`/v1/default/banks/${bankEnc}/memories/recall`, {
+            method: "POST",
+            body: JSON.stringify({
+              query: query.slice(0, 280),
+              budget: "low",
+              max_tokens: 700,
+            }),
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("recall_timeout")), 1800)),
+        ]);
+        const items = Array.isArray(res?.results) ? res.results : [];
+        const picked = [];
+        const seen = new Set();
+        for (const it of items) {
+          const score = Number(it?.scores?.final ?? it?.score ?? 1);
+          if (score < 0.65) continue;
+          const txt = String(it?.text || "").replace(/\s+/g, " ").trim();
+          if (!txt || seen.has(txt)) continue;
+          seen.add(txt);
+          picked.push(txt.length > 130 ? `${txt.slice(0, 129)}…` : txt);
+          if (picked.length >= 4) break;
+        }
+        if (picked.length > 0) {
+          recalledCount = picked.length;
+          sections.push(
+            `[云端自动召回的相关长期记忆（系统自动注入，按需自然衔接，切勿生硬复读）]\n${picked
+              .map((line) => `- ${line}`)
+              .join("\n")}`
+          );
+        }
+      } catch (err) {
+        if (err.message !== "recall_timeout") {
+          console.warn("[butler] auto-recall skipped:", err.message);
+        }
+      }
+    }
+
+    const contextText = sections.join("\n\n").slice(0, 900);
+    return { contextText, recalledCount };
+  }
+
+  // ---- 2) Post-turn silent background memory extraction (assistant sessions ONLY) ----
+  async function maybeSilentRetain({ session, messageId, userText, replyText }) {
+    if (!session || session.kind !== "assistant") return null;
+    const candidate = evaluateSilentMemoryCandidate(userText, replyText);
+    if (!candidate) return null;
+
+    const documentId = `talktalk-auto-${messageId}`;
+    const bankEnc = encodeURIComponent(hindsightBankId);
+    try {
+      await hindsightRequest(`/v1/default/banks/${bankEnc}/memories`, {
+        method: "POST",
+        body: JSON.stringify({
+          items: [
+            {
+              content: candidate.content,
+              context: candidate.context,
+              document_id: documentId,
+              tags: candidate.tags,
+            },
+          ],
+          async: false,
+        }),
+      });
+      return {
+        id: `am_${crypto.randomBytes(5).toString("hex")}`,
+        documentId,
+        category: candidate.category,
+        summary: candidate.summary,
+        tags: candidate.tags,
+        createdAt: Date.now(),
+        undone: false,
+      };
+    } catch (err) {
+      console.warn("[butler] silent retain failed:", err.message);
+      return null;
+    }
+  }
+
+  async function undoAutoMemory(documentId) {
+    if (!documentId) return { ok: false, error: "缺少 documentId" };
+    const bankEnc = encodeURIComponent(hindsightBankId);
+    try {
+      await hindsightRequest(
+        `/v1/default/banks/${bankEnc}/documents/${encodeURIComponent(documentId)}`,
+        { method: "DELETE" }
+      );
+      return { ok: true };
+    } catch (err) {
+      // Treat 404 as already deleted
+      if (err.statusCode === 404) return { ok: true };
+      return { ok: false, error: err.message };
+    }
+  }
+
+  // ---- 3) Cloud heartbeat (Clock sends messages only; empty queue never calls any model) ----
+  function startHeartbeat() {
+    if (heartbeatTimer) return;
+    heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      for (const r of reminders) {
+        if (r.status !== "pending") continue;
+        if (!Number.isFinite(r.triggerAt) || r.triggerAt > now) continue;
+
+        r.lastFiredAt = now;
+        if (r.repeat === "daily") {
+          let nextTs = r.triggerAt + 86400000;
+          while (nextTs <= now) nextTs += 86400000;
+          r.triggerAt = nextTs;
+        } else if (r.repeat === "weekly") {
+          let nextTs = r.triggerAt + 7 * 86400000;
+          while (nextTs <= now) nextTs += 7 * 86400000;
+          r.triggerAt = nextTs;
+        } else {
+          r.status = "fired";
+        }
+        changed = true;
+        try {
+          onReminderFired?.(r);
+        } catch (err) {
+          console.warn("[butler] onReminderFired error:", err.message);
+        }
+      }
+      if (changed) {
+        scheduleSaveReminders();
+        onRemindersChanged?.(publicReminders());
+      }
+    }, 30000);
+  }
+
+  return {
+    publicReminders,
+    createReminder,
+    cancelReminder,
+    deleteReminder,
+    parseNaturalReminder,
+    formatShanghaiTime,
+    buildAutoInjectContext,
+    maybeSilentRetain,
+    undoAutoMemory,
+    startHeartbeat,
+  };
+}

@@ -301,6 +301,7 @@ function buildPrompt({
   bot,
   sessionKind,
   userText,
+  recalledContext,
   senderLabel,
   missedMessages,
   totalMissedCount,
@@ -346,6 +347,10 @@ function buildPrompt({
   const missedBlock = formatMissedMessages(missedMessages, totalMissedCount);
   if (missedBlock) {
     parts.push(missedBlock);
+  }
+
+  if (recalledContext && String(recalledContext).trim()) {
+    parts.push(String(recalledContext).trim());
   }
 
   parts.push(`[${senderLabel}发来新消息]\n${userText}`);
@@ -1190,7 +1195,7 @@ function cancelQueuedTask(taskId) {
 }
 
 function runTask(msg) {
-  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
+  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, recalledContext, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
   const effectiveSessionId = sessionId || roomId;
   const kind = sessionKind === "workspace" ? "workspace" : "assistant";
   const bot = botId ? BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" } : null;
@@ -1290,6 +1295,7 @@ function runTask(msg) {
         bot,
         sessionKind: kind,
         userText: effectiveUserText,
+        recalledContext,
         senderLabel: senderLabel || "老板",
         missedMessages,
         totalMissedCount,

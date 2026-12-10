@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
+import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -1603,6 +1604,71 @@ const runners = new Map();
 const activeTasks = new Map();
 // Pending media chunk requests: reqId -> { resolve, reject, timer }
 const pendingMediaRequests = new Map();
+
+function broadcastReminders(list) {
+  broadcastClients({ type: "reminders_update", reminders: list });
+}
+
+const butler = createAssistantButler({
+  dataDir: DATA_DIR,
+  hindsightRequest,
+  hindsightBankId: HINDSIGHT_BANK_ID,
+  onRemindersChanged: (list) => broadcastReminders(list),
+  onReminderFired: (rem) => {
+    let targetSess = rem.sessionId ? findSession(rem.sessionId) : null;
+    if (!targetSess) {
+      targetSess =
+        sessionsList.find((s) => s.kind === "assistant" && s.botId === rem.botId && !s.archived) ||
+        sessionsList.find((s) => s.kind === "assistant" && !s.archived) ||
+        null;
+    }
+    if (!targetSess) return;
+    const bot = BOTS.find((b) => b.id === (targetSess.botId || rem.botId)) || BOTS[0];
+    const repeatText =
+      rem.repeat === "daily" ? "每天重复" : rem.repeat === "weekly" ? "每周重复" : "一次性提醒";
+    const cardMsg = appendMessage(targetSess.id, {
+      id: crypto.randomUUID(),
+      sessionId: targetSess.id,
+      roomId: targetSess.id,
+      role: "assistant",
+      botId: bot ? bot.id : "edith",
+      botName: bot ? bot.name : "伊迪丝",
+      botAvatar: bot ? bot.avatar : "🤖",
+      text: `⏰ 老板，到点提醒啦：${rem.content}`,
+      reminderCard: {
+        reminderId: rem.id,
+        title: rem.title,
+        content: rem.content,
+        repeatText,
+        firedAt: Date.now(),
+      },
+      streaming: false,
+      createdAt: Date.now(),
+    });
+    targetSess.updatedAt = Date.now();
+    scheduleSaveSessions();
+    broadcastSessions();
+    broadcastClients({ type: "message_new", message: cardMsg });
+    broadcastClients({
+      type: "reminder_fired",
+      reminder: rem,
+      sessionId: targetSess.id,
+      message: cardMsg,
+    });
+
+    // Only wake assistant model when explicitly requested (Clock sends messages only by default)
+    if (rem.wakeAssistant) {
+      dispatchTurn({
+        session: targetSess,
+        nodeId: targetSess.nodeId || null,
+        model: null,
+        userText: `[定时提醒已触发] 刚刚到了预设提醒时间，提醒内容：「${rem.content}」。请帮老板简短跟进或执行这件事。`,
+        senderLabel: "系统定时提醒",
+        interrupt: false,
+      });
+    }
+  },
+});
 const pendingFileActionRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
@@ -1691,7 +1757,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false }) {
+async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -1739,6 +1805,33 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     text: m.text,
   }));
 
+  // Assistant-only: natural-language reminder auto-creation & pre-turn Hindsight recall
+  let autoCreatedReminder = null;
+  let recalledContext = "";
+  let recalledCount = 0;
+  if (session.kind === "assistant" && senderLabel === "老板") {
+    const parsedRem = butler.parseNaturalReminder(userText);
+    if (parsedRem) {
+      autoCreatedReminder = butler.createReminder({
+        sessionId,
+        botId: bot ? bot.id : session.botId || "edith",
+        title: parsedRem.title,
+        content: parsedRem.content,
+        triggerAt: parsedRem.triggerAt,
+        repeat: parsedRem.repeat,
+        wakeAssistant: false,
+        source: "chat",
+      });
+    }
+    const injected = await butler.buildAutoInjectContext({
+      session,
+      userText,
+      autoCreatedReminder,
+    });
+    recalledContext = injected.contextText || "";
+    recalledCount = injected.recalledCount || 0;
+  }
+
   const botMsg = appendMessage(sessionId, {
     id: messageId,
     sessionId,
@@ -1752,6 +1845,16 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     nodeName: runner.nodeName,
     model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
+    recalledCount: recalledCount > 0 ? recalledCount : undefined,
+    autoReminder: autoCreatedReminder
+      ? {
+          id: autoCreatedReminder.id,
+          timeLabel: formatShanghaiTime(autoCreatedReminder.triggerAt),
+          content: autoCreatedReminder.content,
+          repeat: autoCreatedReminder.repeat,
+          cancelled: false,
+        }
+      : undefined,
     text: "",
     statusText:
       missedMessages.length > 0
@@ -1768,12 +1871,14 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     taskId,
     sessionId,
     roomId: sessionId,
+    sessionKind: session.kind,
     sessionKey,
     botId: bot ? bot.id : null,
     nodeId: runner.nodeId,
     messageId,
     replySeq: botMsg.seq,
     model: botMsg.model,
+    userText: senderLabel === "老板" ? userText : "",
     textAcc: "",
   });
   runner.busyTasks.add(taskId);
@@ -1821,6 +1926,7 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     project: session.project || null,
     projectPath: session.projectPath || null,
     userText,
+    recalledContext: recalledContext || undefined,
     attachments: runnerAttachments,
     cloudSkill,
     interrupt: Boolean(interrupt),
@@ -2246,6 +2352,33 @@ function handleRunnerEvent(runner, msg) {
       durationSec: msg.durationSec || null,
       error: msg.type === "task_error",
     });
+
+    // Assistant-only: silent background memory extraction (non-blocking)
+    if (msg.type === "task_done" && sess && sess.kind === "assistant" && task.userText) {
+      butler
+        .maybeSilentRetain({
+          session: sess,
+          messageId: task.messageId,
+          userText: task.userText,
+          replyText: finalText,
+        })
+        .then((autoMemory) => {
+          if (!autoMemory) return;
+          appendMessage(task.sessionId, {
+            id: task.messageId,
+            autoMemory,
+          });
+          broadcastClients({
+            type: "message_meta_update",
+            sessionId: task.sessionId,
+            messageId: task.messageId,
+            autoMemory,
+          });
+        })
+        .catch((err) => {
+          console.warn("[butler] async retain error:", err.message);
+        });
+    }
   }
 }
 
@@ -2780,6 +2913,89 @@ function handleClientEvent(ws, user, msg) {
     if (!task) return;
     const runner = runners.get(task.nodeId);
     if (runner) safeSend(runner.ws, { type: "cancel_task", taskId: task.taskId });
+    return;
+  }
+
+  if (msg.type === "undo_auto_memory") {
+    const sessionId = String(msg.sessionId || "").trim();
+    const messageId = String(msg.messageId || "").trim();
+    const documentId = String(msg.documentId || "").trim();
+    if (!sessionId || !messageId || !documentId) return;
+    butler
+      .undoAutoMemory(documentId)
+      .then((res) => {
+        if (!res.ok) {
+          safeSend(ws, { type: "toast", level: "error", text: `撤销记忆失败：${res.error || "未知错误"}` });
+          return;
+        }
+        const list = getRoomMessages(sessionId);
+        const existing = list.find((m) => m.id === messageId);
+        const updatedAutoMemory = existing?.autoMemory
+          ? { ...existing.autoMemory, undone: true }
+          : { id: "", documentId, category: "已撤销", summary: "", tags: [], createdAt: Date.now(), undone: true };
+        appendMessage(sessionId, { id: messageId, autoMemory: updatedAutoMemory });
+        broadcastClients({
+          type: "message_meta_update",
+          sessionId,
+          messageId,
+          autoMemory: updatedAutoMemory,
+        });
+        safeSend(ws, { type: "toast", level: "success", text: "已从云端记忆库撤销该条自动记忆" });
+      })
+      .catch((err) => {
+        safeSend(ws, { type: "toast", level: "error", text: `撤销记忆失败：${err.message}` });
+      });
+    return;
+  }
+
+  if (msg.type === "create_reminder") {
+    const triggerAt = Number(msg.triggerAt);
+    const content = String(msg.content || msg.title || "").trim();
+    if (!content || !Number.isFinite(triggerAt) || triggerAt <= Date.now() - 60000) {
+      safeSend(ws, { type: "toast", level: "error", text: "请填写有效的提醒内容和未来时间" });
+      return;
+    }
+    const created = butler.createReminder({
+      sessionId: msg.sessionId || "",
+      botId: msg.botId || "edith",
+      title: msg.title || content.slice(0, 32),
+      content,
+      triggerAt,
+      repeat: msg.repeat || "none",
+      wakeAssistant: Boolean(msg.wakeAssistant),
+      source: "manual",
+    });
+    safeSend(ws, {
+      type: "toast",
+      level: "success",
+      text: `已设好云端提醒（${formatShanghaiTime(created.triggerAt)}）`,
+    });
+    return;
+  }
+
+  if (msg.type === "cancel_reminder" && msg.reminderId) {
+    const cancelled = butler.cancelReminder(String(msg.reminderId));
+    if (cancelled && msg.sessionId && msg.messageId) {
+      const list = getRoomMessages(String(msg.sessionId));
+      const existing = list.find((m) => m.id === String(msg.messageId));
+      if (existing?.autoReminder) {
+        const updatedRem = { ...existing.autoReminder, cancelled: true };
+        appendMessage(String(msg.sessionId), { id: String(msg.messageId), autoReminder: updatedRem });
+        broadcastClients({
+          type: "message_meta_update",
+          sessionId: String(msg.sessionId),
+          messageId: String(msg.messageId),
+          autoReminder: updatedRem,
+        });
+      }
+    }
+    safeSend(ws, { type: "toast", level: "info", text: "已取消该条云端提醒" });
+    return;
+  }
+
+  if (msg.type === "delete_reminder" && msg.reminderId) {
+    butler.deleteReminder(String(msg.reminderId));
+    safeSend(ws, { type: "toast", level: "info", text: "已删除该条提醒记录" });
     return;
   }
 
@@ -3827,6 +4043,7 @@ server.on("upgrade", (req, socket, head) => {
         bots: BOTS,
         sessions: publicSessions(),
         handoffs: publicHandoffs(),
+        reminders: butler.publicReminders(),
         projects: projectsByNode,
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
@@ -4019,6 +4236,7 @@ io.on("connection", (rawSocket) => {
       bots: BOTS,
       sessions: publicSessions(),
       handoffs: publicHandoffs(),
+      reminders: butler.publicReminders(),
       projects: projectsByNode,
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
@@ -4050,6 +4268,7 @@ io.on("connection", (rawSocket) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
+  butler.startHeartbeat();
   console.log(`[relay] TalkTalk Relay listening on http://127.0.0.1:${PORT}${BASE_PATH}`);
   console.log(`[relay] Users initialized: ${users.length} | Bots: ${BOTS.map((b) => `${b.avatar} ${b.name}`).join(", ")}`);
 });

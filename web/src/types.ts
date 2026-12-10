@@ -231,6 +231,47 @@ export interface HandoffRecord {
   createdBy?: string;
 }
 
+export interface AutoMemoryBadge {
+  id: string;
+  documentId: string;
+  category: string;
+  summary: string;
+  tags: string[];
+  createdAt: number;
+  undone?: boolean;
+}
+
+export interface AutoReminderBadge {
+  id: string;
+  timeLabel: string;
+  content: string;
+  repeat: "none" | "daily" | "weekly" | string;
+  cancelled?: boolean;
+}
+
+export interface ReminderCardMeta {
+  reminderId: string;
+  title: string;
+  content: string;
+  repeatText: string;
+  firedAt: number;
+}
+
+export interface ReminderItem {
+  id: string;
+  sessionId: string;
+  botId: string;
+  title: string;
+  content: string;
+  triggerAt: number;
+  repeat: "none" | "daily" | "weekly";
+  wakeAssistant: boolean;
+  source?: string;
+  status: "pending" | "fired" | "cancelled";
+  createdAt: number;
+  lastFiredAt?: number | null;
+}
+
 export interface ChatMessage {
   id: string;
   seq?: number;
@@ -245,6 +286,10 @@ export interface ChatMessage {
   nodeName?: string;
   model?: string;
   syncedCount?: number;
+  recalledCount?: number;
+  autoMemory?: AutoMemoryBadge;
+  autoReminder?: AutoReminderBadge;
+  reminderCard?: ReminderCardMeta;
   text: string;
   thinking?: string;
   attachments?: ChatAttachment[];

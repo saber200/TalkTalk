@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
+  Bell,
   Brain,
   Check,
   CheckSquare,
@@ -37,6 +38,8 @@ interface MessageListProps {
   selectedMessageIds?: string[];
   onEnterSelectMode?: (initialMsgId: string) => void;
   onToggleSelectMessage?: (msgId: string) => void;
+  onUndoAutoMemory?: (sessionId: string, messageId: string, documentId: string) => void;
+  onCancelAutoReminder?: (reminderId: string, sessionId: string, messageId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -291,6 +294,8 @@ export const MessageList = memo(
     selectedMessageIds,
     onEnterSelectMode,
     onToggleSelectMessage,
+    onUndoAutoMemory,
+    onCancelAutoReminder,
   }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -298,6 +303,7 @@ export const MessageList = memo(
   const stickToBottomRef = useRef(true);
   const ignoreScrollUntilRef = useRef(0);
   const [lightboxImg, setLightboxImg] = useState<{ url: string; filename: string } | null>(null);
+  const [expandedTagKey, setExpandedTagKey] = useState<string | null>(null);
   const [bubbleMenu, setBubbleMenu] = useState<{
     msgId: string;
     text: string;
@@ -675,6 +681,15 @@ export const MessageList = memo(
                       <span>接力 {msg.syncedCount} 条</span>
                     </span>
                   )}
+                  {Boolean(msg.recalledCount && msg.recalledCount > 0) && (
+                    <span
+                      title="本轮发消息前已从云端 Hindsight 自动检索注入相关记忆"
+                      className="inline-flex items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] text-violet-600 dark:text-violet-400"
+                    >
+                      <Brain size={10} strokeWidth={1.8} />
+                      <span>召回 {msg.recalledCount} 条</span>
+                    </span>
+                  )}
                   {msg.durationSec ? (
                     <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--text-muted)]">
                       <Clock size={10.5} strokeWidth={1.75} />
@@ -712,6 +727,15 @@ export const MessageList = memo(
                     )}
                     style={{ boxShadow: "var(--shadow-soft)" }}
                   >
+                    {msg.reminderCard && (
+                      <div className="mb-2 flex items-center gap-1.5 border-b border-amber-500/20 pb-1.5 text-[12px] font-medium text-amber-600 dark:text-amber-400">
+                        <Bell size={13} strokeWidth={2} />
+                        <span>云端定时提醒</span>
+                        <span className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10.5px] font-normal">
+                          {msg.reminderCard.repeatText}
+                        </span>
+                      </div>
+                    )}
                     {msg.error && (
                       <div className="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-medium text-red-600 dark:text-red-400">
                         <AlertCircle size={14} strokeWidth={1.85} />
@@ -748,6 +772,115 @@ export const MessageList = memo(
                         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.25s]" />
                         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.12s]" />
                         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)]" />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Lightweight Butler Badges below assistant bubble (autoMemory / autoReminder) */}
+                {(msg.autoMemory || msg.autoReminder) && !msg.streaming && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {msg.autoMemory && (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const k = `mem:${msg.id}`;
+                            setExpandedTagKey((prev) => (prev === k ? null : k));
+                          }}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                            msg.autoMemory.undone
+                              ? "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-muted)] line-through opacity-70"
+                              : "border-violet-500/25 bg-violet-500/8 text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
+                          )}
+                        >
+                          <Brain size={11} strokeWidth={1.9} />
+                          <span>
+                            {msg.autoMemory.undone
+                              ? "已撤销记忆"
+                              : `已记住 · ${msg.autoMemory.category}`}
+                          </span>
+                        </button>
+                        {expandedTagKey === `mem:${msg.id}` && !msg.autoMemory.undone && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-1.5 flex max-w-[360px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-secondary)] shadow-sm"
+                          >
+                            <span className="min-w-0 flex-1 truncate">
+                              {msg.autoMemory.summary}
+                            </span>
+                            {onUndoAutoMemory && session?.id && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onUndoAutoMemory(
+                                    session.id,
+                                    msg.id,
+                                    msg.autoMemory!.documentId
+                                  );
+                                  setExpandedTagKey(null);
+                                }}
+                                className="shrink-0 rounded-full bg-red-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-red-600 transition-colors hover:bg-red-500/20 dark:text-red-400"
+                              >
+                                撤销记住
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {msg.autoReminder && (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const k = `rem:${msg.id}`;
+                            setExpandedTagKey((prev) => (prev === k ? null : k));
+                          }}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                            msg.autoReminder.cancelled
+                              ? "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-muted)] line-through opacity-70"
+                              : "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300"
+                          )}
+                        >
+                          <Bell size={11} strokeWidth={1.9} />
+                          <span>
+                            {msg.autoReminder.cancelled
+                              ? "已取消提醒"
+                              : `已设提醒 · ${msg.autoReminder.timeLabel}`}
+                          </span>
+                        </button>
+                        {expandedTagKey === `rem:${msg.id}` && !msg.autoReminder.cancelled && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-1.5 flex max-w-[360px] items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-secondary)] shadow-sm"
+                          >
+                            <span className="min-w-0 flex-1 truncate">
+                              {msg.autoReminder.content}
+                            </span>
+                            {onCancelAutoReminder && session?.id && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onCancelAutoReminder(
+                                    msg.autoReminder!.id,
+                                    session.id,
+                                    msg.id
+                                  );
+                                  setExpandedTagKey(null);
+                                }}
+                                className="shrink-0 rounded-full bg-red-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-red-600 transition-colors hover:bg-red-500/20 dark:text-red-400"
+                              >
+                                取消提醒
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
