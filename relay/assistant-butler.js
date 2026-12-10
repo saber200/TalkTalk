@@ -34,6 +34,23 @@ export function formatShanghaiTime(ts) {
   return `${p.month}/${p.day} ${hm}`;
 }
 
+function parseChineseNumber(str) {
+  const s = String(str || "").trim();
+  if (!s) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (s === "半") return 0.5;
+  const digitMap = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (s in digitMap) return digitMap[s];
+  if (s === "十") return 10;
+  const m = s.match(/^([一二三四五六七八九])?十([一二三四五六七八九])?$/);
+  if (m) {
+    const tens = m[1] ? digitMap[m[1]] : 1;
+    const ones = m[2] ? digitMap[m[2]] : 0;
+    return tens * 10 + ones;
+  }
+  return NaN;
+}
+
 // ---- Natural-language Chinese reminder parser ----
 function parseNaturalReminder(rawText, nowTs = Date.now()) {
   const text = String(rawText || "").trim();
@@ -43,10 +60,12 @@ function parseNaturalReminder(rawText, nowTs = Date.now()) {
   let triggerAt = null;
   let repeat = "none";
 
-  // 1) Relative: "10分钟后" / "2小时后" / "30秒后"
-  const relMatch = text.match(/(\d+(?:\.\d+)?)\s*(秒钟?|分钟|分|个小时|小时)\s*(?:之?后|以后)/);
+  // 1) Relative: "10分钟后" / "一分钟后" / "半小时后" / "两小时后" / "30秒后"
+  const relMatch = text.match(
+    /(\d+(?:\.\d+)?|[零一二两三四五六七八九十半]{1,3})\s*(秒钟?|分钟|分|个小时|小时)\s*(?:之?后|以后)/
+  );
   if (relMatch) {
-    const val = Number(relMatch[1]);
+    const val = parseChineseNumber(relMatch[1]);
     const unit = relMatch[2];
     if (Number.isFinite(val) && val > 0) {
       let ms = 0;
@@ -71,18 +90,18 @@ function parseNaturalReminder(rawText, nowTs = Date.now()) {
     else if (/明天|明早|明晚/.test(text)) dayOffset = 1;
 
     const timeMatch = text.match(
-      /(早上|上午|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*(\d{1,2})\s*(?:[:：](\d{1,2})|[点时]\s*(半|(\d{1,2})\s*分?)?)/
+      /(早上|上午|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:[:：](\d{1,2})|[点时]\s*(半|(\d{1,2}|[零一二三四五六七八九十]{1,3})\s*分?)?)/
     );
     if (timeMatch) {
       const period = timeMatch[1] || "";
-      let hour = Number(timeMatch[2]);
+      let hour = parseChineseNumber(timeMatch[2]);
       let minute = 0;
       if (timeMatch[3] !== undefined) {
         minute = Number(timeMatch[3]);
       } else if (timeMatch[4] === "半") {
         minute = 30;
       } else if (timeMatch[5] !== undefined) {
-        minute = Number(timeMatch[5]);
+        minute = parseChineseNumber(timeMatch[5]);
       }
 
       if (Number.isFinite(hour) && Number.isFinite(minute) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
