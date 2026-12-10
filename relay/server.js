@@ -2973,6 +2973,26 @@ function handleClientEvent(ws, user, msg) {
     return;
   }
 
+  if (msg.type === "complete_reminder" && msg.reminderId) {
+    const done = butler.completeReminder(String(msg.reminderId));
+    if (done) {
+      safeSend(ws, { type: "toast", level: "success", text: `已完成提醒：${done.title}` });
+    }
+    return;
+  }
+
+  if (msg.type === "reopen_reminder" && msg.reminderId) {
+    const reopened = butler.reopenReminder(String(msg.reminderId), msg.triggerAt);
+    if (reopened) {
+      safeSend(ws, {
+        type: "toast",
+        level: "success",
+        text: `已重新安排提醒（${formatShanghaiTime(reopened.triggerAt)}）`,
+      });
+    }
+    return;
+  }
+
   if (msg.type === "cancel_reminder" && msg.reminderId) {
     const cancelled = butler.cancelReminder(String(msg.reminderId));
     if (cancelled && msg.sessionId && msg.messageId) {

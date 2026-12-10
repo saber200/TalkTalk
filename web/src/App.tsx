@@ -3,7 +3,6 @@ import { io, type Socket } from "socket.io-client";
 import {
   Archive,
   AtSign,
-  Bell,
   Blocks,
   Copy,
   ExternalLink,
@@ -30,7 +29,6 @@ import type { LinkContextInfo } from "@/components/MarkdownContent";
 import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
 import { PluginsDialog } from "@/components/PluginsDialog";
-import { RemindersDialog } from "@/components/RemindersDialog";
 import {
   RightWorkspacePanel,
   type RightPanelMode,
@@ -91,7 +89,6 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
-  const [remindersOpen, setRemindersOpen] = useState(false);
   const appliedPluginCssVarsRef = useRef<string[]>([]);
   const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -249,6 +246,20 @@ export default function App() {
   const handleCancelAutoReminder = useCallback(
     (reminderId: string, sessionId: string, messageId: string) => {
       sendWs({ type: "cancel_reminder", reminderId, sessionId, messageId });
+    },
+    [sendWs]
+  );
+
+  const handleCompleteReminder = useCallback(
+    (reminderId: string) => {
+      sendWs({ type: "complete_reminder", reminderId });
+    },
+    [sendWs]
+  );
+
+  const handleReopenReminder = useCallback(
+    (reminderId: string, triggerAt?: number) => {
+      sendWs({ type: "reopen_reminder", reminderId, triggerAt });
     },
     [sendWs]
   );
@@ -1359,6 +1370,23 @@ export default function App() {
             onOpenMobileSidebar={() => setSidebarOpen(true)}
             onBackToChat={() => setMainView("chat")}
             onToast={pushToast}
+            reminders={reminders}
+            sessions={sessions}
+            activeSession={activeSession}
+            onCreateReminder={(payload) => sendWs({ type: "create_reminder", ...payload })}
+            onCompleteReminder={handleCompleteReminder}
+            onReopenReminder={handleReopenReminder}
+            onCancelReminder={(reminderId) => sendWs({ type: "cancel_reminder", reminderId })}
+            onDeleteReminder={(reminderId) => sendWs({ type: "delete_reminder", reminderId })}
+            onJumpToSession={(targetSessionId) => {
+              const target = sessions.find((s) => s.id === targetSessionId);
+              if (target) {
+                setMainView("chat");
+                selectSession(target, true);
+              } else {
+                pushToast("对应会话已被删除或不存在", "info");
+              }
+            }}
           />
         </div>
       ) : (
@@ -1559,22 +1587,6 @@ export default function App() {
               <Network size={13.5} strokeWidth={1.75} />
               <span className="hidden sm:inline">记忆网络</span>
             </button>
-            {activeSession && activeSession.kind === "assistant" && (
-              <button
-                type="button"
-                onClick={() => setRemindersOpen(true)}
-                title="管理云端定时提醒"
-                className="relative inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <Bell size={13.5} strokeWidth={1.8} />
-                <span className="hidden sm:inline">提醒</span>
-                {reminders.filter((r) => r.status === "pending").length > 0 && (
-                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
-                    {reminders.filter((r) => r.status === "pending").length}
-                  </span>
-                )}
-              </button>
-            )}
             {activeSession && activeSession.kind === "workspace" && (
               <button
                 type="button"
@@ -1712,6 +1724,8 @@ export default function App() {
             onToggleSelectMessage={handleToggleHandoffSelect}
             onUndoAutoMemory={handleUndoAutoMemory}
             onCancelAutoReminder={handleCancelAutoReminder}
+            onCompleteReminder={handleCompleteReminder}
+            onReopenReminder={handleReopenReminder}
             onJumpToSession={(targetSessionId) => {
               const target = sessions.find((s) => s.id === targetSessionId);
               if (target) {
@@ -1968,23 +1982,6 @@ export default function App() {
           )}
         </div>
       )}
-
-      {/* Cloud Reminders Dialog */}
-      <RemindersDialog
-        open={remindersOpen}
-        onClose={() => setRemindersOpen(false)}
-        reminders={reminders}
-        activeSession={activeSession}
-        onCreate={(payload) => {
-          sendWs({ type: "create_reminder", ...payload });
-        }}
-        onCancel={(reminderId) => {
-          sendWs({ type: "cancel_reminder", reminderId });
-        }}
-        onDelete={(reminderId) => {
-          sendWs({ type: "delete_reminder", reminderId });
-        }}
-      />
 
       {/* Session Handoff to Assistant Dialog */}
       <HandoffDialog

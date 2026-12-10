@@ -40,6 +40,8 @@ interface MessageListProps {
   onToggleSelectMessage?: (msgId: string) => void;
   onUndoAutoMemory?: (sessionId: string, messageId: string, documentId: string) => void;
   onCancelAutoReminder?: (reminderId: string, sessionId: string, messageId: string) => void;
+  onCompleteReminder?: (reminderId: string) => void;
+  onReopenReminder?: (reminderId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -296,6 +298,8 @@ export const MessageList = memo(
     onToggleSelectMessage,
     onUndoAutoMemory,
     onCancelAutoReminder,
+    onCompleteReminder,
+    onReopenReminder,
   }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -765,6 +769,36 @@ export const MessageList = memo(
                             nodeName={msg.nodeName}
                             token={token}
                           />
+                        )}
+                        {msg.reminderCard && (onCompleteReminder || onReopenReminder) && (
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)]/70 pt-2">
+                            {onCompleteReminder && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCompleteReminder(msg.reminderCard!.reminderId);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+                              >
+                                <Check size={11.5} strokeWidth={2.2} />
+                                <span>已完成</span>
+                              </button>
+                            )}
+                            {onReopenReminder && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onReopenReminder(msg.reminderCard!.reminderId);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+                              >
+                                <Clock size={11.5} strokeWidth={2} />
+                                <span>10分钟后再提醒</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </>
                     ) : (

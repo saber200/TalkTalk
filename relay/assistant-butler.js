@@ -257,9 +257,14 @@ export function createAssistantButler({
       .sort((a, b) => {
         if (a.status === "pending" && b.status !== "pending") return -1;
         if (a.status !== "pending" && b.status === "pending") return 1;
-        return (a.triggerAt || 0) - (b.triggerAt || 0);
+        if (a.status === "pending" && b.status === "pending") {
+          return (a.triggerAt || 0) - (b.triggerAt || 0);
+        }
+        const aRecent = a.completedAt || a.cancelledAt || a.lastFiredAt || a.createdAt || 0;
+        const bRecent = b.completedAt || b.cancelledAt || b.lastFiredAt || b.createdAt || 0;
+        return bRecent - aRecent;
       })
-      .slice(0, 100);
+      .slice(0, 500);
   }
 
   function createReminder({
@@ -272,6 +277,7 @@ export function createAssistantButler({
     wakeAssistant = false,
     source = "manual",
   }) {
+    const now = Date.now();
     const item = {
       id: `rem_${crypto.randomBytes(6).toString("hex")}`,
       sessionId: String(sessionId || ""),
@@ -283,20 +289,62 @@ export function createAssistantButler({
       wakeAssistant: Boolean(wakeAssistant),
       source,
       status: "pending",
-      createdAt: Date.now(),
+      createdAt: now,
       lastFiredAt: null,
+      completedAt: null,
+      cancelledAt: null,
+      history: [{ action: "created", at: now, note: source === "chat" ? "对话自动创建" : "手动创建" }],
     };
     reminders.unshift(item);
-    if (reminders.length > 200) reminders.splice(200);
+    if (reminders.length > 500) reminders.splice(500);
     scheduleSaveReminders();
     onRemindersChanged?.(publicReminders());
     return item;
   }
 
+  function completeReminder(id) {
+    const target = reminders.find((r) => r.id === id);
+    if (!target) return null;
+    const now = Date.now();
+    target.status = "completed";
+    target.completedAt = now;
+    if (!Array.isArray(target.history)) target.history = [];
+    target.history.push({ action: "completed", at: now, note: "标记已完成" });
+    scheduleSaveReminders();
+    onRemindersChanged?.(publicReminders());
+    return target;
+  }
+
+  function reopenReminder(id, nextTriggerAt) {
+    const target = reminders.find((r) => r.id === id);
+    if (!target) return null;
+    const now = Date.now();
+    const ts = Number.isFinite(Number(nextTriggerAt)) && Number(nextTriggerAt) > now
+      ? Number(nextTriggerAt)
+      : now + 10 * 60 * 1000;
+    target.status = "pending";
+    target.triggerAt = ts;
+    target.completedAt = null;
+    target.cancelledAt = null;
+    if (!Array.isArray(target.history)) target.history = [];
+    target.history.push({
+      action: "reopened",
+      at: now,
+      note: `重新设定至 ${formatShanghaiTime(ts)}`,
+    });
+    scheduleSaveReminders();
+    onRemindersChanged?.(publicReminders());
+    return target;
+  }
+
   function cancelReminder(id) {
     const target = reminders.find((r) => r.id === id);
     if (!target) return null;
+    const now = Date.now();
     target.status = "cancelled";
+    target.cancelledAt = now;
+    if (!Array.isArray(target.history)) target.history = [];
+    target.history.push({ action: "cancelled", at: now, note: "手动取消" });
     scheduleSaveReminders();
     onRemindersChanged?.(publicReminders());
     return target;
@@ -455,6 +503,8 @@ export function createAssistantButler({
         if (!Number.isFinite(r.triggerAt) || r.triggerAt > now) continue;
 
         r.lastFiredAt = now;
+        if (!Array.isArray(r.history)) r.history = [];
+        r.history.push({ action: "fired", at: now, note: "云端到点提醒" });
         if (r.repeat === "daily") {
           let nextTs = r.triggerAt + 86400000;
           while (nextTs <= now) nextTs += 86400000;
@@ -483,6 +533,8 @@ export function createAssistantButler({
   return {
     publicReminders,
     createReminder,
+    completeReminder,
+    reopenReminder,
     cancelReminder,
     deleteReminder,
     parseNaturalReminder,

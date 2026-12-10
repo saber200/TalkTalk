@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
+  Bell,
   Check,
   ChevronRight,
   Compass,
@@ -31,9 +32,10 @@ import {
   getNodeColor,
   type MemoryGraphCanvasHandle,
 } from "@/components/MemoryGraphCanvas";
+import { RemindersTracePanel } from "@/components/RemindersTracePanel";
 import { Dialog } from "@/components/ui/Dialog";
 import { apiUrl, cn } from "@/lib/utils";
-import type { MemoryEdge, MemoryGraphData, MemoryNode, ThemeMode } from "@/types";
+import type { MemoryEdge, MemoryGraphData, MemoryNode, ReminderItem, SessionInfo, ThemeMode } from "@/types";
 
 interface MemoryNetworkViewProps {
   token: string;
@@ -43,6 +45,22 @@ interface MemoryNetworkViewProps {
   onOpenMobileSidebar: () => void;
   onBackToChat: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
+  reminders: ReminderItem[];
+  sessions: SessionInfo[];
+  activeSession: SessionInfo | null;
+  onCreateReminder: (payload: {
+    sessionId: string;
+    botId: string;
+    content: string;
+    triggerAt: number;
+    repeat: "none" | "daily" | "weekly";
+    wakeAssistant: boolean;
+  }) => void;
+  onCompleteReminder: (reminderId: string) => void;
+  onReopenReminder: (reminderId: string, triggerAt?: number) => void;
+  onCancelReminder: (reminderId: string) => void;
+  onDeleteReminder: (reminderId: string) => void;
+  onJumpToSession: (sessionId: string) => void;
 }
 
 type DensityMode = "curated" | "all";
@@ -86,8 +104,22 @@ export function MemoryNetworkView({
   onOpenMobileSidebar,
   onBackToChat,
   onToast,
+  reminders,
+  sessions,
+  activeSession,
+  onCreateReminder,
+  onCompleteReminder,
+  onReopenReminder,
+  onCancelReminder,
+  onDeleteReminder,
+  onJumpToSession,
 }: MemoryNetworkViewProps) {
   const canvasRef = useRef<MemoryGraphCanvasHandle | null>(null);
+  const [activeTab, setActiveTab] = useState<"graph" | "reminders">("graph");
+  const activeReminderCount = useMemo(
+    () => reminders.filter((r) => r.status === "pending" || r.status === "fired").length,
+    [reminders]
+  );
 
   const [data, setData] = useState<MemoryGraphData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -520,22 +552,43 @@ export function MemoryNetworkView({
             <span className="hidden sm:inline">返回对话</span>
           </button>
 
-          <div className="flex items-center gap-2 pl-0.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-subtle)]">
-              <Network size={14} strokeWidth={1.85} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
-                  记忆网络
-                </h1>
-                {data && (
-                  <span className="hidden rounded-full bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)] sm:inline-block">
-                    展示 {visibleNodes.length} / {data.stats.total} 条
-                  </span>
-                )}
-              </div>
-            </div>
+          <div className="inline-flex h-8 items-center rounded-full border border-white/12 bg-white/5 p-0.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setActiveTab("graph")}
+              className={cn(
+                "flex h-full items-center gap-1.5 rounded-full px-3 font-medium transition-all",
+                activeTab === "graph"
+                  ? "bg-white/14 text-white shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              <Network size={13} strokeWidth={1.85} />
+              <span>记忆星图</span>
+              {data && (
+                <span className="hidden text-[10.5px] opacity-70 sm:inline">
+                  {visibleNodes.length}/{data.stats.total}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("reminders")}
+              className={cn(
+                "flex h-full items-center gap-1.5 rounded-full px-3 font-medium transition-all",
+                activeTab === "reminders"
+                  ? "bg-white/14 text-white shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              <Bell size={13} strokeWidth={1.85} />
+              <span>提醒回溯</span>
+              {activeReminderCount > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
+                  {activeReminderCount}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
@@ -551,7 +604,11 @@ export function MemoryNetworkView({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索记忆正文、实体或标签..."
+              placeholder={
+                activeTab === "reminders"
+                  ? "搜索提醒事项内容..."
+                  : "搜索记忆正文、实体或标签..."
+              }
               className="h-8 w-full rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-7 pl-8 text-[12.5px] text-[var(--text-primary)] outline-none transition-all placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:ring-4 focus:ring-[var(--ring-focus)]"
             />
             {searchQuery && (
@@ -566,7 +623,8 @@ export function MemoryNetworkView({
           </div>
         </div>
 
-        {/* Right Controls */}
+        {/* Right Controls (Graph-only) */}
+        {activeTab === "graph" ? (
         <div className="order-2 flex items-center gap-1.5 sm:order-3">
           {/* Density segmented toggle: Curated (Mode A) vs All */}
           <div className="inline-flex h-8 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] p-0.5 text-[12px]">
@@ -628,8 +686,26 @@ export function MemoryNetworkView({
             <RefreshCw size={13.5} strokeWidth={1.8} className={loading ? "animate-spin" : ""} />
           </button>
         </div>
+        ) : null}
       </header>
 
+      {activeTab === "reminders" ? (
+        <div className="relative min-h-0 flex-1">
+          <RemindersTracePanel
+            reminders={reminders}
+            sessions={sessions}
+            activeSession={activeSession}
+            searchQuery={searchQuery}
+            onCreate={onCreateReminder}
+            onComplete={onCompleteReminder}
+            onReopen={onReopenReminder}
+            onCancel={onCancelReminder}
+            onDelete={onDeleteReminder}
+            onJumpToSession={onJumpToSession}
+          />
+        </div>
+      ) : (
+      <>
       {/* Collapsible Filter Ribbon */}
       {filterPanelOpen && (
         <div className="relative z-20 flex flex-col gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 px-4 py-3 backdrop-blur-xl md:px-5">
@@ -1271,6 +1347,8 @@ export function MemoryNetworkView({
           </div>
         </div>
       </Dialog>
+      </>
+      )}
     </div>
   );
 }

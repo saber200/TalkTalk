@@ -257,6 +257,12 @@ export interface ReminderCardMeta {
   firedAt: number;
 }
 
+export interface ReminderHistoryEntry {
+  action: "created" | "fired" | "completed" | "reopened" | "cancelled" | string;
+  at: number;
+  note?: string;
+}
+
 export interface ReminderItem {
   id: string;
   sessionId: string;
@@ -267,9 +273,12 @@ export interface ReminderItem {
   repeat: "none" | "daily" | "weekly";
   wakeAssistant: boolean;
   source?: string;
-  status: "pending" | "fired" | "cancelled";
+  status: "pending" | "fired" | "completed" | "cancelled";
   createdAt: number;
   lastFiredAt?: number | null;
+  completedAt?: number | null;
+  cancelledAt?: number | null;
+  history?: ReminderHistoryEntry[];
 }
 
 export interface ChatMessage {
