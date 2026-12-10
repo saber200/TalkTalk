@@ -241,6 +241,16 @@ export interface AutoMemoryBadge {
   undone?: boolean;
 }
 
+export interface SuggestedReminderBadge {
+  id: string;
+  timeLabel: string;
+  content: string;
+  triggerAt: number;
+  repeat: "none" | "daily" | "weekly" | string;
+  status: "pending_confirm" | "confirmed" | "dismissed";
+  reminderId?: string;
+}
+
 export interface AutoReminderBadge {
   id: string;
   timeLabel: string;
@@ -298,6 +308,7 @@ export interface ChatMessage {
   recalledCount?: number;
   autoMemory?: AutoMemoryBadge;
   autoReminder?: AutoReminderBadge;
+  suggestedReminder?: SuggestedReminderBadge;
   reminderCard?: ReminderCardMeta;
   text: string;
   thinking?: string;

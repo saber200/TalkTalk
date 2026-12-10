@@ -250,6 +250,20 @@ export default function App() {
     [sendWs]
   );
 
+  const handleConfirmSuggestedReminder = useCallback(
+    (suggestionId: string, sessionId: string, messageId: string) => {
+      sendWs({ type: "confirm_suggested_reminder", suggestionId, sessionId, messageId });
+    },
+    [sendWs]
+  );
+
+  const handleDismissSuggestedReminder = useCallback(
+    (suggestionId: string, sessionId: string, messageId: string) => {
+      sendWs({ type: "dismiss_suggested_reminder", suggestionId, sessionId, messageId });
+    },
+    [sendWs]
+  );
+
   const handleCompleteReminder = useCallback(
     (reminderId: string) => {
       sendWs({ type: "complete_reminder", reminderId });
@@ -639,6 +653,7 @@ export default function App() {
                       ...m,
                       ...(msg.autoMemory !== undefined ? { autoMemory: msg.autoMemory } : {}),
                       ...(msg.autoReminder !== undefined ? { autoReminder: msg.autoReminder } : {}),
+                      ...(msg.suggestedReminder !== undefined ? { suggestedReminder: msg.suggestedReminder } : {}),
                     }
                   : m
               ),
@@ -1724,6 +1739,8 @@ export default function App() {
             onToggleSelectMessage={handleToggleHandoffSelect}
             onUndoAutoMemory={handleUndoAutoMemory}
             onCancelAutoReminder={handleCancelAutoReminder}
+            onConfirmSuggestedReminder={handleConfirmSuggestedReminder}
+            onDismissSuggestedReminder={handleDismissSuggestedReminder}
             onCompleteReminder={handleCompleteReminder}
             onReopenReminder={handleReopenReminder}
             onJumpToSession={(targetSessionId) => {

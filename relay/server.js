@@ -1614,7 +1614,7 @@ const butler = createAssistantButler({
   hindsightRequest,
   hindsightBankId: HINDSIGHT_BANK_ID,
   onRemindersChanged: (list) => broadcastReminders(list),
-  onReminderFired: (rem) => {
+  onReminderFired: async (rem) => {
     let targetSess = rem.sessionId ? findSession(rem.sessionId) : null;
     if (!targetSess) {
       targetSess =
@@ -1626,6 +1626,64 @@ const butler = createAssistantButler({
     const bot = BOTS.find((b) => b.id === (targetSess.botId || rem.botId)) || BOTS[0];
     const repeatText =
       rem.repeat === "daily" ? "每天重复" : rem.repeat === "weekly" ? "每周重复" : "一次性提醒";
+    const reminderCard = {
+      reminderId: rem.id,
+      title: rem.title,
+      content: rem.content,
+      repeatText,
+      firedAt: Date.now(),
+    };
+
+    // Retrieve relevant memories from cloud Hindsight before delivering the reminder
+    const recalled = await butler.recallForReminder(rem);
+
+    // Check if an online runner is available so the assistant can deliver a processed, contextual follow-up
+    const lockedNodeId = targetSess.nodeId || null;
+    const onlineRunner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(null);
+
+    if (onlineRunner) {
+      const memBlock =
+        recalled.length > 0
+          ? recalled.map((line) => `- ${line}`).join("\n")
+          : "- （暂无额外关联历史记忆）";
+      const promptForAgent = [
+        "[云端定时提醒已到点 · 主动触达模式]",
+        `提醒事项：${rem.content}`,
+        rem.sourceText ? `当初聊起这件事的原话：${rem.sourceText}` : "",
+        `云端 Hindsight 自动检索到的相关背景：\n${memBlock}`,
+        "请立刻以你的身份和自然语气主动提醒老板，并直接带上你结合背景提前处理好的内容（如行动要点、草稿、前情提要或下一步建议；若是简单生活小事如喝水，温暖简短提醒即可，别硬凑长文；涉及花钱/外发/删除只给草稿请老板拍板）。",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      broadcastClients({
+        type: "reminder_fired",
+        reminder: rem,
+        sessionId: targetSess.id,
+      });
+
+      await dispatchTurn({
+        session: targetSess,
+        nodeId: onlineRunner.nodeId,
+        model: null,
+        userText: promptForAgent,
+        senderLabel: "云端定时管家",
+        interrupt: false,
+        reminderCard,
+      });
+      return;
+    }
+
+    // Fallback when no desktop/handheld runner is online: still deliver enriched reminder with recalled context
+    const fallbackLines = [`⏰ 老板，到点提醒啦：${rem.content}`];
+    if (rem.sourceText && rem.sourceText !== rem.content) {
+      fallbackLines.push(`\n当初原话：${rem.sourceText}`);
+    }
+    if (recalled.length > 0) {
+      fallbackLines.push(`\n相关背景记忆：\n${recalled.slice(0, 2).map((l) => `• ${l}`).join("\n")}`);
+    }
+    fallbackLines.push("\n（当前掌机和 Mac 均离线，先由云端为你同步背景提醒）");
+
     const cardMsg = appendMessage(targetSess.id, {
       id: crypto.randomUUID(),
       sessionId: targetSess.id,
@@ -1634,14 +1692,8 @@ const butler = createAssistantButler({
       botId: bot ? bot.id : "edith",
       botName: bot ? bot.name : "伊迪丝",
       botAvatar: bot ? bot.avatar : "🤖",
-      text: `⏰ 老板，到点提醒啦：${rem.content}`,
-      reminderCard: {
-        reminderId: rem.id,
-        title: rem.title,
-        content: rem.content,
-        repeatText,
-        firedAt: Date.now(),
-      },
+      text: fallbackLines.join(""),
+      reminderCard,
       streaming: false,
       createdAt: Date.now(),
     });
@@ -1655,18 +1707,6 @@ const butler = createAssistantButler({
       sessionId: targetSess.id,
       message: cardMsg,
     });
-
-    // Only wake assistant model when explicitly requested (Clock sends messages only by default)
-    if (rem.wakeAssistant) {
-      dispatchTurn({
-        session: targetSess,
-        nodeId: targetSess.nodeId || null,
-        model: null,
-        userText: `[定时提醒已触发] 刚刚到了预设提醒时间，提醒内容：「${rem.content}」。请帮老板简短跟进或执行这件事。`,
-        senderLabel: "系统定时提醒",
-        interrupt: false,
-      });
-    }
   },
 });
 const pendingFileActionRequests = new Map();
@@ -1757,7 +1797,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false }) {
+async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -1805,28 +1845,76 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     text: m.text,
   }));
 
-  // Assistant-only: natural-language reminder auto-creation & pre-turn Hindsight recall
+  // Assistant-only: explicit reminder OR implicit todo confirmation OR reply-confirmation + pre-turn Hindsight recall
   let autoCreatedReminder = null;
+  let suggestedReminder = null;
+  let confirmedByReplyReminder = null;
   let recalledContext = "";
   let recalledCount = 0;
   if (session.kind === "assistant" && senderLabel === "老板") {
-    const parsedRem = butler.parseNaturalReminder(userText);
-    if (parsedRem) {
-      autoCreatedReminder = butler.createReminder({
-        sessionId,
-        botId: bot ? bot.id : session.botId || "edith",
-        title: parsedRem.title,
-        content: parsedRem.content,
-        triggerAt: parsedRem.triggerAt,
-        repeat: parsedRem.repeat,
-        wakeAssistant: false,
-        source: "chat",
-      });
+    // A) Did boss just say "好/定吧/确认" to a pending reminder suggestion in this session?
+    if (butler.isConfirmYesText(userText)) {
+      const pendingSug = butler.findLatestPendingSuggestionForSession(sessionId);
+      if (pendingSug) {
+        const res = butler.confirmSuggestion(pendingSug.id);
+        if (res) {
+          confirmedByReplyReminder = res.reminder;
+          // Update the original message's suggestedReminder badge to confirmed
+          const origList = getRoomMessages(sessionId);
+          const origMsg = origList.find((m) => m.id === pendingSug.messageId);
+          if (origMsg?.suggestedReminder) {
+            const updatedSug = {
+              ...origMsg.suggestedReminder,
+              status: "confirmed",
+              reminderId: res.reminder.id,
+            };
+            appendMessage(sessionId, { id: pendingSug.messageId, suggestedReminder: updatedSug });
+            broadcastClients({
+              type: "message_meta_update",
+              sessionId,
+              messageId: pendingSug.messageId,
+              suggestedReminder: updatedSug,
+            });
+          }
+        }
+      }
     }
+
+    // B) Explicit reminder ("1分钟后提醒我喝水")
+    if (!confirmedByReplyReminder) {
+      const parsedRem = butler.parseNaturalReminder(userText);
+      if (parsedRem) {
+        autoCreatedReminder = butler.createReminder({
+          sessionId,
+          botId: bot ? bot.id : session.botId || "edith",
+          title: parsedRem.title,
+          content: parsedRem.content,
+          sourceText: parsedRem.sourceText,
+          triggerAt: parsedRem.triggerAt,
+          repeat: parsedRem.repeat,
+          wakeAssistant: true,
+          source: "chat",
+        });
+      } else {
+        // C) Implicit future todo ("明天下午要给朋友看幕间") -> ask boss first before scheduling!
+        const detected = butler.detectImplicitReminder(userText);
+        if (detected) {
+          suggestedReminder = butler.savePendingSuggestion(
+            sessionId,
+            bot ? bot.id : session.botId || "edith",
+            messageId,
+            detected
+          );
+        }
+      }
+    }
+
     const injected = await butler.buildAutoInjectContext({
       session,
       userText,
       autoCreatedReminder,
+      suggestedReminder,
+      confirmedByReplyReminder,
     });
     recalledContext = injected.contextText || "";
     recalledCount = injected.recalledCount || 0;
@@ -1846,13 +1934,24 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
-    autoReminder: autoCreatedReminder
+    reminderCard: reminderCard || undefined,
+    autoReminder: (autoCreatedReminder || confirmedByReplyReminder)
       ? {
-          id: autoCreatedReminder.id,
-          timeLabel: formatShanghaiTime(autoCreatedReminder.triggerAt),
-          content: autoCreatedReminder.content,
-          repeat: autoCreatedReminder.repeat,
+          id: (autoCreatedReminder || confirmedByReplyReminder).id,
+          timeLabel: formatShanghaiTime((autoCreatedReminder || confirmedByReplyReminder).triggerAt),
+          content: (autoCreatedReminder || confirmedByReplyReminder).content,
+          repeat: (autoCreatedReminder || confirmedByReplyReminder).repeat,
           cancelled: false,
+        }
+      : undefined,
+    suggestedReminder: suggestedReminder
+      ? {
+          id: suggestedReminder.id,
+          timeLabel: suggestedReminder.timeLabel,
+          content: suggestedReminder.content,
+          triggerAt: suggestedReminder.triggerAt,
+          repeat: suggestedReminder.repeat,
+          status: "pending_confirm",
         }
       : undefined,
     text: "",
@@ -2970,6 +3069,65 @@ function handleClientEvent(ws, user, msg) {
       level: "success",
       text: `已设好云端提醒（${formatShanghaiTime(created.triggerAt)}）`,
     });
+    return;
+  }
+
+  if (msg.type === "confirm_suggested_reminder" && msg.suggestionId) {
+    const res = butler.confirmSuggestion(String(msg.suggestionId));
+    if (!res) {
+      safeSend(ws, { type: "toast", level: "info", text: "该提醒建议已处理或已过期" });
+      return;
+    }
+    const sid = String(msg.sessionId || res.suggestion.sessionId || "");
+    const mid = String(msg.messageId || res.suggestion.messageId || "");
+    if (sid && mid) {
+      const list = getRoomMessages(sid);
+      const existing = list.find((m) => m.id === mid);
+      const updatedSug = existing?.suggestedReminder
+        ? { ...existing.suggestedReminder, status: "confirmed", reminderId: res.reminder.id }
+        : {
+            id: res.suggestion.id,
+            timeLabel: formatShanghaiTime(res.reminder.triggerAt),
+            content: res.reminder.content,
+            triggerAt: res.reminder.triggerAt,
+            repeat: res.reminder.repeat,
+            status: "confirmed",
+            reminderId: res.reminder.id,
+          };
+      appendMessage(sid, { id: mid, suggestedReminder: updatedSug });
+      broadcastClients({
+        type: "message_meta_update",
+        sessionId: sid,
+        messageId: mid,
+        suggestedReminder: updatedSug,
+      });
+    }
+    safeSend(ws, {
+      type: "toast",
+      level: "success",
+      text: `已定好提醒（${formatShanghaiTime(res.reminder.triggerAt)}），到点我会整理好内容来找你`,
+    });
+    return;
+  }
+
+  if (msg.type === "dismiss_suggested_reminder" && msg.suggestionId) {
+    const sug = butler.dismissSuggestion(String(msg.suggestionId));
+    const sid = String(msg.sessionId || sug?.sessionId || "");
+    const mid = String(msg.messageId || sug?.messageId || "");
+    if (sid && mid) {
+      const list = getRoomMessages(sid);
+      const existing = list.find((m) => m.id === mid);
+      if (existing?.suggestedReminder) {
+        const updatedSug = { ...existing.suggestedReminder, status: "dismissed" };
+        appendMessage(sid, { id: mid, suggestedReminder: updatedSug });
+        broadcastClients({
+          type: "message_meta_update",
+          sessionId: sid,
+          messageId: mid,
+          suggestedReminder: updatedSug,
+        });
+      }
+    }
     return;
   }
 

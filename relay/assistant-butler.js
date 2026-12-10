@@ -148,6 +148,138 @@ function parseNaturalReminder(rawText, nowTs = Date.now()) {
     content,
     triggerAt,
     repeat,
+    sourceText: text.slice(0, 200),
+  };
+}
+
+// ---- Implicit future-todo detector (always asks boss to confirm before scheduling) ----
+const IMPLICIT_ACTION_RE =
+  /(要|得|需要|打算|准备|计划|记得|别忘|去|发|开会|看|交|做|写|买|续费|测试|上线|跟进|问|处理|改|整理|同步|迁移|开干|联系|回复|提交|审核|验收)/;
+const CONFIRM_YES_RE =
+  /^(好的?|好呀|好滴|好嘞|嗯+|可以|行|定吧|设吧|确认|要|要的|帮我定|定一下|记一下|ok|yes)[!！。.~～]*$/i;
+
+function detectImplicitReminder(rawText, nowTs = Date.now()) {
+  const text = String(rawText || "").trim();
+  if (!text || text.length < 7 || text.length > 260) return null;
+  if (text.startsWith("/")) return null;
+  // Explicit reminder already handled by parseNaturalReminder
+  if (/(提醒我|叫我|喊我|定个?闹钟|设个?提醒|定时提醒)/.test(text)) return null;
+  if (!IMPLICIT_ACTION_RE.test(text)) return null;
+  // Skip pure questions like "明天会下雨吗？"
+  if (/[吗么？?]$/.test(text) && !/(要不要|是不是得|记得)/.test(text)) return null;
+
+  let triggerAt = null;
+  let repeat = "none";
+  const nowParts = toShanghaiParts(nowTs);
+
+  // 1) Relative time: "半小时后我要发视频"
+  const relMatch = text.match(
+    /(\d+(?:\.\d+)?|[零一二两三四五六七八九十半]{1,3})\s*(分钟|分|个小时|小时)\s*(?:之?后|以后)/
+  );
+  if (relMatch) {
+    const val = parseChineseNumber(relMatch[1]);
+    const unit = relMatch[2];
+    if (Number.isFinite(val) && val > 0) {
+      const ms = unit.startsWith("分") ? val * 60000 : val * 3600000;
+      if (ms >= 60000 && ms <= 30 * 86400000) triggerAt = nowTs + Math.round(ms);
+    }
+  }
+
+  // 2) Day + optional time: "明天下午要给朋友看幕间", "下月5号开干", "周五下午3点开会", "今晚要整理资料"
+  if (!triggerAt) {
+    if (/每天|每日/.test(text)) repeat = "daily";
+    else if (/每周|每星期/.test(text)) repeat = "weekly";
+
+    let targetYear = nowParts.year;
+    let targetMonth = nowParts.month;
+    let targetDay = nowParts.day;
+    let hasDateAnchor = false;
+
+    const monthDayMatch = text.match(/(下个月|下月|每月)?\s*(\d{1,2}|[一二三四五六七八九十]{1,3})\s*号/);
+    const weekdayMatch = text.match(/(下周|这周|本周|周|星期)([一二三四五六日天])/);
+
+    if (/后天/.test(text)) {
+      targetDay += 2;
+      hasDateAnchor = true;
+    } else if (/明天|明早|明晚/.test(text)) {
+      targetDay += 1;
+      hasDateAnchor = true;
+    } else if (/今晚|今天/.test(text)) {
+      hasDateAnchor = true;
+    } else if (weekdayMatch) {
+      const wdMap = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+      const targetWd = wdMap[weekdayMatch[2]];
+      let diff = (targetWd - nowParts.dayOfWeek + 7) % 7;
+      if (weekdayMatch[1] === "下周") diff = diff === 0 ? 7 : diff + (nowParts.dayOfWeek > targetWd ? 0 : 7);
+      else if (diff === 0) diff = 7;
+      targetDay += diff;
+      hasDateAnchor = true;
+    } else if (monthDayMatch) {
+      const dayNum = parseChineseNumber(monthDayMatch[2]);
+      if (Number.isFinite(dayNum) && dayNum >= 1 && dayNum <= 31) {
+        if (monthDayMatch[1] === "下个月" || monthDayMatch[1] === "下月" || dayNum <= nowParts.day) {
+          targetMonth += 1;
+          if (targetMonth > 12) {
+            targetMonth = 1;
+            targetYear += 1;
+          }
+        }
+        targetDay = dayNum;
+        hasDateAnchor = true;
+      }
+    }
+
+    const timeMatch = text.match(
+      /(早上|上午|中午|下午|傍晚|晚上|今晚|明早|明晚)?\s*(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:[:：](\d{1,2})|[点时]\s*(半|(\d{1,2}|[零一二三四五六七八九十]{1,3})\s*分?)?)/
+    );
+
+    if (timeMatch) {
+      const period = timeMatch[1] || "";
+      let hour = parseChineseNumber(timeMatch[2]);
+      let minute = 0;
+      if (timeMatch[3] !== undefined) minute = Number(timeMatch[3]);
+      else if (timeMatch[4] === "半") minute = 30;
+      else if (timeMatch[5] !== undefined) minute = parseChineseNumber(timeMatch[5]);
+
+      if (Number.isFinite(hour) && Number.isFinite(minute) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+        if (/(下午|傍晚|晚上|今晚|明晚)/.test(period) && hour >= 1 && hour <= 11) hour += 12;
+        else if (period === "中午" && hour >= 1 && hour <= 4) hour += 12;
+        let candidate = fromShanghaiParts({ year: targetYear, month: targetMonth, day: targetDay, hour, minute });
+        if (!hasDateAnchor && candidate <= nowTs + 60000) candidate += 86400000;
+        triggerAt = candidate;
+      }
+    } else if (hasDateAnchor) {
+      // Smart default time matching boss's 13:00-22:00 schedule
+      let hour = 13;
+      let minute = 30;
+      if (/早上|上午|明早/.test(text)) {
+        hour = 10;
+        minute = 0;
+      } else if (/下午/.test(text)) {
+        hour = 14;
+        minute = 0;
+      } else if (/晚上|今晚|明晚/.test(text)) {
+        hour = 20;
+        minute = 0;
+      }
+      const candidate = fromShanghaiParts({ year: targetYear, month: targetMonth, day: targetDay, hour, minute });
+      if (candidate > nowTs + 60000) triggerAt = candidate;
+    }
+  }
+
+  if (!triggerAt || !Number.isFinite(triggerAt) || triggerAt <= nowTs + 30000) return null;
+
+  const content = text.replace(/[。！!？?]+$/, "").trim().slice(0, 120);
+  return {
+    id: `sug_${crypto.randomBytes(5).toString("hex")}`,
+    title: content.slice(0, 32),
+    content,
+    triggerAt,
+    timeLabel: formatShanghaiTime(triggerAt),
+    repeat,
+    sourceText: text.slice(0, 200),
+    status: "pending_confirm",
+    createdAt: nowTs,
   };
 }
 
@@ -241,6 +373,8 @@ export function createAssistantButler({
   let reminders = [];
   let saveTimer = null;
   let heartbeatTimer = null;
+  // Pending confirmation suggestions per session: suggestionId -> suggestion
+  const pendingSuggestions = new Map();
 
   function loadReminders() {
     try {
@@ -293,8 +427,9 @@ export function createAssistantButler({
     content,
     triggerAt,
     repeat = "none",
-    wakeAssistant = false,
+    wakeAssistant = true,
     source = "manual",
+    sourceText = "",
   }) {
     const now = Date.now();
     const item = {
@@ -303,6 +438,7 @@ export function createAssistantButler({
       botId: String(botId || "edith"),
       title: String(title || content || "定时提醒").trim().slice(0, 48),
       content: String(content || title || "定时提醒").trim().slice(0, 200),
+      sourceText: String(sourceText || "").trim().slice(0, 240),
       triggerAt: Number(triggerAt),
       repeat: ["none", "daily", "weekly"].includes(repeat) ? repeat : "none",
       wakeAssistant: Boolean(wakeAssistant),
@@ -312,7 +448,7 @@ export function createAssistantButler({
       lastFiredAt: null,
       completedAt: null,
       cancelledAt: null,
-      history: [{ action: "created", at: now, note: source === "chat" ? "对话自动创建" : "手动创建" }],
+      history: [{ action: "created", at: now, note: source === "chat" ? "对话创建" : source === "confirmed" ? "老板确认创建" : "手动创建" }],
     };
     reminders.unshift(item);
     if (reminders.length > 500) reminders.splice(500);
@@ -378,8 +514,94 @@ export function createAssistantButler({
     return true;
   }
 
+  function savePendingSuggestion(sessionId, botId, messageId, suggestion) {
+    const record = {
+      ...suggestion,
+      sessionId,
+      botId,
+      messageId,
+    };
+    pendingSuggestions.set(suggestion.id, record);
+    // Prune stale suggestions older than 6 hours
+    const cutoff = Date.now() - 6 * 3600000;
+    for (const [k, v] of pendingSuggestions.entries()) {
+      if ((v.createdAt || 0) < cutoff) pendingSuggestions.delete(k);
+    }
+    return record;
+  }
+
+  function findLatestPendingSuggestionForSession(sessionId) {
+    let latest = null;
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const sug of pendingSuggestions.values()) {
+      if (sug.sessionId === sessionId && sug.status === "pending_confirm" && (sug.createdAt || 0) >= cutoff) {
+        if (!latest || sug.createdAt > latest.createdAt) latest = sug;
+      }
+    }
+    return latest;
+  }
+
+  function confirmSuggestion(suggestionId) {
+    const sug = pendingSuggestions.get(suggestionId);
+    if (!sug || sug.status !== "pending_confirm") return null;
+    sug.status = "confirmed";
+    const created = createReminder({
+      sessionId: sug.sessionId,
+      botId: sug.botId,
+      title: sug.title,
+      content: sug.content,
+      sourceText: sug.sourceText,
+      triggerAt: sug.triggerAt,
+      repeat: sug.repeat,
+      wakeAssistant: true,
+      source: "confirmed",
+    });
+    return { suggestion: sug, reminder: created };
+  }
+
+  function dismissSuggestion(suggestionId) {
+    const sug = pendingSuggestions.get(suggestionId);
+    if (!sug) return null;
+    sug.status = "dismissed";
+    return sug;
+  }
+
+  async function recallForReminder(rem) {
+    const q = `${rem.content} ${rem.sourceText || ""}`.trim().slice(0, 260);
+    if (!q) return [];
+    try {
+      const bankEnc = encodeURIComponent(hindsightBankId);
+      const res = await Promise.race([
+        hindsightRequest(`/v1/default/banks/${bankEnc}/memories/recall`, {
+          method: "POST",
+          body: JSON.stringify({ query: q, budget: "low", max_tokens: 800 }),
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("recall_timeout")), 2800)),
+      ]);
+      const items = Array.isArray(res?.results) ? res.results : [];
+      const out = [];
+      const seen = new Set();
+      for (const it of items) {
+        const txt = String(it?.text || "").replace(/\s+/g, " ").trim();
+        if (!txt || seen.has(txt)) continue;
+        seen.add(txt);
+        out.push(txt.length > 150 ? `${txt.slice(0, 149)}…` : txt);
+        if (out.length >= 4) break;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   // ---- 1) Pre-turn auto recall & reminder injection (assistant sessions ONLY) ----
-  async function buildAutoInjectContext({ session, userText, autoCreatedReminder }) {
+  async function buildAutoInjectContext({
+    session,
+    userText,
+    autoCreatedReminder,
+    suggestedReminder,
+    confirmedByReplyReminder,
+  }) {
     if (!session || session.kind !== "assistant") return { contextText: "", recalledCount: 0 };
     const query = String(userText || "").trim();
     const sections = [];
@@ -393,7 +615,19 @@ export function createAssistantButler({
             ? "（每周重复）"
             : "";
       sections.push(
-        `[云端提醒已自动创建] 时间：${formatShanghaiTime(autoCreatedReminder.triggerAt)}${repeatLabel} · 内容：${autoCreatedReminder.content}（请顺口向老板确认已设好提醒，无需重复调用定时器工具）。`
+        `[云端提醒已自动创建] 时间：${formatShanghaiTime(autoCreatedReminder.triggerAt)}${repeatLabel} · 内容：${autoCreatedReminder.content}（请顺口向老板确认已设好提醒，到点时你会带着整理好的内容主动提醒他，无需重复调用定时器工具）。`
+      );
+    }
+
+    if (confirmedByReplyReminder) {
+      sections.push(
+        `[老板已确认提醒] 系统已正式为老板建好提醒：${formatShanghaiTime(confirmedByReplyReminder.triggerAt)} · ${confirmedByReplyReminder.content}（请简短确认已定好）。`
+      );
+    }
+
+    if (suggestedReminder) {
+      sections.push(
+        `[云端检测到隐性待办（尚未定提醒）] 探测到老板提到了未来事项：时间约「${suggestedReminder.timeLabel}」· 内容「${suggestedReminder.content}」。请先正常回复老板，并在末尾自然顺口问老板一嘴“要不要我定个 ${suggestedReminder.timeLabel} 的提醒，到点整理好提醒你？”（气泡下已附确认按钮，老板回「好」也能自动定上，绝不要擅自替他创建）。`
       );
     }
 
@@ -557,6 +791,13 @@ export function createAssistantButler({
     cancelReminder,
     deleteReminder,
     parseNaturalReminder,
+    detectImplicitReminder,
+    isConfirmYesText: (t) => CONFIRM_YES_RE.test(String(t || "").trim()),
+    savePendingSuggestion,
+    findLatestPendingSuggestionForSession,
+    confirmSuggestion,
+    dismissSuggestion,
+    recallForReminder,
     formatShanghaiTime,
     buildAutoInjectContext,
     maybeSilentRetain,

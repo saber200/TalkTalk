@@ -40,6 +40,8 @@ interface MessageListProps {
   onToggleSelectMessage?: (msgId: string) => void;
   onUndoAutoMemory?: (sessionId: string, messageId: string, documentId: string) => void;
   onCancelAutoReminder?: (reminderId: string, sessionId: string, messageId: string) => void;
+  onConfirmSuggestedReminder?: (suggestionId: string, sessionId: string, messageId: string) => void;
+  onDismissSuggestedReminder?: (suggestionId: string, sessionId: string, messageId: string) => void;
   onCompleteReminder?: (reminderId: string) => void;
   onReopenReminder?: (reminderId: string) => void;
 }
@@ -298,6 +300,8 @@ export const MessageList = memo(
     onToggleSelectMessage,
     onUndoAutoMemory,
     onCancelAutoReminder,
+    onConfirmSuggestedReminder,
+    onDismissSuggestedReminder,
     onCompleteReminder,
     onReopenReminder,
   }: MessageListProps) {
@@ -811,8 +815,8 @@ export const MessageList = memo(
                   </div>
                 )}
 
-                {/* Lightweight Butler Badges below assistant bubble (autoMemory / autoReminder) */}
-                {(msg.autoMemory || msg.autoReminder) && !msg.streaming && (
+                {/* Lightweight Butler Badges below assistant bubble (autoMemory / autoReminder / suggestedReminder) */}
+                {(msg.autoMemory || msg.autoReminder || (msg.suggestedReminder && msg.suggestedReminder.status !== "dismissed")) && !msg.streaming && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     {msg.autoMemory && (
                       <div className="relative">
@@ -916,6 +920,55 @@ export const MessageList = memo(
                           </div>
                         )}
                       </div>
+                    )}
+
+                    {msg.suggestedReminder && msg.suggestedReminder.status === "pending_confirm" && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex flex-wrap items-center gap-2 rounded-full border border-amber-500/35 bg-amber-500/8 px-3 py-1 text-[11.5px] text-amber-800 dark:text-amber-200"
+                      >
+                        <Bell size={11.5} strokeWidth={2} className="shrink-0 text-amber-500" />
+                        <span className="max-w-[240px] truncate">
+                          定提醒？{msg.suggestedReminder.timeLabel} · {msg.suggestedReminder.content}
+                        </span>
+                        {onConfirmSuggestedReminder && session?.id && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onConfirmSuggestedReminder(
+                                msg.suggestedReminder!.id,
+                                session.id,
+                                msg.id
+                              )
+                            }
+                            className="rounded-full bg-amber-500 px-2.5 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-amber-600"
+                          >
+                            确认定上
+                          </button>
+                        )}
+                        {onDismissSuggestedReminder && session?.id && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDismissSuggestedReminder(
+                                msg.suggestedReminder!.id,
+                                session.id,
+                                msg.id
+                              )
+                            }
+                            className="rounded-full px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            不用
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {msg.suggestedReminder && msg.suggestedReminder.status === "confirmed" && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        <Check size={11} strokeWidth={2.2} />
+                        <span>已确认设提醒 · {msg.suggestedReminder.timeLabel}</span>
+                      </span>
                     )}
                   </div>
                 )}
