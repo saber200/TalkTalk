@@ -173,6 +173,64 @@ export interface QueuedMessageItem {
   createdAt: number;
 }
 
+export interface MessageHandoffCard {
+  id: string;
+  sourceSessionId: string;
+  sourceSessionTitle: string;
+  sourceSessionKind: "workspace" | "assistant";
+  sourceProject?: string | null;
+  sourceNodeName?: string | null;
+  sourceMessageCount: number;
+  originalChars: number;
+  compressedChars: number;
+  savedPercent: number;
+  note?: string;
+  summary: string;
+  createdAt: number;
+}
+
+export interface MessageHandoffRef {
+  id: string;
+  direction: "outgoing" | "incoming";
+  targetBotId: string;
+  targetBotName: string;
+  targetSessionId: string;
+  targetSessionTitle: string;
+  targetMessageId?: string;
+  savedPercent?: number;
+  createdAt: number;
+}
+
+export interface HandoffRecord {
+  id: string;
+  sourceSessionId: string;
+  sourceSessionTitle: string;
+  sourceSessionKind: "workspace" | "assistant";
+  sourceNodeId?: string | null;
+  sourceNodeName?: string | null;
+  sourceProject?: string | null;
+  sourceMessageCount: number;
+  sourceSeqRange?: { from: number; to: number };
+  targetBotId: string;
+  targetBotName: string;
+  targetSessionId: string;
+  targetSessionTitle: string;
+  targetSessionMode: "existing" | "new";
+  targetMessageId: string;
+  targetReplyMessageId?: string | null;
+  compression: {
+    strategy: string;
+    originalChars: number;
+    compressedChars: number;
+    savedPercent: number;
+    includedTurns: number;
+  };
+  note?: string;
+  summary: string;
+  createdAt: number;
+  createdBy?: string;
+}
+
 export interface ChatMessage {
   id: string;
   seq?: number;
@@ -190,6 +248,8 @@ export interface ChatMessage {
   text: string;
   thinking?: string;
   attachments?: ChatAttachment[];
+  handoff?: MessageHandoffCard;
+  handoffRef?: MessageHandoffRef;
   statusText?: string;
   streaming?: boolean;
   taskId?: string;

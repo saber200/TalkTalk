@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowUpRight,
   Brain,
   Check,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   Copy,
   Cpu,
   Download,
+  Forward,
   RefreshCw,
   Sparkles,
   X,
@@ -29,6 +31,7 @@ interface MessageListProps {
   onOpenLocalDoc: (target: DocViewerTarget) => void;
   onOpenWebUrl: (url: string) => void;
   onLinkContextMenu: (e: React.MouseEvent, info: LinkContextInfo, nodeId: string) => void;
+  onJumpToSession?: (sessionId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -170,6 +173,104 @@ function CopyMsgButton({ text }: { text: string }) {
   );
 }
 
+function HandoffContextCard({
+  handoff,
+  createdAt,
+  onJumpToSession,
+}: {
+  handoff: NonNullable<ChatMessage["handoff"]>;
+  createdAt: number;
+  onJumpToSession?: (sessionId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="group flex flex-col items-end animate-fade-up">
+      <div
+        className="w-full max-w-[92%] overflow-hidden rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] md:max-w-[78%]"
+        style={{ boxShadow: "var(--shadow-soft)" }}
+      >
+        {/* Top bar */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)]/80 bg-[var(--bg-surface-soft)]/75 px-4 py-2.5">
+          <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-600 dark:text-violet-300">
+            <Forward size={11} strokeWidth={2} />
+            <span>会话移交</span>
+          </span>
+          <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+            {handoff.sourceSessionTitle}
+          </span>
+          {handoff.savedPercent > 0 && (
+            <span className="inline-flex items-center rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              压缩省 {handoff.savedPercent}%
+            </span>
+          )}
+          <span className="ml-auto font-mono text-[11px] text-[var(--text-muted)]">
+            #{handoff.id}
+          </span>
+        </div>
+
+        {/* Body */}
+        <div className="space-y-2.5 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
+            <span>原对话 {handoff.sourceMessageCount} 条</span>
+            {handoff.sourceProject && <span>· 项目 {handoff.sourceProject}</span>}
+            {handoff.sourceNodeName && <span>· {handoff.sourceNodeName}</span>}
+            <span>
+              · {handoff.originalChars} → {handoff.compressedChars} 字
+            </span>
+            {onJumpToSession && (
+              <button
+                type="button"
+                onClick={() => onJumpToSession(handoff.sourceSessionId)}
+                className="ml-auto inline-flex items-center gap-0.5 text-[11.5px] font-medium text-violet-600 hover:underline dark:text-violet-400"
+              >
+                <span>溯源原会话</span>
+                <ArrowUpRight size={12} strokeWidth={2} />
+              </button>
+            )}
+          </div>
+
+          {handoff.note && (
+            <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)]">
+              <span className="mr-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+                附言：
+              </span>
+              {handoff.note}
+            </div>
+          )}
+
+          {/* Collapsible compressed summary */}
+          <div className="overflow-hidden rounded-[12px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface-soft)]/50">
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <span>{expanded ? "收起压缩上下文" : "展开查看压缩上下文"}</span>
+              <span className="ml-auto text-[var(--text-muted)]">
+                {expanded ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
+              </span>
+            </button>
+            {expanded ? (
+              <div className="max-h-72 overflow-y-auto border-t border-[var(--border-subtle)]/70 px-3.5 py-2.5 text-[12.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+                {handoff.summary}
+              </div>
+            ) : (
+              <div className="line-clamp-3 border-t border-[var(--border-subtle)]/50 px-3.5 py-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                {handoff.summary}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-1 flex items-center gap-1.5 pr-1 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
+        <span>{formatTime(createdAt)}</span>
+      </div>
+    </div>
+  );
+}
+
 export function MessageList({
   session,
   messages,
@@ -179,6 +280,7 @@ export function MessageList({
   onOpenLocalDoc,
   onOpenWebUrl,
   onLinkContextMenu,
+  onJumpToSession,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -299,16 +401,37 @@ export function MessageList({
       <div ref={contentRef} className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-5">
         {messages.map((msg) => {
           if (msg.role === "system") {
+            const ref = msg.handoffRef;
             return (
               <div key={msg.id} className="flex justify-center">
-                <div className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-1 text-[12px] text-[var(--text-muted)]">
-                  {msg.text}
+                <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-1 text-[12px] text-[var(--text-muted)]">
+                  <span>{msg.text}</span>
+                  {ref && onJumpToSession && (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToSession(ref.targetSessionId)}
+                      className="inline-flex items-center gap-0.5 font-medium text-violet-600 hover:underline dark:text-violet-400"
+                    >
+                      <span>前往「{ref.targetBotName}」</span>
+                      <ArrowUpRight size={12} strokeWidth={2} />
+                    </button>
+                  )}
                 </div>
               </div>
             );
           }
 
           if (msg.role === "user") {
+            if (msg.handoff) {
+              return (
+                <HandoffContextCard
+                  key={msg.id}
+                  handoff={msg.handoff}
+                  createdAt={msg.createdAt}
+                  onJumpToSession={onJumpToSession}
+                />
+              );
+            }
             const imgs = Array.isArray(msg.attachments) ? msg.attachments : [];
             return (
               <div

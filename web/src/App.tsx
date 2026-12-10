@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Eye,
   FolderOpen,
+  Forward,
   Globe,
   Menu,
   Network,
@@ -23,6 +24,7 @@ import { AvatarOrb, getAmbientHalo } from "@/components/AvatarOrb";
 import { Composer } from "@/components/Composer";
 import { DevicesDialog } from "@/components/DevicesDialog";
 import type { DocViewerTarget } from "@/components/DocViewerDialog";
+import { HandoffDialog } from "@/components/HandoffDialog";
 import type { LinkContextInfo } from "@/components/MarkdownContent";
 import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
@@ -153,6 +155,7 @@ export default function App() {
   const [renameTarget, setRenameTarget] = useState<SessionInfo | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SessionInfo | null>(null);
+  const [handoffSourceSession, setHandoffSourceSession] = useState<SessionInfo | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   // Add project & Move session dialogs
@@ -579,6 +582,19 @@ export default function App() {
             prev.some((s) => s.id === created.id) ? prev : [created, ...prev]
           );
           selectSession(created, true);
+          setSidebarOpen(false);
+          return;
+        }
+
+        if (msg.type === "handoff_created" && msg.targetSession) {
+          const targetSess: SessionInfo = msg.targetSession;
+          setSessions((prev) =>
+            prev.some((s) => s.id === targetSess.id)
+              ? prev.map((s) => (s.id === targetSess.id ? { ...s, ...targetSess } : s))
+              : [targetSess, ...prev]
+          );
+          setMainView("chat");
+          selectSession(targetSess, true);
           setSidebarOpen(false);
           return;
         }
@@ -1231,6 +1247,7 @@ export default function App() {
           setMoveProject(sess.project || "");
         }}
         onRenameSession={openRename}
+        onHandoffSession={(s) => setHandoffSourceSession(s)}
         onArchiveSession={(s, archived) => {
           if (connected) {
             sendWs({ type: "archive_session", sessionId: s.id, archived });
@@ -1466,6 +1483,18 @@ export default function App() {
             {activeSession && (
               <button
                 type="button"
+                onClick={() => setHandoffSourceSession(activeSession)}
+                disabled={activeMessages.filter((m) => m.role === "user" || m.role === "assistant").length === 0}
+                title="压缩当前会话并发送给指定助理继续聊"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Forward size={13.5} strokeWidth={1.85} />
+                <span className="hidden sm:inline">发给助理</span>
+              </button>
+            )}
+            {activeSession && (
+              <button
+                type="button"
                 onClick={() => setResetConfirmOpen(true)}
                 title="清空当前对话记录"
                 className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -1579,6 +1608,15 @@ export default function App() {
             onOpenLocalDoc={handleOpenLocalDocPanel}
             onOpenWebUrl={handleOpenWebInSideBrowser}
             onLinkContextMenu={handleLinkContextMenu}
+            onJumpToSession={(targetSessionId) => {
+              const target = sessions.find((s) => s.id === targetSessionId);
+              if (target) {
+                setMainView("chat");
+                selectSession(target, true);
+              } else {
+                pushToast("对应会话已被删除或不存在", "info");
+              }
+            }}
           />
 
           {/* Floating Muse Composer */}
@@ -1785,6 +1823,41 @@ export default function App() {
           )}
         </div>
       )}
+
+      {/* Session Handoff to Assistant Dialog */}
+      <HandoffDialog
+        open={Boolean(handoffSourceSession)}
+        onClose={() => setHandoffSourceSession(null)}
+        sourceSession={handoffSourceSession}
+        sourceMessageCount={
+          handoffSourceSession
+            ? (history[handoffSourceSession.id] || []).filter(
+                (m) =>
+                  (m.role === "user" || m.role === "assistant") &&
+                  !m.streaming &&
+                  String(m.text || "").trim().length > 0
+              ).length
+            : 0
+        }
+        bots={bots}
+        sessions={sessions}
+        onConfirm={(payload) => {
+          if (!connected) {
+            pushToast("当前未连接到中继服务，请稍后重试", "error");
+            return;
+          }
+          sendWs({
+            type: "handoff_session",
+            sourceSessionId: payload.sourceSessionId,
+            targetBotId: payload.targetBotId,
+            targetSessionMode: payload.targetSessionMode,
+            targetSessionId: payload.targetSessionId,
+            note: payload.note,
+            nodeId: selectedNodeId || undefined,
+            model: selectedModel || undefined,
+          });
+        }}
+      />
 
       {/* Devices & Accounts Management Dialog (Layer 3) */}
       <DevicesDialog

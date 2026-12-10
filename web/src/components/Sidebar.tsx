@@ -12,6 +12,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Forward,
   Laptop,
   LogOut,
   MessageSquare,
@@ -84,6 +85,7 @@ interface SidebarProps {
   onSyncIdeConversations: (nodeId?: string | null) => void;
   onOpenMoveSession: (sess: SessionInfo) => void;
   onRenameSession: (sess: SessionInfo) => void;
+  onHandoffSession?: (sess: SessionInfo) => void;
   onArchiveSession: (sess: SessionInfo, archived: boolean) => void;
   onDeleteSession: (sess: SessionInfo) => void;
   mainView: MainViewMode;
@@ -129,6 +131,7 @@ export function Sidebar({
   onSyncIdeConversations,
   onOpenMoveSession,
   onRenameSession,
+  onHandoffSession,
   onArchiveSession,
   onDeleteSession,
   mainView,
@@ -689,6 +692,19 @@ export function Sidebar({
                                         </div>
 
                                         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                                          {onHandoffSession && (
+                                            <button
+                                              type="button"
+                                              title="压缩并发送给指定助理"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                onHandoffSession(s);
+                                              }}
+                                              className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-violet-600 dark:hover:text-violet-400"
+                                            >
+                                              <Forward size={12} strokeWidth={1.85} />
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
                                             title="移动到其他设备/项目"

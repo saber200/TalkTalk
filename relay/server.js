@@ -18,6 +18,7 @@ const PLUGINS_DIR = path.join(DATA_DIR, "plugins");
 const PLUGINS_STATE_FILE = path.join(DATA_DIR, "plugins-state.json");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
+const HANDOFFS_FILE = path.join(DATA_DIR, "handoffs.json");
 const PROJECTS_FILE = path.join(DATA_DIR, "projects.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
@@ -1375,6 +1376,169 @@ function loadSessions() {
 const sessionsList = loadSessions();
 scheduleSaveSessions();
 
+// ---- Session Handoff Traceability Store (for cross-session transfer & future visual management) ----
+function loadHandoffs() {
+  try {
+    if (fs.existsSync(HANDOFFS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HANDOFFS_FILE, "utf8"));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.warn("[relay] failed to read handoffs:", err.message);
+  }
+  return [];
+}
+
+const handoffsList = loadHandoffs();
+let handoffsSaveTimer = null;
+
+function scheduleSaveHandoffs() {
+  if (handoffsSaveTimer) return;
+  handoffsSaveTimer = setTimeout(() => {
+    handoffsSaveTimer = null;
+    try {
+      const tmp = HANDOFFS_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(handoffsList, null, 2));
+      fs.renameSync(tmp, HANDOFFS_FILE);
+    } catch (err) {
+      console.warn("[relay] failed to save handoffs:", err.message);
+    }
+  }, 300);
+}
+
+function publicHandoffs(limit = 200) {
+  return [...handoffsList]
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, limit);
+}
+
+function broadcastHandoffs() {
+  broadcastClients({ type: "handoffs_update", handoffs: publicHandoffs() });
+}
+
+function sanitizeTextForHandoff(rawText) {
+  let s = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!s) return "";
+  // Collapse long fenced code blocks (>6 lines) so handoff never explodes token budget
+  s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (match, lang, body) => {
+    const lines = String(body || "").split("\n");
+    if (lines.length <= 6 && match.length <= 320) return match;
+    return `[代码块${lang ? `:${lang}` : ""}，已折叠 ${lines.length} 行]`;
+  });
+  // Collapse redundant blank lines
+  s = s.replace(/\n{3,}/g, "\n\n").trim();
+  return s;
+}
+
+function clipText(text, maxLen) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return s;
+  return s.slice(0, Math.max(0, maxLen - 1)).trimEnd() + "…";
+}
+
+function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
+  const valid = (Array.isArray(rawMessages) ? rawMessages : []).filter(
+    (m) =>
+      m &&
+      (m.role === "user" || m.role === "assistant") &&
+      !m.streaming &&
+      String(m.text || "").trim().length > 0
+  );
+
+  const originalChars = valid.reduce((sum, m) => sum + String(m.text || "").length, 0);
+  const seqFrom = valid.length > 0 ? valid[0].seq || 1 : 0;
+  const seqTo = valid.length > 0 ? valid[valid.length - 1].seq || valid.length : 0;
+
+  if (valid.length === 0) {
+    return {
+      empty: true,
+      summary: "",
+      includedTurns: 0,
+      originalChars: 0,
+      compressedChars: 0,
+      savedPercent: 0,
+      seqRange: { from: 0, to: 0 },
+    };
+  }
+
+  const firstUser = valid.find((m) => m.role === "user") || valid[0];
+  const recentCount = Math.min(6, valid.length);
+  const recentMsgs = valid.slice(-recentCount);
+  const recentIds = new Set(recentMsgs.map((m) => m.id));
+
+  // Extract high-signal decision/conclusion lines from middle messages (not in recent slice)
+  const middleMsgs = valid.filter((m) => m.id !== firstUser.id && !recentIds.has(m.id));
+  const signalRegex = /(结论|决定|拍板|确定|方案|规则|TODO|待办|下一步|问题|原因|搞定|完成|需要|要求|压缩|追溯|方案|偏好|核心|总结)/i;
+  const keyPoints = [];
+  let keyPointsBudget = 560;
+  for (const m of middleMsgs) {
+    if (keyPoints.length >= 6 || keyPointsBudget <= 60) break;
+    const cleaned = sanitizeTextForHandoff(m.text);
+    const lines = cleaned
+      .split("\n")
+      .map((l) => l.replace(/^[-*•\d.)\s#]+/, "").trim())
+      .filter((l) => l.length >= 8 && !l.startsWith("|"));
+    const picked = lines.find((l) => signalRegex.test(l)) || lines[0];
+    if (!picked) continue;
+    const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
+    const item = `- ${speaker}：${clipText(picked, 110)}`;
+    if (item.length <= keyPointsBudget) {
+      keyPoints.push(item);
+      keyPointsBudget -= item.length;
+    }
+  }
+
+  const sections = [];
+  const sourceMetaParts = [
+    `来源会话：${sourceSession.title || "未命名会话"}`,
+    sourceSession.project ? `项目：${sourceSession.project}` : null,
+    `原消息数：${valid.length} 条`,
+  ].filter(Boolean);
+  sections.push(`【交接概况】${sourceMetaParts.join(" · ")}`);
+
+  if (!recentIds.has(firstUser.id)) {
+    const firstClean = sanitizeTextForHandoff(firstUser.text);
+    sections.push(`【起因背景】\n老板：${clipText(firstClean, 220)}`);
+  }
+
+  if (keyPoints.length > 0) {
+    sections.push(`【中段关键要点（已压缩 ${middleMsgs.length} 条）】\n${keyPoints.join("\n")}`);
+  }
+
+  const recentLines = recentMsgs.map((m) => {
+    const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
+    const cleaned = sanitizeTextForHandoff(m.text);
+    const maxPerMsg = m.role === "user" ? 220 : 280;
+    return `- **${speaker}**：${clipText(cleaned, maxPerMsg)}`;
+  });
+  sections.push(`【最近对话脉络（最近 ${recentMsgs.length} 条）】\n${recentLines.join("\n")}`);
+
+  const cleanNote = String(note || "").trim();
+  if (cleanNote) {
+    sections.push(`【老板交接附言】\n${clipText(cleanNote, 300)}`);
+  }
+
+  let summary = sections.join("\n\n");
+  if (summary.length > 2200) {
+    summary = clipText(summary, 2200);
+  }
+  const compressedChars = summary.length;
+  const savedPercent =
+    originalChars > 0
+      ? Math.max(0, Math.min(99, Math.round((1 - compressedChars / originalChars) * 100)))
+      : 0;
+
+  return {
+    empty: false,
+    summary,
+    includedTurns: valid.length,
+    originalChars,
+    compressedChars,
+    savedPercent,
+    seqRange: { from: seqFrom, to: seqTo },
+  };
+}
+
 function findSession(sessionId) {
   return sessionsList.find((s) => s.id === sessionId) || null;
 }
@@ -1665,6 +1829,8 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     missedMessages,
     totalMissedCount: allValid.length,
   });
+
+  return { taskId, messageId };
 }
 
 function handleRunnerEvent(runner, msg) {
@@ -2305,6 +2471,185 @@ function handleClientEvent(ws, user, msg) {
     sess.invokeBotId = nextBotId;
     scheduleSaveSessions();
     broadcastSessions();
+    return;
+  }
+
+  if (msg.type === "handoff_session") {
+    const sourceSess = findSession(msg.sourceSessionId);
+    const targetBot = BOTS.find((b) => b.id === msg.targetBotId);
+    if (!sourceSess || !targetBot) {
+      safeSend(ws, { type: "toast", level: "error", text: "源会话或目标助理不存在，无法移交" });
+      return;
+    }
+
+    const sourceMsgs = getRoomMessages(sourceSess.id);
+    const note = String(msg.note || "").trim().slice(0, 400);
+    const compressed = compressSessionForHandoff(sourceSess, sourceMsgs, note);
+    if (compressed.empty) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前会话还没有可移交的对话内容" });
+      return;
+    }
+
+    const targetSessionMode = msg.targetSessionMode === "new" ? "new" : "existing";
+    let targetSess = null;
+
+    if (targetSessionMode === "existing") {
+      if (msg.targetSessionId) {
+        const explicit = findSession(msg.targetSessionId);
+        if (explicit && explicit.kind === "assistant" && explicit.botId === targetBot.id) {
+          targetSess = explicit;
+        }
+      }
+      if (!targetSess) {
+        const candidates = sessionsList
+          .filter((s) => s.kind === "assistant" && s.botId === targetBot.id && !s.archived)
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        targetSess = candidates[0] || null;
+      }
+    }
+
+    if (!targetSess) {
+      const preferredRunner = pickRunner(msg.nodeId || sourceSess.nodeId || null);
+      targetSess = createSessionObj({
+        kind: "assistant",
+        botId: targetBot.id,
+        nodeId: preferredRunner?.nodeId || sourceSess.nodeId || null,
+        title: `移交：${sourceSess.title || "会话"}`.slice(0, 48),
+        customTitle: true,
+      });
+      sessionsList.push(targetSess);
+    }
+
+    const handoffId = `ho_${crypto.randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    const sourceDev = sourceSess.nodeId ? devices.find((d) => d.nodeId === sourceSess.nodeId) : null;
+    const sourceNodeName = sourceDev?.nodeName || null;
+
+    const handoffCardData = {
+      id: handoffId,
+      sourceSessionId: sourceSess.id,
+      sourceSessionTitle: sourceSess.title || "未命名会话",
+      sourceSessionKind: sourceSess.kind,
+      sourceProject: sourceSess.project || null,
+      sourceNodeName,
+      sourceMessageCount: compressed.includedTurns,
+      originalChars: compressed.originalChars,
+      compressedChars: compressed.compressedChars,
+      savedPercent: compressed.savedPercent,
+      note,
+      summary: compressed.summary,
+      createdAt: now,
+    };
+
+    const cardMsg = appendMessage(targetSess.id, {
+      id: crypto.randomUUID(),
+      sessionId: targetSess.id,
+      roomId: targetSess.id,
+      role: "user",
+      text: `[会话移交 #${handoffId}] 来自「${sourceSess.title || "未命名会话"}」\n\n${compressed.summary}`,
+      handoff: handoffCardData,
+      createdAt: now,
+    });
+    broadcastClients({ type: "message_new", message: cardMsg });
+
+    // Record traceable breadcrumb in source session as well
+    const sourceTraceMsg = appendMessage(sourceSess.id, {
+      id: crypto.randomUUID(),
+      sessionId: sourceSess.id,
+      roomId: sourceSess.id,
+      role: "system",
+      text: `已将本会话压缩移交给「${targetBot.name}」（原 ${compressed.includedTurns} 条 · 压缩省 ${compressed.savedPercent}%）`,
+      handoffRef: {
+        id: handoffId,
+        direction: "outgoing",
+        targetBotId: targetBot.id,
+        targetBotName: targetBot.name,
+        targetSessionId: targetSess.id,
+        targetSessionTitle: targetSess.title,
+        targetMessageId: cardMsg.id,
+        savedPercent: compressed.savedPercent,
+        createdAt: now,
+      },
+      createdAt: now,
+    });
+    broadcastClients({ type: "message_new", message: sourceTraceMsg });
+
+    if (!targetSess.customTitle && targetSess.title === "新对话") {
+      targetSess.title = `移交：${sourceSess.title || "会话"}`.slice(0, 48);
+    }
+    targetSess.updatedAt = now;
+    sourceSess.updatedAt = now;
+    scheduleSaveSessions();
+    broadcastSessions();
+
+    // Auto-trigger target assistant to acknowledge and pick up the conversation
+    const handoffPrompt = [
+      `[会话移交指令 · 溯源ID: ${handoffId}]`,
+      `老板刚刚将工作台会话「${sourceSess.title || "未命名会话"}」压缩后移交给你，希望在你这里继续推进这件事。`,
+      `以下是压缩后的会话上下文（原 ${compressed.includedTurns} 条对话，已压缩节省 ${compressed.savedPercent}% 字符）：`,
+      `---`,
+      compressed.summary,
+      `---`,
+      note
+        ? `老板特别附言：「${note}」。请先简明确认已接手（2–4 句话概括核心现状，不要整段复读摘要），并直接回应老板的附言或给出下一步建议。`
+        : `请先用 2–4 句话简明确认你已接手这件事（概括当前聊到的核心状态，不要把上面的摘要照搬复读一遍），并问问老板接下来想先推进哪一步。`,
+    ].join("\n");
+
+    const dispatchRes = dispatchTurn({
+      session: targetSess,
+      nodeId: msg.nodeId || targetSess.nodeId || null,
+      model: msg.model || null,
+      userText: handoffPrompt,
+      userSeq: cardMsg.seq,
+      senderLabel: "老板",
+      interrupt: true,
+    });
+
+    const handoffRecord = {
+      id: handoffId,
+      sourceSessionId: sourceSess.id,
+      sourceSessionTitle: sourceSess.title || "未命名会话",
+      sourceSessionKind: sourceSess.kind,
+      sourceNodeId: sourceSess.nodeId || null,
+      sourceNodeName,
+      sourceProject: sourceSess.project || null,
+      sourceMessageCount: compressed.includedTurns,
+      sourceSeqRange: compressed.seqRange,
+      targetBotId: targetBot.id,
+      targetBotName: targetBot.name,
+      targetSessionId: targetSess.id,
+      targetSessionTitle: targetSess.title,
+      targetSessionMode,
+      targetMessageId: cardMsg.id,
+      targetReplyMessageId: dispatchRes?.messageId || null,
+      compression: {
+        strategy: "deterministic_structured",
+        originalChars: compressed.originalChars,
+        compressedChars: compressed.compressedChars,
+        savedPercent: compressed.savedPercent,
+        includedTurns: compressed.includedTurns,
+      },
+      note,
+      summary: compressed.summary,
+      createdAt: now,
+      createdBy: user?.username || "owner",
+    };
+
+    handoffsList.push(handoffRecord);
+    if (handoffsList.length > 500) handoffsList.splice(0, handoffsList.length - 500);
+    scheduleSaveHandoffs();
+    broadcastHandoffs();
+
+    safeSend(ws, {
+      type: "handoff_created",
+      handoff: handoffRecord,
+      targetSession: targetSess,
+    });
+    safeSend(ws, {
+      type: "toast",
+      level: "success",
+      text: `已压缩移交给「${targetBot.name}」（节省 ${compressed.savedPercent}% 上下文）`,
+    });
     return;
   }
 
@@ -3034,6 +3379,28 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ---- Authenticated Handoffs Traceability API ----
+  if (relPath === "/api/handoffs" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    const filterSessionId = parsed.searchParams.get("sessionId") || "";
+    const filterBotId = parsed.searchParams.get("botId") || "";
+    let items = publicHandoffs(500);
+    if (filterSessionId) {
+      items = items.filter(
+        (h) => h.sourceSessionId === filterSessionId || h.targetSessionId === filterSessionId
+      );
+    }
+    if (filterBotId) {
+      items = items.filter((h) => h.targetBotId === filterBotId);
+    }
+    sendJson(res, 200, { handoffs: items, total: items.length });
+    return;
+  }
+
   // ---- Authenticated Cloud Plugins APIs ----
   if (relPath === "/api/plugins" && req.method === "GET") {
     const user = getBearerUser(req);
@@ -3448,6 +3815,7 @@ server.on("upgrade", (req, socket, head) => {
         user: { id: user.id, username: user.username, role: user.role },
         bots: BOTS,
         sessions: publicSessions(),
+        handoffs: publicHandoffs(),
         projects: projectsByNode,
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
@@ -3639,6 +4007,7 @@ io.on("connection", (rawSocket) => {
       user: { id: user.id, username: user.username, role: user.role },
       bots: BOTS,
       sessions: publicSessions(),
+      handoffs: publicHandoffs(),
       projects: projectsByNode,
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
