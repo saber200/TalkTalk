@@ -18,6 +18,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Mic,
   Send,
   Slash,
   Sparkles,
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import { Popover } from "@/components/ui/Popover";
+import { startWavRecording, type WavRecorderHandle } from "@/lib/audioRecorder";
 import { apiUrl, cn, cleanNodeName } from "@/lib/utils";
 import type {
   BotInfo,
@@ -255,6 +257,114 @@ export function Composer({
   const [dragOver, setDragOver] = useState(false);
   const [slashManualOpen, setSlashManualOpen] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const recorderRef = useRef<WavRecorderHandle | null>(null);
+  const voiceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (voiceTimerRef.current !== null) window.clearInterval(voiceTimerRef.current);
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopVoiceTimer = () => {
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+  };
+
+  const handleToggleVoice = async () => {
+    if (voiceState === "transcribing") return;
+    if (voiceState === "idle") {
+      try {
+        const handle = await startWavRecording();
+        recorderRef.current = handle;
+        setVoiceSeconds(0);
+        setVoiceState("recording");
+        stopVoiceTimer();
+        voiceTimerRef.current = window.setInterval(() => {
+          setVoiceSeconds((s) => s + 1);
+        }, 1000);
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : "无法开启麦克风，请检查系统麦克风权限",
+          "error"
+        );
+      }
+      return;
+    }
+
+    // Stop recording and transcribe via cloud /api/stt
+    stopVoiceTimer();
+    const handle = recorderRef.current;
+    recorderRef.current = null;
+    if (!handle) {
+      setVoiceState("idle");
+      return;
+    }
+    setVoiceState("transcribing");
+    try {
+      const wavBlob = await handle.stop();
+      if (wavBlob.size < 2000) {
+        onToast("录音时间太短啦，请再说一次", "info");
+        setVoiceState("idle");
+        return;
+      }
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("读取录音失败"));
+        reader.readAsDataURL(wavBlob);
+      });
+      const resp = await fetch(apiUrl("/api/stt"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ dataBase64: b64 }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(json?.error || `识别失败 (${resp.status})`);
+      }
+      const text = String(json?.text || "").trim();
+      if (!text) {
+        onToast("没听清说话内容，请靠近麦克风重试", "info");
+      } else {
+        const nextVal = value.trim() ? `${value.trimEnd()} ${text}` : text;
+        onChange(nextVal);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextVal.length, nextVal.length);
+          }
+        });
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "语音转文字失败", "error");
+    } finally {
+      setVoiceState("idle");
+      setVoiceSeconds(0);
+    }
+  };
+
+  const handleCancelVoice = () => {
+    stopVoiceTimer();
+    if (recorderRef.current) {
+      recorderRef.current.cancel();
+      recorderRef.current = null;
+    }
+    setVoiceState("idle");
+    setVoiceSeconds(0);
+  };
 
   // Detect `/query` at the beginning of input (before any whitespace)
   const slashMatch = useMemo(() => {
@@ -1065,8 +1175,53 @@ export function Composer({
             )}
           </div>
 
-          {/* Send / Stop action */}
+          {/* Voice STT + Send / Stop action */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {voiceState === "recording" && (
+              <div className="inline-flex h-8 items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/10 px-2.5 text-[11.5px] font-medium text-red-600 dark:text-red-400">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                <span className="tabular-nums">
+                  {String(Math.floor(voiceSeconds / 60)).padStart(2, "0")}:
+                  {String(voiceSeconds % 60).padStart(2, "0")}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCancelVoice}
+                  title="取消录音"
+                  className="ml-0.5 rounded-full p-0.5 hover:bg-red-500/20"
+                >
+                  <X size={11.5} />
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={!connected || !session || voiceState === "transcribing"}
+              onClick={handleToggleVoice}
+              title={
+                voiceState === "recording"
+                  ? "点击结束并转成文字"
+                  : voiceState === "transcribing"
+                    ? "正在语音转文字..."
+                    : "语音转文字输入（点击开始说话，再点结束）"
+              }
+              className={cn(
+                "flex h-9 w-9 items-center justify-center rounded-full border transition-all active:scale-95 disabled:opacity-40",
+                voiceState === "recording"
+                  ? "border-red-500 bg-red-500 text-white shadow-sm hover:bg-red-600"
+                  : voiceState === "transcribing"
+                    ? "border-violet-500/40 bg-violet-500/12 text-violet-600 dark:text-violet-300"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              {voiceState === "transcribing" ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : voiceState === "recording" ? (
+                <Square size={12.5} fill="currentColor" strokeWidth={0} />
+              ) : (
+                <Mic size={15.5} strokeWidth={1.9} />
+              )}
+            </button>
             {isBusy && (
               <button
                 type="button"

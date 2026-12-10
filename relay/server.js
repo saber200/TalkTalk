@@ -2,6 +2,8 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
@@ -4034,6 +4036,102 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, result.error ? 400 : 200, result);
     } catch (err) {
       sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  // ---- Authenticated Speech-to-Text API (GLM Official ASR -> Cloud Free faster-whisper fallback) ----
+  if (relPath === "/api/stt" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 15 * 1024 * 1024);
+      const rawB64 = String(body.dataBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
+      if (!rawB64) {
+        sendJson(res, 400, { error: "录音内容为空" });
+        return;
+      }
+      const wavBuf = Buffer.from(rawB64, "base64");
+      if (!wavBuf.length || wavBuf.length > 12 * 1024 * 1024) {
+        sendJson(res, 400, { error: "单段录音不能超过 12MB" });
+        return;
+      }
+
+      // Engine 1: Prefer official Zhipu GLM-ASR if user configured a GLM API Key
+      const glmCfg = providersMgr.getProviderRawConfig("glm");
+      if (glmCfg?.apiKey && String(glmCfg.apiKey).trim()) {
+        try {
+          const baseUrl = String(glmCfg.baseUrl || "https://open.bigmodel.cn/api/paas/v4").replace(/\/+$/, "");
+          const form = new FormData();
+          form.append("model", "glm-asr");
+          form.append("stream", "false");
+          form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "voice.wav");
+          const resp = await fetch(`${baseUrl}/audio/transcriptions`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${String(glmCfg.apiKey).trim()}` },
+            body: form,
+            signal: AbortSignal.timeout(25000),
+          });
+          if (resp.ok) {
+            const j = await resp.json();
+            const text = String(j?.text || "").trim();
+            sendJson(res, 200, { text, engine: "glm-asr" });
+            return;
+          }
+        } catch (err) {
+          console.warn("[stt] GLM ASR fallback to local whisper:", err.message);
+        }
+      }
+
+      // Engine 2: Free cloud faster-whisper worker
+      const pyBin = process.env.TALKTALK_STT_PYTHON || "/home/ubuntu/talktalk-relay/stt-venv/bin/python";
+      const workerScript = path.join(__dirname, "stt-worker.py");
+      if (!fs.existsSync(pyBin) || !fs.existsSync(workerScript)) {
+        sendJson(res, 503, { error: "云端免费语音模型正在初始化中（也可在设置中心填智谱 GLM 官方 Key 秒开识别）" });
+        return;
+      }
+      const tmpWav = path.join(os.tmpdir(), `tt-stt-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.wav`);
+      fs.writeFileSync(tmpWav, wavBuf);
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const child = spawn(pyBin, [workerScript, tmpWav], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: { ...process.env, HF_ENDPOINT: process.env.HF_ENDPOINT || "https://hf-mirror.com" },
+          });
+          let out = "";
+          let err = "";
+          const timer = setTimeout(() => {
+            try { child.kill("SIGKILL"); } catch {}
+            reject(new Error("语音识别超时，请缩短单段录音重试"));
+          }, 60000);
+          child.stdout.on("data", (d) => (out += d.toString("utf8")));
+          child.stderr.on("data", (d) => (err += d.toString("utf8")));
+          child.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+          });
+          child.on("close", () => {
+            clearTimeout(timer);
+            const lines = out.trim().split(/\r?\n/).filter(Boolean);
+            const last = lines[lines.length - 1] || "";
+            try {
+              const parsed = JSON.parse(last);
+              if (parsed.ok) resolve(parsed);
+              else reject(new Error(parsed.error || err || "语音识别失败"));
+            } catch {
+              reject(new Error(err.trim().slice(-200) || "语音识别返回异常"));
+            }
+          });
+        });
+        sendJson(res, 200, { text: String(result.text || "").trim(), engine: "faster-whisper" });
+      } finally {
+        try { fs.unlinkSync(tmpWav); } catch {}
+      }
+    } catch (err) {
+      sendJson(res, 500, { error: err.message || "语音转文字失败" });
     }
     return;
   }

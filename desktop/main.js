@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, webContents } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, session, Tray, nativeImage, shell, webContents } from "electron";
 
 const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
@@ -57,6 +57,14 @@ function deriveWebUrl() {
 }
 
 const WEB_URL = deriveWebUrl();
+
+// Allow microphone / Web Audio access on self-hosted HTTP relay origin inside Desktop App
+try {
+  const webOrigin = new URL(WEB_URL).origin;
+  if (webOrigin.startsWith("http://")) {
+    app.commandLine.appendSwitch("unsafely-treat-insecure-origin-as-secure", webOrigin);
+  }
+} catch {}
 
 function loadDesktopConfig() {
   try {
@@ -457,6 +465,17 @@ app.on("second-instance", () => {
 });
 
 app.whenReady().then(() => {
+  // Auto-grant microphone / media permission for TalkTalk Desktop App (Win & Mac)
+  try {
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      if (permission === "media" || permission === "audioCapture" || permission === "notifications") {
+        callback(true);
+        return;
+      }
+      callback(true);
+    });
+  } catch {}
+
   const dockIconPath = fs.existsSync(MAC_DOCK_ICON_PATH) ? MAC_DOCK_ICON_PATH : ICON_PATH;
   if (process.platform === "darwin" && app.dock && fs.existsSync(dockIconPath)) {
     try {

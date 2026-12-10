@@ -327,11 +327,16 @@ export function createModelProvidersManager({ dataDir }) {
     return { text: fullText, thinking: fullThinking };
   }
 
+  function getProviderRawConfig(providerId) {
+    return state[providerId] ? { ...state[providerId] } : null;
+  }
+
   return {
     publicProviders,
     getEnabledModels,
     updateProvider,
     resolveApiModel,
+    getProviderRawConfig,
     testProvider,
     streamOfficialApiChat,
   };
