@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
 import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
+import { createModelProvidersManager } from "./model-providers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -1604,6 +1605,25 @@ const runners = new Map();
 const activeTasks = new Map();
 // Pending media chunk requests: reqId -> { resolve, reject, timer }
 const pendingMediaRequests = new Map();
+const engineStatusByNode = {};
+const activeApiControllers = new Map();
+
+const providersMgr = createModelProvidersManager({ dataDir: DATA_DIR });
+
+function broadcastProvidersAndModels() {
+  broadcastClients({
+    type: "providers_update",
+    providers: providersMgr.publicProviders(),
+    models: providersMgr.getEnabledModels(),
+  });
+}
+
+function broadcastEngineStatus() {
+  broadcastClients({
+    type: "engine_status_update",
+    engineStatusByNode,
+  });
+}
 
 function broadcastReminders(list) {
   broadcastClients({ type: "reminders_update", reminders: list });
@@ -1805,6 +1825,254 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
   const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
   const sessionKey = session.kind === "assistant" ? `${sessionId}::${bot ? bot.id : "assistant"}` : `${sessionId}::workspace`;
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
+  const effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
+  const resolvedApi = providersMgr.resolveApiModel(effectiveModelId);
+
+  // Cloud Official API path (DeepSeek / GLM): runs directly from cloud relay, works even when all local devices are offline!
+  if (resolvedApi) {
+    if (!resolvedApi.enabled || !resolvedApi.apiKey) {
+      const errMsg = appendMessage(sessionId, {
+        id: crypto.randomUUID(),
+        sessionId,
+        roomId: sessionId,
+        role: "system",
+        text: `${resolvedApi.providerName} 尚未启用或未配置官方 API Key，请前往「设置中心 → 模型与引擎」配置。`,
+        createdAt: Date.now(),
+      });
+      broadcastClients({ type: "message_new", message: errMsg });
+      return;
+    }
+
+    const taskId = crypto.randomUUID();
+    const messageId = crypto.randomUUID();
+    let autoCreatedReminder = null;
+    let suggestedReminder = null;
+    let confirmedByReplyReminder = null;
+    let recalledContext = "";
+    let recalledCount = 0;
+
+    if (session.kind === "assistant" && senderLabel === "老板") {
+      if (butler.isConfirmYesText(userText)) {
+        const pendingSug = butler.findLatestPendingSuggestionForSession(sessionId);
+        if (pendingSug) {
+          const res = butler.confirmSuggestion(pendingSug.id);
+          if (res) {
+            confirmedByReplyReminder = res.reminder;
+            const origList = getRoomMessages(sessionId);
+            const origMsg = origList.find((m) => m.id === pendingSug.messageId);
+            if (origMsg?.suggestedReminder) {
+              const updatedSug = {
+                ...origMsg.suggestedReminder,
+                status: "confirmed",
+                reminderId: res.reminder.id,
+              };
+              appendMessage(sessionId, { id: pendingSug.messageId, suggestedReminder: updatedSug });
+              broadcastClients({
+                type: "message_meta_update",
+                sessionId,
+                messageId: pendingSug.messageId,
+                suggestedReminder: updatedSug,
+              });
+            }
+          }
+        }
+      }
+      if (!confirmedByReplyReminder) {
+        const parsedRem = butler.parseNaturalReminder(userText);
+        if (parsedRem) {
+          autoCreatedReminder = butler.createReminder({
+            sessionId,
+            botId: bot ? bot.id : session.botId || "edith",
+            title: parsedRem.title,
+            content: parsedRem.content,
+            sourceText: parsedRem.sourceText,
+            triggerAt: parsedRem.triggerAt,
+            repeat: parsedRem.repeat,
+            wakeAssistant: true,
+            source: "chat",
+          });
+        } else {
+          const detected = butler.detectImplicitReminder(userText);
+          if (detected) {
+            suggestedReminder = butler.savePendingSuggestion(
+              sessionId,
+              bot ? bot.id : session.botId || "edith",
+              messageId,
+              detected
+            );
+          }
+        }
+      }
+      const injected = await butler.buildAutoInjectContext({
+        session,
+        userText,
+        autoCreatedReminder,
+        suggestedReminder,
+        confirmedByReplyReminder,
+      });
+      recalledContext = injected.contextText || "";
+      recalledCount = injected.recalledCount || 0;
+    }
+
+    const botMsg = appendMessage(sessionId, {
+      id: messageId,
+      sessionId,
+      roomId: sessionId,
+      role: "assistant",
+      botId: bot ? bot.id : null,
+      botName: bot ? bot.name : "工作台",
+      botAvatar: bot ? bot.avatar : "💻",
+      invokedAssistant,
+      nodeId: "cloud-api",
+      nodeName: resolvedApi.providerName,
+      model: effectiveModelId,
+      recalledCount: recalledCount > 0 ? recalledCount : undefined,
+      reminderCard: reminderCard || undefined,
+      autoReminder: (autoCreatedReminder || confirmedByReplyReminder)
+        ? {
+            id: (autoCreatedReminder || confirmedByReplyReminder).id,
+            timeLabel: formatShanghaiTime((autoCreatedReminder || confirmedByReplyReminder).triggerAt),
+            content: (autoCreatedReminder || confirmedByReplyReminder).content,
+            repeat: (autoCreatedReminder || confirmedByReplyReminder).repeat,
+            cancelled: false,
+          }
+        : undefined,
+      suggestedReminder: suggestedReminder
+        ? {
+            id: suggestedReminder.id,
+            timeLabel: suggestedReminder.timeLabel,
+            content: suggestedReminder.content,
+            triggerAt: suggestedReminder.triggerAt,
+            repeat: suggestedReminder.repeat,
+            status: "pending_confirm",
+          }
+        : undefined,
+      text: "",
+      statusText: `正在直连 ${resolvedApi.providerName}...`,
+      streaming: true,
+      taskId,
+      createdAt: Date.now(),
+    });
+    broadcastClients({ type: "message_new", message: botMsg });
+
+    const recentHistory = getRoomMessages(sessionId)
+      .filter((m) => m.id !== messageId && !m.streaming && (m.role === "user" || m.role === "assistant") && m.text)
+      .slice(-20);
+    // Exclude the last message if it equals current userText (already passed separately)
+    if (recentHistory.length > 0 && recentHistory[recentHistory.length - 1].role === "user" && recentHistory[recentHistory.length - 1].text === userText) {
+      recentHistory.pop();
+    }
+
+    const systemParts = [];
+    if (bot?.systemPrompt) systemParts.push(bot.systemPrompt);
+    else systemParts.push("你是老板的智能助手，请全程使用简洁清晰的中文回复。");
+    if (recalledContext) systemParts.push(recalledContext);
+
+    const controller = new AbortController();
+    activeApiControllers.set(taskId, controller);
+    const startTs = Date.now();
+    let accText = "";
+    let accThinking = "";
+
+    providersMgr
+      .streamOfficialApiChat({
+        resolved: resolvedApi,
+        systemPrompt: systemParts.join("\n\n"),
+        historyMessages: recentHistory,
+        userText,
+        signal: controller.signal,
+        onThinking: (delta) => {
+          accThinking += delta;
+          broadcastClients({
+            type: "message_thinking",
+            sessionId,
+            roomId: sessionId,
+            messageId,
+            taskId,
+            delta,
+            thinking: accThinking,
+          });
+        },
+        onChunk: (delta) => {
+          accText += delta;
+          broadcastClients({
+            type: "message_chunk",
+            sessionId,
+            roomId: sessionId,
+            messageId,
+            taskId,
+            delta,
+            text: accText,
+          });
+        },
+      })
+      .then(({ text, thinking }) => {
+        activeApiControllers.delete(taskId);
+        const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+        const finalText = text || accText || "（模型未返回内容）";
+        appendMessage(sessionId, {
+          id: messageId,
+          text: finalText,
+          thinking: thinking || accThinking || undefined,
+          streaming: false,
+          statusText: "",
+          durationSec,
+          error: false,
+        });
+        session.updatedAt = Date.now();
+        scheduleSaveSessions();
+        broadcastSessions();
+        broadcastClients({
+          type: "message_done",
+          sessionId,
+          roomId: sessionId,
+          messageId,
+          taskId,
+          text: finalText,
+          thinking: thinking || accThinking || undefined,
+          durationSec,
+          error: false,
+        });
+        if (session.kind === "assistant" && senderLabel === "老板" && userText) {
+          butler
+            .maybeSilentRetain({ session, messageId, userText, replyText: finalText })
+            .then((autoMemory) => {
+              if (!autoMemory) return;
+              appendMessage(sessionId, { id: messageId, autoMemory });
+              broadcastClients({ type: "message_meta_update", sessionId, messageId, autoMemory });
+            })
+            .catch(() => {});
+        }
+      })
+      .catch((err) => {
+        activeApiControllers.delete(taskId);
+        const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+        const isAbort = err?.name === "AbortError";
+        const finalText = isAbort ? (accText || "（已停止生成）") : `⚠️ ${err.message || "官方 API 调用失败"}`;
+        appendMessage(sessionId, {
+          id: messageId,
+          text: finalText,
+          thinking: accThinking || undefined,
+          streaming: false,
+          statusText: isAbort ? "" : "执行失败",
+          durationSec,
+          error: !isAbort,
+        });
+        broadcastClients({
+          type: "message_done",
+          sessionId,
+          roomId: sessionId,
+          messageId,
+          taskId,
+          text: finalText,
+          thinking: accThinking || undefined,
+          durationSec,
+          error: !isAbort,
+        });
+      });
+
+    return { taskId, messageId };
+  }
 
   if (!runner) {
     const lockedDev = lockedNodeId ? devices.find((d) => d.nodeId === lockedNodeId) : null;
@@ -2056,6 +2324,32 @@ function handleRunnerEvent(runner, msg) {
 
   if (msg.type === "sync_projects" && Array.isArray(msg.projects)) {
     mergeScannedProjects(runner.nodeId, msg.projects);
+    return;
+  }
+
+  if (msg.type === "cli_engine_status" && msg.engineId) {
+    if (!engineStatusByNode[runner.nodeId]) engineStatusByNode[runner.nodeId] = {};
+    engineStatusByNode[runner.nodeId][msg.engineId] = {
+      engineId: msg.engineId,
+      installed: Boolean(msg.installed),
+      version: String(msg.version || ""),
+      binPath: String(msg.binPath || ""),
+      platform: runner.platform,
+      nodeName: runner.nodeName,
+      updating: Boolean(msg.updating),
+      lastOutput: String(msg.lastOutput || ""),
+      updatedAt: Date.now(),
+    };
+    broadcastEngineStatus();
+    return;
+  }
+
+  if (msg.type === "cli_engine_action_result") {
+    broadcastClients({
+      type: "toast",
+      level: msg.ok ? "success" : "error",
+      text: msg.message || (msg.ok ? "引擎操作完成" : "引擎操作失败"),
+    });
     return;
   }
 
@@ -3008,10 +3302,85 @@ function handleClientEvent(ws, user, msg) {
   }
 
   if (msg.type === "cancel_task") {
+    const apiCtrl = activeApiControllers.get(msg.taskId);
+    if (apiCtrl) {
+      apiCtrl.abort();
+      activeApiControllers.delete(msg.taskId);
+      return;
+    }
     const task = activeTasks.get(msg.taskId);
     if (!task) return;
     const runner = runners.get(task.nodeId);
     if (runner) safeSend(runner.ws, { type: "cancel_task", taskId: task.taskId });
+    return;
+  }
+
+  if (msg.type === "update_model_provider" && msg.providerId) {
+    const res = providersMgr.updateProvider(String(msg.providerId), {
+      enabled: msg.enabled,
+      apiKey: msg.apiKey,
+      baseUrl: msg.baseUrl,
+    });
+    if (!res.ok) {
+      safeSend(ws, { type: "toast", level: "error", text: res.error || "保存失败" });
+      return;
+    }
+    broadcastProvidersAndModels();
+    safeSend(ws, { type: "toast", level: "success", text: "模型渠道配置已安全保存" });
+    return;
+  }
+
+  if (msg.type === "test_model_provider" && msg.providerId) {
+    const pid = String(msg.providerId);
+    providersMgr.testProvider(pid).then((res) => {
+      safeSend(ws, {
+        type: "provider_test_result",
+        providerId: pid,
+        ok: res.ok,
+        latencyMs: res.latencyMs || null,
+        error: res.error || "",
+      });
+      safeSend(ws, {
+        type: "toast",
+        level: res.ok ? "success" : "error",
+        text: res.ok
+          ? `连接成功（${res.model} · ${res.latencyMs}ms）`
+          : `连接测试失败：${res.error}`,
+      });
+    });
+    return;
+  }
+
+  if (msg.type === "check_cli_engine") {
+    const targetNodeId = String(msg.nodeId || "").trim();
+    const engineId = String(msg.engineId || "antigravity");
+    if (targetNodeId && runners.has(targetNodeId)) {
+      safeSend(runners.get(targetNodeId).ws, { type: "check_cli_engine", engineId });
+    } else {
+      for (const r of runners.values()) {
+        safeSend(r.ws, { type: "check_cli_engine", engineId });
+      }
+    }
+    return;
+  }
+
+  if (msg.type === "update_cli_engine") {
+    const targetNodeId = String(msg.nodeId || "").trim();
+    const engineId = String(msg.engineId || "antigravity");
+    const targetRunner = targetNodeId ? runners.get(targetNodeId) : pickRunner(null);
+    if (!targetRunner) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法静默更新引擎" });
+      return;
+    }
+    if (!engineStatusByNode[targetRunner.nodeId]) engineStatusByNode[targetRunner.nodeId] = {};
+    engineStatusByNode[targetRunner.nodeId][engineId] = {
+      ...(engineStatusByNode[targetRunner.nodeId][engineId] || { engineId }),
+      updating: true,
+      lastOutput: "正在后台静默检查并更新官方 Antigravity CLI...",
+      updatedAt: Date.now(),
+    };
+    broadcastEngineStatus();
+    safeSend(targetRunner.ws, { type: "update_cli_engine", engineId });
     return;
   }
 
@@ -4226,7 +4595,9 @@ server.on("upgrade", (req, socket, head) => {
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
         accountsByNode,
-        models: MODELS,
+        models: providersMgr.getEnabledModels(),
+        providers: providersMgr.publicProviders(),
+        engineStatusByNode,
         nodes: publicNodes(),
         devices: publicDevices(),
         pendingPairings: publicPendingPairings(),
@@ -4419,7 +4790,9 @@ io.on("connection", (rawSocket) => {
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
       accountsByNode,
-      models: MODELS,
+      models: providersMgr.getEnabledModels(),
+      providers: providersMgr.publicProviders(),
+      engineStatusByNode,
       nodes: publicNodes(),
       devices: publicDevices(),
       pendingPairings: publicPendingPairings(),

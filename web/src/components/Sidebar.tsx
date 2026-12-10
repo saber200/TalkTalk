@@ -23,6 +23,7 @@ import {
   Plus,
   History,
   RefreshCw,
+  Settings,
   Sparkles,
   Sun,
   Trash2,
@@ -94,6 +95,7 @@ interface SidebarProps {
   enabledPluginCount: number;
   totalPluginCount: number;
   onOpenDevices: () => void;
+  onOpenSettings: () => void;
   onLogout: () => void;
 }
 
@@ -140,6 +142,7 @@ export function Sidebar({
   enabledPluginCount,
   totalPluginCount,
   onOpenDevices,
+  onOpenSettings,
   onLogout,
 }: SidebarProps) {
   const [resizing, setResizing] = useState(false);
@@ -1046,6 +1049,14 @@ export function Sidebar({
             </div>
 
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                title="打开设置中心（模型与引擎）"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Settings size={14} strokeWidth={1.75} />
+              </button>
               <button
                 type="button"
                 onClick={onToggleTheme}

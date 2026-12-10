@@ -29,6 +29,7 @@ import type { LinkContextInfo } from "@/components/MarkdownContent";
 import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
 import { PluginsDialog } from "@/components/PluginsDialog";
+import { SettingsDialog } from "@/components/SettingsDialog";
 import {
   RightWorkspacePanel,
   type RightPanelMode,
@@ -41,10 +42,12 @@ import type {
   BotInfo,
   ChatAttachment,
   ChatMessage,
+  CliEngineStatus,
   CloudSkillInfo,
   DeviceInfo,
   MainViewMode,
   ModelInfo,
+  ModelProviderInfo,
   NodeAccountsState,
   PendingPairing,
   PluginComposerTool,
@@ -89,6 +92,14 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [providers, setProviders] = useState<ModelProviderInfo[]>([]);
+  const [engineStatusByNode, setEngineStatusByNode] = useState<
+    Record<string, Record<string, CliEngineStatus>>
+  >({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [providerTestResults, setProviderTestResults] = useState<
+    Record<string, { ok: boolean; latencyMs?: number | null; error?: string; testing?: boolean }>
+  >({});
   const appliedPluginCssVarsRef = useRef<string[]>([]);
   const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -604,6 +615,8 @@ export default function App() {
           setReminders(Array.isArray(msg.reminders) ? msg.reminders : []);
           setAccountsByNode(msg.accountsByNode || {});
           setModels(msg.models || []);
+          setProviders(Array.isArray(msg.providers) ? msg.providers : []);
+          setEngineStatusByNode(msg.engineStatusByNode || {});
           setNodes(msg.nodes || []);
           setDevices(msg.devices || []);
           setPendingPairings(msg.pendingPairings || []);
@@ -623,6 +636,30 @@ export default function App() {
 
         if (msg.type === "reminders_update") {
           setReminders(Array.isArray(msg.reminders) ? msg.reminders : []);
+          return;
+        }
+
+        if (msg.type === "providers_update") {
+          if (Array.isArray(msg.providers)) setProviders(msg.providers);
+          if (Array.isArray(msg.models)) setModels(msg.models);
+          return;
+        }
+
+        if (msg.type === "engine_status_update") {
+          setEngineStatusByNode(msg.engineStatusByNode || {});
+          return;
+        }
+
+        if (msg.type === "provider_test_result" && msg.providerId) {
+          setProviderTestResults((prev) => ({
+            ...prev,
+            [String(msg.providerId)]: {
+              ok: Boolean(msg.ok),
+              latencyMs: msg.latencyMs ?? null,
+              error: msg.error || "",
+              testing: false,
+            },
+          }));
           return;
         }
 
@@ -1371,6 +1408,11 @@ export default function App() {
         enabledPluginCount={enabledPluginCount}
         totalPluginCount={plugins.length}
         onOpenDevices={() => setDevicesOpen(true)}
+        onOpenSettings={() => {
+          setSettingsOpen(true);
+          setSidebarOpen(false);
+          if (connected) sendWs({ type: "check_cli_engine", engineId: "antigravity" });
+        }}
         onLogout={handleLogout}
       />
 
@@ -1999,6 +2041,36 @@ export default function App() {
           )}
         </div>
       )}
+
+      {/* Unified Settings Center Dialog */}
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        providers={providers}
+        engineStatusByNode={engineStatusByNode}
+        nodes={nodes}
+        testResults={providerTestResults}
+        onUpdateProvider={(payload) => sendWs({ type: "update_model_provider", ...payload })}
+        onTestProvider={(providerId) => {
+          setProviderTestResults((prev) => ({
+            ...prev,
+            [providerId]: { ok: false, testing: true },
+          }));
+          sendWs({ type: "test_model_provider", providerId });
+        }}
+        onCheckCliEngine={(nodeId) =>
+          sendWs({ type: "check_cli_engine", nodeId, engineId: "antigravity" })
+        }
+        onUpdateCliEngine={(nodeId) =>
+          sendWs({ type: "update_cli_engine", nodeId, engineId: "antigravity" })
+        }
+        onOpenDevices={() => {
+          setDevicesOpen(true);
+          if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });
+        }}
+      />
 
       {/* Session Handoff to Assistant Dialog */}
       <HandoffDialog

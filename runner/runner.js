@@ -1879,6 +1879,76 @@ async function connectRelay() {
     }
   };
 
+function reportAntigravityEngineStatus(updating = false, lastOutput = "") {
+  const proc = spawn(AGY_BIN, ["--version"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false,
+  });
+  let out = "";
+  let err = "";
+  proc.stdout.on("data", (d) => (out += d.toString("utf8")));
+  proc.stderr.on("data", (d) => (err += d.toString("utf8")));
+  proc.on("error", () => {
+    sendJson({
+      type: "cli_engine_status",
+      engineId: "antigravity",
+      installed: false,
+      version: "",
+      binPath: AGY_BIN,
+      updating,
+      lastOutput: lastOutput || "未检测到官方 agy CLI",
+    });
+  });
+  proc.on("close", (code) => {
+    const ver = (out || err || "").trim().split(/\r?\n/)[0] || "";
+    sendJson({
+      type: "cli_engine_status",
+      engineId: "antigravity",
+      installed: code === 0,
+      version: code === 0 ? ver : "",
+      binPath: AGY_BIN,
+      updating,
+      lastOutput: lastOutput || ver,
+    });
+  });
+}
+
+function runSilentAntigravityUpdate() {
+  reportAntigravityEngineStatus(true, "正在后台静默检查官方 Antigravity CLI 更新...");
+  const child = spawn(AGY_BIN, ["update"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false,
+  });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d) => (out += d.toString("utf8")));
+  child.stderr.on("data", (d) => (err += d.toString("utf8")));
+  child.on("error", (e) => {
+    reportAntigravityEngineStatus(false, `静默更新失败：${e.message}`);
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: "antigravity",
+      ok: false,
+      message: `${NODE_NAME} 静默更新失败：${e.message}`,
+    });
+  });
+  child.on("close", (code) => {
+    const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+    const ok = code === 0;
+    reportAntigravityEngineStatus(false, summary || (ok ? "已是最新版本" : `退出码 ${code}`));
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: "antigravity",
+      ok,
+      message: ok
+        ? `${NODE_NAME} 官方 Antigravity CLI 检查/更新完成${summary ? `（${summary}）` : ""}`
+        : `${NODE_NAME} 官方 Antigravity CLI 更新未完成：${summary || `退出码 ${code}`}`,
+    });
+  });
+}
+
   currentWs.on("connect", () => {
     reconnectDelay = 1500;
     lastHeardAt = Date.now();
@@ -1887,6 +1957,7 @@ async function connectRelay() {
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
+    reportAntigravityEngineStatus(false);
 
     clearTimers();
     watchdogTimer = setInterval(() => {
@@ -1970,6 +2041,16 @@ async function connectRelay() {
 
     if (msg.type === "file_action") {
       handleFileAction(msg);
+      return;
+    }
+
+    if (msg.type === "check_cli_engine") {
+      reportAntigravityEngineStatus(false);
+      return;
+    }
+
+    if (msg.type === "update_cli_engine") {
+      runSilentAntigravityUpdate();
       return;
     }
 

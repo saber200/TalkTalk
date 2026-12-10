@@ -123,6 +123,34 @@ export interface SessionInfo {
 export interface ModelInfo {
   id: string;
   label: string;
+  provider?: string;
+}
+
+export interface ModelProviderInfo {
+  id: "antigravity" | "deepseek" | "glm" | string;
+  name: string;
+  kind: "cli" | "api";
+  enabled: boolean;
+  complianceNote?: string;
+  description?: string;
+  docsUrl?: string;
+  hasKey: boolean;
+  keyPreview: string;
+  baseUrl: string;
+  updatedAt?: number | null;
+  models: ModelInfo[];
+}
+
+export interface CliEngineStatus {
+  engineId: string;
+  installed: boolean;
+  version: string;
+  binPath: string;
+  platform?: string;
+  nodeName?: string;
+  updating?: boolean;
+  lastOutput?: string;
+  updatedAt?: number;
 }
 
 export interface RunnerNode {
