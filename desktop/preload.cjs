@@ -1,0 +1,14 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("talktalkDesktop", {
+  isDesktop: true,
+  onBrowserCommand: (handler) => {
+    const listener = (_event, payload) => handler(payload);
+    ipcRenderer.on("browser-cmd", listener);
+    return () => ipcRenderer.removeListener("browser-cmd", listener);
+  },
+  sendBrowserResult: (payload) => {
+    ipcRenderer.send("browser-cmd-result", payload);
+  },
+  captureWebview: (webContentsId) => ipcRenderer.invoke("browser-capture-webview", webContentsId),
+});

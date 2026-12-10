@@ -2,6 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
 import {
   Archive,
+  AtSign,
+  Blocks,
+  Copy,
+  ExternalLink,
+  Eye,
+  FolderOpen,
+  Globe,
   Menu,
   Network,
   PanelLeftOpen,
@@ -15,8 +22,16 @@ import { AuthScreen } from "@/components/AuthScreen";
 import { AvatarOrb, getAmbientHalo } from "@/components/AvatarOrb";
 import { Composer } from "@/components/Composer";
 import { DevicesDialog } from "@/components/DevicesDialog";
+import type { DocViewerTarget } from "@/components/DocViewerDialog";
+import type { LinkContextInfo } from "@/components/MarkdownContent";
 import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
+import { PluginsDialog } from "@/components/PluginsDialog";
+import {
+  RightWorkspacePanel,
+  type RightPanelMode,
+  type RightWorkspacePanelHandle,
+} from "@/components/RightWorkspacePanel";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
 import { apiUrl, cleanNodeName, cn } from "@/lib/utils";
@@ -30,7 +45,12 @@ import type {
   ModelInfo,
   NodeAccountsState,
   PendingPairing,
+  PluginComposerTool,
+  PluginHeaderAction,
+  PluginInfo,
+  PluginRightPanelTab,
   ProjectInfo,
+  QueuedMessageItem,
   RunnerNode,
   SessionInfo,
   SidebarTab,
@@ -48,6 +68,7 @@ const MODEL_KEY = "talktalk_model_v1";
 const THEME_KEY = "talktalk_theme_v1";
 const SIDEBAR_COLLAPSED_KEY = "talktalk_sidebar_collapsed_v1";
 const SIDEBAR_WIDTH_KEY = "talktalk_sidebar_width_v1";
+const RIGHT_PANEL_WIDTH_KEY = "talktalk_right_panel_width_v1";
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -62,6 +83,9 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [projectsByNode, setProjectsByNode] = useState<Record<string, ProjectInfo[]>>({});
   const [cloudSkills, setCloudSkills] = useState<CloudSkillInfo[]>([]);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const appliedPluginCssVarsRef = useRef<string[]>([]);
   const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<RunnerNode[]>([]);
@@ -102,8 +126,27 @@ export default function App() {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [mainView, setMainView] = useState<MainViewMode>("chat");
   const [edithHeroCompact, setEdithHeroCompact] = useState(false);
+
+  // Right split workspace panel (Doc Preview + Embedded Browser)
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>("doc");
+  const [rightPanelWidth, setRightPanelWidth] = useState(() => {
+    const saved = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
+    return Number.isFinite(saved) && saved >= 340 && saved <= 920 ? saved : 520;
+  });
+  const [rightDocTarget, setRightDocTarget] = useState<DocViewerTarget | null>(null);
+  const [rightBrowserUrl, setRightBrowserUrl] = useState("");
+  const rightPanelRef = useRef<RightWorkspacePanelHandle | null>(null);
+  const [linkContextMenu, setLinkContextMenu] = useState<{
+    x: number;
+    y: number;
+    info: LinkContextInfo;
+    nodeId: string;
+  } | null>(null);
+
   const [inputText, setInputText] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageItem[]>>({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Dialog states (replacing native prompt / confirm)
@@ -216,6 +259,112 @@ export default function App() {
     () => sessions.find((s) => s.id === activeSessionId) || null,
     [sessions, activeSessionId]
   );
+
+  // Active plugins for the current session (enabled + matching scope)
+  const activePlugins = useMemo(() => {
+    return plugins.filter((p) => {
+      if (!p.enabled) return false;
+      const scopes = Array.isArray(p.scopes) && p.scopes.length > 0 ? p.scopes : ["all"];
+      if (scopes.includes("all")) return true;
+      if (!activeSession) return false;
+      if (activeSession.kind === "workspace") return scopes.includes("workspace");
+      if (activeSession.kind === "assistant" && activeSession.botId) {
+        return scopes.includes(`assistant:${activeSession.botId}`);
+      }
+      return false;
+    });
+  }, [plugins, activeSession]);
+
+  // Filter cloud skills by active plugin packages (unowned skills stay visible)
+  const filteredCloudSkills = useMemo(() => {
+    if (!plugins.length) return cloudSkills;
+    const activeIds = new Set(activePlugins.map((p) => p.id));
+    return cloudSkills.filter((skill) => {
+      const owners = plugins.filter((p) =>
+        (p.capabilities?.skills || []).some(
+          (s) =>
+            s.toLowerCase() === skill.id.toLowerCase() ||
+            s.toLowerCase() === skill.name.toLowerCase()
+        )
+      );
+      if (owners.length === 0) return true;
+      return owners.some((p) => activeIds.has(p.id));
+    });
+  }, [cloudSkills, plugins, activePlugins]);
+
+  const activePluginHeaderActions = useMemo<PluginHeaderAction[]>(() => {
+    const out: PluginHeaderAction[] = [];
+    for (const p of activePlugins) {
+      for (const act of p.ui?.headerActions || []) {
+        out.push(act);
+      }
+    }
+    return out;
+  }, [activePlugins]);
+
+  const activePluginComposerTools = useMemo<PluginComposerTool[]>(() => {
+    const out: PluginComposerTool[] = [];
+    for (const p of activePlugins) {
+      for (const tool of p.ui?.composerTools || []) {
+        out.push(tool);
+      }
+    }
+    return out;
+  }, [activePlugins]);
+
+  const activePluginRightPanelTabs = useMemo<PluginRightPanelTab[]>(() => {
+    const out: PluginRightPanelTab[] = [];
+    for (const p of activePlugins) {
+      for (const tab of p.ui?.rightPanelTabs || []) {
+        out.push(tab);
+      }
+    }
+    return out;
+  }, [activePlugins]);
+
+  const enabledPluginCount = useMemo(
+    () => plugins.filter((p) => p.enabled).length,
+    [plugins]
+  );
+
+  // Plugin Slot 1 (theme.tokens): apply safe CSS variable overrides and clean up on disable
+  useEffect(() => {
+    const root = document.documentElement;
+    for (const key of appliedPluginCssVarsRef.current) {
+      root.style.removeProperty(key);
+    }
+    const nextKeys: string[] = [];
+    for (const p of activePlugins) {
+      const tokens = theme === "dark" ? p.ui?.themeTokens?.dark : p.ui?.themeTokens?.light;
+      if (!tokens || typeof tokens !== "object") continue;
+      for (const [k, v] of Object.entries(tokens)) {
+        if (k.startsWith("--") && typeof v === "string" && v.trim()) {
+          root.style.setProperty(k, v.trim());
+          nextKeys.push(k);
+        }
+      }
+    }
+    appliedPluginCssVarsRef.current = nextKeys;
+    return () => {
+      for (const key of nextKeys) {
+        root.style.removeProperty(key);
+      }
+    };
+  }, [activePlugins, theme]);
+
+  // Plugin Slot 4 (rightPanel.tabs): safe postMessage bridge for sandboxed plugin iframes
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      const data = e.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "talktalk_plugin_insert_prompt" && typeof data.text === "string" && data.text.trim()) {
+        setInputText((prev) => (prev.trim() ? `${prev}\n${data.text.trim()}` : data.text.trim()));
+        pushToast("已从插件面板填入输入框", "info");
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [pushToast]);
 
   const assistantSessions = useMemo(() => {
     if (!activeSession || activeSession.kind !== "assistant" || !activeSession.botId) return [];
@@ -385,6 +534,7 @@ export default function App() {
           setSessions(msg.sessions || []);
           setProjectsByNode(msg.projects || {});
           setCloudSkills(Array.isArray(msg.cloudSkills) ? msg.cloudSkills : []);
+          setPlugins(Array.isArray(msg.plugins) ? msg.plugins : []);
           setAccountsByNode(msg.accountsByNode || {});
           setModels(msg.models || []);
           setNodes(msg.nodes || []);
@@ -396,6 +546,11 @@ export default function App() {
 
         if (msg.type === "projects_update") {
           setProjectsByNode(msg.projects || {});
+          return;
+        }
+
+        if (msg.type === "plugins_update") {
+          setPlugins(Array.isArray(msg.plugins) ? msg.plugins : []);
           return;
         }
 
@@ -521,6 +676,19 @@ export default function App() {
           return;
         }
 
+        if (msg.type === "message_remove") {
+          const sid = msg.sessionId || msg.roomId || "";
+          setHistory((prev) => {
+            const list = prev[sid];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [sid]: list.filter((m) => m.id !== msg.messageId),
+            };
+          });
+          return;
+        }
+
         if (msg.type === "message_done") {
           const sid = msg.sessionId || msg.roomId || "";
           setHistory((prev) => {
@@ -620,6 +788,16 @@ export default function App() {
     }
   };
 
+  const effectiveDeviceId = useMemo(() => {
+    if (selectedNodeId && deviceGroups.some((d) => d.nodeId === selectedNodeId)) {
+      return selectedNodeId;
+    }
+    if (activeSession?.nodeId && deviceGroups.some((d) => d.nodeId === activeSession.nodeId)) {
+      return activeSession.nodeId;
+    }
+    return deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || "";
+  }, [selectedNodeId, activeSession?.nodeId, deviceGroups]);
+
   const handleSelectAssistant = (botId: string, nodeId: string | null) => {
     setActiveAssistantId(botId);
     localStorage.setItem(BOT_KEY, botId);
@@ -641,23 +819,260 @@ export default function App() {
     }
   };
 
+  const handleSwitchDevice = (nodeId: string) => {
+    setSelectedNodeId(nodeId);
+    localStorage.setItem(NODE_KEY, nodeId);
+    if (!nodeId) return;
+
+    const devInfo = deviceGroups.find((d) => d.nodeId === nodeId);
+    if (devInfo) {
+      pushToast(`已切换至「${devInfo.name}」`, "info");
+    }
+
+    // Seamlessly switch the active chat view to match the newly selected device
+    if (sidebarTab === "assistants" || activeSession?.kind === "assistant") {
+      const targetBotId = activeSession?.botId || activeAssistantId || bots[0]?.id;
+      if (targetBotId) {
+        handleSelectAssistant(targetBotId, nodeId);
+      }
+      return;
+    }
+
+    const fallbackNodeId = deviceGroups[0]?.nodeId || null;
+    const targetWs = workspaceSessions.find((s) => (s.nodeId || fallbackNodeId) === nodeId);
+    if (targetWs) {
+      selectSession(targetWs, true);
+    }
+  };
+
+  const dispatchChatMessage = useCallback(
+    (
+      session: SessionInfo,
+      text: string,
+      attachments: ChatAttachment[],
+      interrupt = false
+    ) => {
+      if (!connected) return;
+      const payload: Record<string, unknown> = {
+        type: "send_message",
+        sessionId: session.id,
+        nodeId: effectiveDeviceId || selectedNodeId || null,
+        model: selectedModel,
+        text,
+        attachments,
+        interrupt,
+      };
+      if (session.kind === "workspace") {
+        payload.invokeBotId = session.invokeBotId || null;
+      }
+      sendWs(payload);
+    },
+    [connected, effectiveDeviceId, selectedNodeId, selectedModel, sendWs]
+  );
+
+  const activeQueuedMessages = useMemo(
+    () => (activeSession ? queuedBySession[activeSession.id] || [] : []),
+    [queuedBySession, activeSession]
+  );
+
+  // Auto-drain workspace queued messages once the current task finishes
+  useEffect(() => {
+    if (!activeSession || activeSession.kind !== "workspace" || !connected) return;
+    if (activeTaskId) return;
+    const queue = queuedBySession[activeSession.id];
+    if (!queue || queue.length === 0) return;
+
+    const [nextItem, ...rest] = queue;
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [activeSession.id]: rest,
+    }));
+    dispatchChatMessage(activeSession, nextItem.text, nextItem.attachments, false);
+  }, [activeSession, activeTaskId, connected, queuedBySession, dispatchChatMessage]);
+
   const handleSend = () => {
     const text = inputText.trim();
     if ((!text && pendingAttachments.length === 0) || !activeSession || !connected) return;
-    const payload: Record<string, unknown> = {
-      type: "send_message",
-      sessionId: activeSession.id,
-      nodeId: selectedNodeId || null,
-      model: selectedModel,
-      text,
-      attachments: pendingAttachments,
-    };
-    if (activeSession.kind === "workspace") {
-      payload.invokeBotId = activeSession.invokeBotId || null;
+
+    // Workspace mode: queue when busy (user can click "Send Now" on queued item to interrupt)
+    if (activeSession.kind === "workspace" && activeTaskId) {
+      const item: QueuedMessageItem = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        text,
+        attachments: pendingAttachments,
+        createdAt: Date.now(),
+      };
+      setQueuedBySession((prev) => ({
+        ...prev,
+        [activeSession.id]: [...(prev[activeSession.id] || []), item],
+      }));
+      setInputText("");
+      setPendingAttachments([]);
+      return;
     }
-    sendWs(payload);
+
+    // Assistant mode: seamless interrupt (personal agent feel); idle workspace: send directly
+    const shouldInterrupt = activeSession.kind === "assistant" && Boolean(activeTaskId);
+    dispatchChatMessage(activeSession, text, pendingAttachments, shouldInterrupt);
     setInputText("");
     setPendingAttachments([]);
+  };
+
+  const handleSendQueuedNow = (queuedId: string) => {
+    if (!activeSession || !connected) return;
+    const list = queuedBySession[activeSession.id] || [];
+    const target = list.find((q) => q.id === queuedId);
+    if (!target) return;
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [activeSession.id]: (prev[activeSession.id] || []).filter((q) => q.id !== queuedId),
+    }));
+    dispatchChatMessage(activeSession, target.text, target.attachments, true);
+  };
+
+  const handleRemoveQueued = (queuedId: string) => {
+    if (!activeSession) return;
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [activeSession.id]: (prev[activeSession.id] || []).filter((q) => q.id !== queuedId),
+    }));
+  };
+
+  // Listen for desktop browser control bridge commands (127.0.0.1:3108 -> IPC -> RightWorkspacePanel)
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        onBrowserCommand?: (
+          handler: (payload: { reqId: string; action: string; params?: Record<string, unknown> }) => void
+        ) => () => void;
+        sendBrowserResult?: (payload: Record<string, unknown>) => void;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.onBrowserCommand || !desktopApi?.sendBrowserResult) return;
+
+    const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, action, params }) => {
+      try {
+        setMainView("chat");
+        setRightPanelMode("browser");
+        setRightPanelOpen(true);
+        // Wait briefly for RightWorkspacePanel ref to mount if it was closed
+        const deadline = Date.now() + 3000;
+        while (!rightPanelRef.current && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        if (!rightPanelRef.current) {
+          desktopApi.sendBrowserResult?.({ reqId, ok: false, error: "右侧浏览器面板未挂载" });
+          return;
+        }
+        const result = await rightPanelRef.current.executeBrowserCommand(action, params || {});
+        desktopApi.sendBrowserResult?.({ reqId, ...result });
+      } catch (err) {
+        desktopApi.sendBrowserResult?.({
+          reqId,
+          ok: false,
+          error: err instanceof Error ? err.message : "执行浏览器指令失败",
+        });
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Close link context menu on outside click / Escape
+  useEffect(() => {
+    if (!linkContextMenu) return;
+    const close = () => setLinkContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLinkContextMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [linkContextMenu]);
+
+  const cleanFilePathForDisplay = (rawHref: string) => {
+    let p = String(rawHref || "").replace(/#.*$/, "");
+    if (/^file:\/\//i.test(p)) {
+      try {
+        p = decodeURIComponent(p.replace(/^file:\/\//i, ""));
+      } catch {
+        p = p.replace(/^file:\/\//i, "");
+      }
+      if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+    }
+    return p;
+  };
+
+  const handleOpenLocalDocPanel = (target: DocViewerTarget) => {
+    setRightDocTarget({
+      ...target,
+      nodeId: target.nodeId || effectiveDeviceId || "",
+    });
+    setRightPanelMode("doc");
+    setRightPanelOpen(true);
+  };
+
+  const handleOpenWebInSideBrowser = (url: string) => {
+    setRightBrowserUrl(url);
+    setRightPanelMode("browser");
+    setRightPanelOpen(true);
+  };
+
+  const handleOpenExternalUrl = (url: string) => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  const handleDeviceFileAction = async (
+    action: "reveal" | "open",
+    filePath: string,
+    nodeId?: string
+  ) => {
+    const targetNodeId = nodeId || effectiveDeviceId || "";
+    try {
+      const res = await fetch(apiUrl("/api/file/action"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ nodeId: targetNodeId, action, path: filePath }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `操作失败 (HTTP ${res.status})`);
+      }
+      pushToast(data.message || (action === "reveal" ? "已在访达 / 资源管理器中显示" : "已打开"), "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "文件操作失败", "error");
+    }
+  };
+
+  const handleQuoteToInput = (rawPath: string) => {
+    const clean = cleanFilePathForDisplay(rawPath);
+    setInputText((prev) => {
+      const trimmed = prev.trim();
+      return trimmed ? `${trimmed} \`${clean}\` ` : `\`${clean}\` `;
+    });
+    pushToast("已引用文件路径到输入框", "info");
+  };
+
+  const handleLinkContextMenu = (
+    e: React.MouseEvent,
+    info: LinkContextInfo,
+    nodeId: string
+  ) => {
+    const menuW = 224;
+    const menuH = info.kind === "file" ? 236 : 136;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+    setLinkContextMenu({
+      x: Math.max(12, x),
+      y: Math.max(12, y),
+      info,
+      nodeId: nodeId || effectiveDeviceId || "",
+    });
   };
 
   const handleSetInvokeBot = (botId: string | null) => {
@@ -766,6 +1181,8 @@ export default function App() {
         sessions={sessions}
         projectsByNode={projectsByNode}
         deviceGroups={deviceGroups}
+        activeDeviceId={effectiveDeviceId}
+        onSelectDevice={handleSwitchDevice}
         activeSessionId={activeSessionId}
         activeSession={activeSession}
         nodes={nodes}
@@ -828,50 +1245,74 @@ export default function App() {
         onDeleteSession={(s) => setDeleteTarget(s)}
         mainView={mainView}
         onOpenMemoryNetwork={() => setMainView("memory")}
+        onOpenPlugins={() => setPluginsOpen(true)}
+        enabledPluginCount={enabledPluginCount}
+        totalPluginCount={plugins.length}
         onOpenDevices={() => setDevicesOpen(true)}
         onLogout={handleLogout}
       />
 
       {/* Main Workspace Canvas */}
       {mainView === "memory" ? (
-        <MemoryNetworkView
-          token={token}
-          theme={theme}
-          desktopSidebarCollapsed={desktopSidebarCollapsed}
-          onExpandDesktopSidebar={() => setDesktopSidebarCollapsed(false)}
-          onOpenMobileSidebar={() => setSidebarOpen(true)}
-          onBackToChat={() => setMainView("chat")}
-          onToast={pushToast}
-        />
+        <div key="view-memory" className="flex min-w-0 flex-1 animate-view-in">
+          <MemoryNetworkView
+            token={token}
+            theme={theme}
+            desktopSidebarCollapsed={desktopSidebarCollapsed}
+            onExpandDesktopSidebar={() => setDesktopSidebarCollapsed(false)}
+            onOpenMobileSidebar={() => setSidebarOpen(true)}
+            onBackToChat={() => setMainView("chat")}
+            onToast={pushToast}
+          />
+        </div>
       ) : (
-      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <main key="view-chat" className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] animate-view-in">
         {/* Meta Muse Atmospheric Ambient Halo */}
         <div
-          className="pointer-events-none absolute inset-x-0 top-0 h-[340px] transition-all duration-700"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[340px] transition-all duration-700 ease-out"
           style={{ background: getAmbientHalo(haloBotId) }}
         />
 
-        {/* Top-Center Floating Muse Hero Avatar for Edith */}
+        {/* Top-Center Floating Muse Hero Avatar for Edith — GPU Spring Scale */}
         {haloBotId === "edith" && (
           <div className="pointer-events-none absolute top-2 left-1/2 z-30 -translate-x-1/2 md:top-2.5">
-            <button
-              type="button"
-              onClick={() => setEdithHeroCompact((v) => !v)}
-              title={edithHeroCompact ? "点击放大伊迪丝动态形象" : "点击缩小伊迪丝动态形象"}
-              aria-label="切换伊迪丝动态形象大小"
-              className="group pointer-events-auto relative flex items-center justify-center rounded-full p-1 transition-transform duration-300 hover:scale-[1.04] active:scale-[0.97]"
+            <div
               style={{
-                background:
-                  "radial-gradient(circle, rgba(168,139,255,0.28) 0%, rgba(242,168,208,0.12) 56%, transparent 74%)",
+                transformOrigin: "top center",
+                transform: edithHeroCompact
+                  ? "translateY(-1px) scale(0.42)"
+                  : "translateY(0px) scale(1)",
+                transition:
+                  "transform 520ms cubic-bezier(0.34, 1.38, 0.64, 1), filter 420ms ease",
+                willChange: "transform",
               }}
             >
-              <AvatarOrb
-                botId="edith"
-                size={edithHeroCompact ? "lg" : "hero"}
-                breathing={Boolean(activeTaskId)}
-                className="drop-shadow-[0_12px_28px_rgba(139,124,255,0.38)]"
-              />
-            </button>
+              <button
+                type="button"
+                onClick={() => setEdithHeroCompact((v) => !v)}
+                title={edithHeroCompact ? "点击放大伊迪丝动态形象" : "点击缩小伊迪丝动态形象"}
+                aria-label="切换伊迪丝动态形象大小"
+                className="group pointer-events-auto relative flex items-center justify-center rounded-full p-1 transition-all duration-300 ease-out hover:scale-[1.05] active:scale-[0.95]"
+                style={{
+                  background: edithHeroCompact
+                    ? "radial-gradient(circle, rgba(168,139,255,0.18) 0%, transparent 70%)"
+                    : "radial-gradient(circle, rgba(168,139,255,0.32) 0%, rgba(242,168,208,0.14) 56%, transparent 74%)",
+                  transition: "transform 280ms cubic-bezier(0.22, 1, 0.36, 1), background 420ms ease",
+                }}
+              >
+                <AvatarOrb
+                  botId="edith"
+                  size="hero"
+                  breathing={Boolean(activeTaskId)}
+                  className={cn(
+                    "transition-all duration-500 ease-out",
+                    edithHeroCompact
+                      ? "drop-shadow-[0_6px_14px_rgba(139,124,255,0.28)]"
+                      : "drop-shadow-[0_14px_32px_rgba(139,124,255,0.42)]"
+                  )}
+                />
+              </button>
+            </div>
           </div>
         )}
 
@@ -955,6 +1396,64 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {/* Plugin Slot 2: header.actions */}
+            {activePluginHeaderActions.map((act) => {
+              const kind = act.actionType || act.action;
+              const isOpenThisPanel =
+                kind === "open_panel" &&
+                Boolean(act.panelId) &&
+                rightPanelOpen &&
+                rightPanelMode === act.panelId;
+              return (
+                <button
+                  key={act.id}
+                  type="button"
+                  title={act.title || act.label}
+                  onClick={() => {
+                    if (kind === "open_panel" && act.panelId) {
+                      if (rightPanelOpen && rightPanelMode === act.panelId) {
+                        setRightPanelOpen(false);
+                      } else {
+                        setRightPanelMode(act.panelId);
+                        setRightPanelOpen(true);
+                      }
+                    } else if (kind === "insert_prompt" && act.promptTemplate) {
+                      setInputText(act.promptTemplate);
+                    }
+                  }}
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
+                    isOpenThisPanel
+                      ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  )}
+                >
+                  <Blocks size={13} strokeWidth={1.8} />
+                  <span className="hidden sm:inline">{act.label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                if (rightPanelOpen && rightPanelMode === "browser") {
+                  setRightPanelOpen(false);
+                } else {
+                  setRightPanelMode("browser");
+                  setRightPanelOpen(true);
+                }
+              }}
+              title="打开/收起右侧内置浏览器"
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
+                rightPanelOpen && rightPanelMode === "browser"
+                  ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <Globe size={13.5} strokeWidth={1.75} />
+              <span className="hidden sm:inline">浏览器</span>
+            </button>
             <button
               type="button"
               onClick={() => setMainView("memory")}
@@ -1077,6 +1576,9 @@ export default function App() {
             bots={bots}
             token={token}
             onQuickPrompt={(text) => setInputText(text)}
+            onOpenLocalDoc={handleOpenLocalDocPanel}
+            onOpenWebUrl={handleOpenWebInSideBrowser}
+            onLinkContextMenu={handleLinkContextMenu}
           />
 
           {/* Floating Muse Composer */}
@@ -1090,7 +1592,8 @@ export default function App() {
               }
             }}
             token={token}
-            cloudSkills={cloudSkills}
+            cloudSkills={filteredCloudSkills}
+            pluginTools={activePluginComposerTools}
             attachments={pendingAttachments}
             onAddAttachment={(att) =>
               setPendingAttachments((prev) => (prev.length < 4 ? [...prev, att] : prev))
@@ -1098,6 +1601,9 @@ export default function App() {
             onRemoveAttachment={(id) =>
               setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
             }
+            queuedMessages={activeQueuedMessages}
+            onSendQueuedNow={handleSendQueuedNow}
+            onRemoveQueued={handleRemoveQueued}
             onToast={pushToast}
             connected={connected}
             isBusy={Boolean(activeTaskId)}
@@ -1122,6 +1628,164 @@ export default function App() {
       </main>
       )}
 
+      {/* Right Split Workspace Panel: File Preview + Embedded Browser */}
+      {mainView === "chat" && (
+        <RightWorkspacePanel
+          ref={rightPanelRef}
+          open={rightPanelOpen}
+          mode={rightPanelMode}
+          onChangeMode={setRightPanelMode}
+          width={rightPanelWidth}
+          onChangeWidth={(w) => {
+            setRightPanelWidth(w);
+            localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w));
+          }}
+          docTarget={rightDocTarget}
+          browserUrl={rightBrowserUrl}
+          onNavigateBrowser={setRightBrowserUrl}
+          token={token}
+          pluginTabs={activePluginRightPanelTabs}
+          onClose={() => setRightPanelOpen(false)}
+          onOpenLocalDoc={(href, label, nodeId) =>
+            handleOpenLocalDocPanel({
+              nodeId: nodeId || effectiveDeviceId || "",
+              filePath: href,
+              label,
+            })
+          }
+          onOpenExternalUrl={handleOpenExternalUrl}
+          onRevealFile={(filePath, nodeId) => handleDeviceFileAction("reveal", filePath, nodeId)}
+          onOpenFileNative={(filePath, nodeId) => handleDeviceFileAction("open", filePath, nodeId)}
+          onQuoteToInput={handleQuoteToInput}
+          onSendPageToAssistant={(promptText) => {
+            setInputText(promptText);
+            pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
+          }}
+        />
+      )}
+
+      {/* Right-Click Context Menu for Files & Web Links */}
+      {linkContextMenu && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="fixed z-50 w-[224px] rounded-[16px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 p-1.5 text-[12.5px] text-[var(--text-primary)] backdrop-blur-2xl animate-popover-in"
+          style={{
+            left: `${linkContextMenu.x}px`,
+            top: `${linkContextMenu.y}px`,
+            boxShadow: "var(--shadow-popover)",
+          }}
+        >
+          {linkContextMenu.info.kind === "file" ? (
+            <div className="space-y-0.5">
+              <div className="truncate px-2.5 py-1 text-[11px] text-[var(--text-muted)]">
+                {linkContextMenu.info.label}
+              </div>
+              {linkContextMenu.info.previewable && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleOpenLocalDocPanel({
+                      nodeId: linkContextMenu.nodeId,
+                      filePath: linkContextMenu.info.href,
+                      label: linkContextMenu.info.label,
+                    });
+                    setLinkContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <Eye size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                  <span>在右侧栏预览</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  handleDeviceFileAction("reveal", linkContextMenu.info.href, linkContextMenu.nodeId);
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left font-medium transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <FolderOpen size={13.5} strokeWidth={1.85} className="text-violet-500" />
+                <span>在访达 / 资源管理器中显示</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleDeviceFileAction("open", linkContextMenu.info.href, linkContextMenu.nodeId);
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <ExternalLink size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>用系统默认应用打开</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  handleQuoteToInput(linkContextMenu.info.href);
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <AtSign size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>引用到输入框</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const clean = cleanFilePathForDisplay(linkContextMenu.info.href);
+                  navigator.clipboard.writeText(clean).catch(() => {});
+                  pushToast("已复制文件路径", "info");
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Copy size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>复制文件路径</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  handleOpenWebInSideBrowser(linkContextMenu.info.href);
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Globe size={13.5} strokeWidth={1.8} className="text-violet-500" />
+                <span>在右侧内置浏览器打开</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleOpenExternalUrl(linkContextMenu.info.href);
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <ExternalLink size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>在系统浏览器中打开</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(linkContextMenu.info.href).catch(() => {});
+                  pushToast("已复制链接地址", "info");
+                  setLinkContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Copy size={13.5} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                <span>复制链接地址</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Devices & Accounts Management Dialog (Layer 3) */}
       <DevicesDialog
         open={devicesOpen}
@@ -1130,11 +1794,8 @@ export default function App() {
         devices={devices}
         pendingPairings={pendingPairings}
         accountsByNode={accountsByNode}
-        selectedNodeId={selectedNodeId}
-        onSelectNode={(id) => {
-          setSelectedNodeId(id);
-          localStorage.setItem(NODE_KEY, id);
-        }}
+        selectedNodeId={effectiveDeviceId}
+        onSelectNode={handleSwitchDevice}
         onApprovePairing={(pairId) => sendWs({ type: "approve_pairing", pairId })}
         onRejectPairing={(pairId) => sendWs({ type: "reject_pairing", pairId })}
         onRevokeDevice={(deviceId) => sendWs({ type: "revoke_device", deviceId })}
@@ -1411,6 +2072,17 @@ export default function App() {
         </form>
       </Dialog>
 
+      {/* Plugin Center Dialog */}
+      <PluginsDialog
+        open={pluginsOpen}
+        onClose={() => setPluginsOpen(false)}
+        plugins={plugins}
+        bots={bots}
+        token={token}
+        onPluginsChange={setPlugins}
+        onToast={pushToast}
+      />
+
       {/* Toast Stack */}
       {toasts.length > 0 && (
         <div className="pointer-events-none fixed right-4 bottom-24 z-50 flex flex-col gap-2">
@@ -1418,7 +2090,7 @@ export default function App() {
             <div
               key={t.id}
               className={cn(
-                "rounded-full border px-4 py-2 text-[13px] shadow-md animate-fade-up",
+                "rounded-full border px-4 py-2 text-[13px] shadow-md animate-toast-in",
                 t.level === "error"
                   ? "border-red-500/30 bg-red-600 text-white"
                   : t.level === "success"

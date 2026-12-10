@@ -63,12 +63,23 @@ function CodeBlock({
 const LOCAL_DOC_EXT_RE =
   /\.(md|markdown|txt|csv|log|json|yaml|yml|ts|tsx|js|jsx|py|css|html|sh|ps1)(#.*)?$/i;
 
+export interface LinkContextInfo {
+  kind: "file" | "web";
+  href: string;
+  label: string;
+  previewable?: boolean;
+}
+
 export function MarkdownContent({
   text,
   onOpenLocalDoc,
+  onOpenWebUrl,
+  onLinkContextMenu,
 }: {
   text: string;
   onOpenLocalDoc?: (href: string, label: string) => void;
+  onOpenWebUrl?: (url: string) => void;
+  onLinkContextMenu?: (e: React.MouseEvent, info: LinkContextInfo) => void;
 }) {
   return (
     <div className="muse-prose">
@@ -81,33 +92,88 @@ export function MarkdownContent({
         components={{
           code: CodeBlock,
           pre: ({ children }) => <>{children}</>,
+          table: ({ children }) => (
+            <div className="my-3 w-full max-w-full overflow-x-auto rounded-[10px] border border-[var(--border-subtle)]">
+              <table className="!my-0 !border-0">{children}</table>
+            </div>
+          ),
           a: ({ href, children }) => {
             const rawHref = String(href || "");
-            const isLocalDoc =
-              Boolean(onOpenLocalDoc) &&
-              rawHref.startsWith("file://") &&
-              LOCAL_DOC_EXT_RE.test(rawHref);
-            if (isLocalDoc) {
-              const label =
-                typeof children === "string"
-                  ? children
-                  : Array.isArray(children)
-                    ? children.map((c) => (typeof c === "string" ? c : "")).join("")
-                    : "";
+            const label =
+              typeof children === "string"
+                ? children
+                : Array.isArray(children)
+                  ? children.map((c) => (typeof c === "string" ? c : "")).join("")
+                  : "";
+
+            if (rawHref.startsWith("file://")) {
+              const previewable = LOCAL_DOC_EXT_RE.test(rawHref);
               return (
                 <a
                   href="#doc-preview"
                   onClick={(e) => {
                     e.preventDefault();
-                    onOpenLocalDoc?.(rawHref, label || "文档预览");
+                    if (previewable) {
+                      onOpenLocalDoc?.(rawHref, label || "文档预览");
+                    } else if (onLinkContextMenu) {
+                      onLinkContextMenu(e, {
+                        kind: "file",
+                        href: rawHref,
+                        label: label || rawHref,
+                        previewable: false,
+                      });
+                    }
                   }}
-                  title="点击在 TalkTalk 内预览文档"
+                  onContextMenu={(e) => {
+                    if (!onLinkContextMenu) return;
+                    e.preventDefault();
+                    onLinkContextMenu(e, {
+                      kind: "file",
+                      href: rawHref,
+                      label: label || rawHref,
+                      previewable,
+                    });
+                  }}
+                  title={
+                    previewable
+                      ? "左键在右侧栏预览 · 右键显示定位/打开等选项"
+                      : "右键可在访达 / 资源管理器中显示"
+                  }
                   className="cursor-pointer underline decoration-violet-400/60 underline-offset-2 hover:decoration-violet-500"
                 >
                   {children}
                 </a>
               );
             }
+
+            if (/^https?:\/\//i.test(rawHref)) {
+              return (
+                <a
+                  href={rawHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    if (onOpenWebUrl && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                      e.preventDefault();
+                      onOpenWebUrl(rawHref);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    if (!onLinkContextMenu) return;
+                    e.preventDefault();
+                    onLinkContextMenu(e, {
+                      kind: "web",
+                      href: rawHref,
+                      label: label || rawHref,
+                    });
+                  }}
+                  title="左键在右侧内置浏览器打开 · 右键可在系统浏览器打开"
+                >
+                  {children}
+                </a>
+              );
+            }
+
             return (
               <a href={href} target="_blank" rel="noopener noreferrer">
                 {children}

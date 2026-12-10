@@ -2,8 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  Blocks,
+  Check,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Cpu,
   Folder,
   FolderInput,
@@ -26,7 +29,8 @@ import {
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
-import { cleanNodeName, cn, formatShortDate } from "@/lib/utils";
+import { Popover } from "@/components/ui/Popover";
+import { cn, formatShortDate } from "@/lib/utils";
 import type {
   BotInfo,
   DeviceInfo,
@@ -65,6 +69,8 @@ interface SidebarProps {
   sessions: SessionInfo[];
   projectsByNode: Record<string, ProjectInfo[]>;
   deviceGroups: DeviceGroupOption[];
+  activeDeviceId: string;
+  onSelectDevice: (nodeId: string) => void;
   activeSessionId: string;
   activeSession: SessionInfo | null;
   nodes: RunnerNode[];
@@ -82,6 +88,9 @@ interface SidebarProps {
   onDeleteSession: (sess: SessionInfo) => void;
   mainView: MainViewMode;
   onOpenMemoryNetwork: () => void;
+  onOpenPlugins: () => void;
+  enabledPluginCount: number;
+  totalPluginCount: number;
   onOpenDevices: () => void;
   onLogout: () => void;
 }
@@ -106,6 +115,8 @@ export function Sidebar({
   sessions,
   projectsByNode,
   deviceGroups,
+  activeDeviceId,
+  onSelectDevice,
   activeSessionId,
   activeSession,
   nodes,
@@ -122,6 +133,9 @@ export function Sidebar({
   onDeleteSession,
   mainView,
   onOpenMemoryNetwork,
+  onOpenPlugins,
+  enabledPluginCount,
+  totalPluginCount,
   onOpenDevices,
   onLogout,
 }: SidebarProps) {
@@ -129,7 +143,6 @@ export function Sidebar({
   const startXRef = useRef(0);
   const startWidthRef = useRef(desktopWidth);
 
-  const [collapsedDevices, setCollapsedDevices] = useState<Record<string, boolean>>({});
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedIdleProjects, setExpandedIdleProjects] = useState<Record<string, boolean>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
@@ -174,134 +187,121 @@ export function Sidebar({
 
   const getBot = (id?: string | null) => bots.find((b) => b.id === id) || null;
 
-  const toggleDevice = (key: string) =>
-    setCollapsedDevices((prev) => ({ ...prev, [key]: !prev[key] }));
-
   const toggleProject = (key: string) =>
     setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  // Build Device -> Project -> Sessions tree for workspace tab (strictly grouped by real devices)
-  const workspaceTree = useMemo(() => {
-    const groups: Array<{
-      key: string;
-      nodeId: string;
-      name: string;
-      online: boolean;
-      busy: boolean;
-      activeProjects: Array<{
-        key: string;
-        name: string;
-        projectValue: string | null;
-        path?: string;
-        sessions: SessionInfo[];
-      }>;
-      idleProjects: Array<{
-        key: string;
-        name: string;
-        path?: string;
-      }>;
-    }> = [];
+  const currentDevice = useMemo(
+    () =>
+      deviceGroups.find((d) => d.nodeId === activeDeviceId) ||
+      deviceGroups.find((d) => d.online) ||
+      deviceGroups[0] ||
+      null,
+    [deviceGroups, activeDeviceId]
+  );
+
+  // Build Project -> Sessions tree strictly for the currently selected device
+  const currentDeviceWorkspace = useMemo(() => {
+    if (!currentDevice) {
+      return {
+        nodeId: null as string | null,
+        activeProjects: [] as Array<{
+          key: string;
+          name: string;
+          projectValue: string | null;
+          path?: string;
+          sessions: SessionInfo[];
+        }>,
+        idleProjects: [] as Array<{ key: string; name: string; path?: string }>,
+        archived: [] as SessionInfo[],
+      };
+    }
 
     const fallbackNodeId = deviceGroups[0]?.nodeId || null;
+    const devSessions = workspaceSessions.filter(
+      (s) => (s.nodeId || fallbackNodeId) === currentDevice.nodeId
+    );
+    const registeredProjects = projectsByNode[currentDevice.nodeId] || [];
+    const projPathMap = new Map<string, string>();
+    for (const p of registeredProjects) {
+      if (p.path) projPathMap.set(p.name, p.path);
+    }
 
-    for (const dev of deviceGroups) {
-      const devSessions = workspaceSessions.filter(
-        (s) => (s.nodeId || fallbackNodeId) === dev.nodeId
-      );
-      const registeredProjects = projectsByNode[dev.nodeId] || [];
-      const projPathMap = new Map<string, string>();
-      for (const p of registeredProjects) {
-        if (p.path) projPathMap.set(p.name, p.path);
-      }
+    const byProject = new Map<string, SessionInfo[]>();
+    for (const s of devSessions) {
+      const pKey = s.project || DEFAULT_PROJECT_KEY;
+      if (!byProject.has(pKey)) byProject.set(pKey, []);
+      byProject.get(pKey)!.push(s);
+    }
 
-      const byProject = new Map<string, SessionInfo[]>();
-      for (const s of devSessions) {
-        const pKey = s.project || DEFAULT_PROJECT_KEY;
-        if (!byProject.has(pKey)) byProject.set(pKey, []);
-        byProject.get(pKey)!.push(s);
-      }
+    const activeProjects: Array<{
+      key: string;
+      name: string;
+      projectValue: string | null;
+      path?: string;
+      sessions: SessionInfo[];
+    }> = [];
 
-      const activeProjects: Array<{
-        key: string;
-        name: string;
-        projectValue: string | null;
-        path?: string;
-        sessions: SessionInfo[];
-      }> = [];
+    const namedEntries = Array.from(byProject.entries())
+      .filter(([k]) => k !== DEFAULT_PROJECT_KEY)
+      .sort((a, b) => (b[1][0]?.updatedAt || 0) - (a[1][0]?.updatedAt || 0));
 
-      const namedEntries = Array.from(byProject.entries())
-        .filter(([k]) => k !== DEFAULT_PROJECT_KEY)
-        .sort((a, b) => (b[1][0]?.updatedAt || 0) - (a[1][0]?.updatedAt || 0));
-
-      for (const [pName, list] of namedEntries) {
-        activeProjects.push({
-          key: `${dev.nodeId}::${pName}`,
-          name: pName,
-          projectValue: pName,
-          path: list[0]?.projectPath || projPathMap.get(pName),
-          sessions: list,
-        });
-      }
-
-      const defaultList = byProject.get(DEFAULT_PROJECT_KEY);
-      if (defaultList && defaultList.length > 0) {
-        activeProjects.push({
-          key: `${dev.nodeId}::${DEFAULT_PROJECT_KEY}`,
-          name: "默认工作区",
-          projectValue: null,
-          sessions: defaultList,
-        });
-      }
-
-      const idleProjects = registeredProjects
-        .filter((p) => !byProject.has(p.name))
-        .map((p) => ({
-          key: `${dev.nodeId}::idle::${p.name}`,
-          name: p.name,
-          path: p.path,
-        }));
-
-      groups.push({
-        key: dev.nodeId,
-        nodeId: dev.nodeId,
-        name: dev.name,
-        online: dev.online,
-        busy: dev.busy,
-        activeProjects,
-        idleProjects,
+    for (const [pName, list] of namedEntries) {
+      activeProjects.push({
+        key: `${currentDevice.nodeId}::${pName}`,
+        name: pName,
+        projectValue: pName,
+        path: list[0]?.projectPath || projPathMap.get(pName),
+        sessions: list,
       });
     }
 
-    return groups;
-  }, [deviceGroups, workspaceSessions, projectsByNode]);
+    const defaultList = byProject.get(DEFAULT_PROJECT_KEY);
+    if (defaultList && defaultList.length > 0) {
+      activeProjects.push({
+        key: `${currentDevice.nodeId}::${DEFAULT_PROJECT_KEY}`,
+        name: "默认工作区",
+        projectValue: null,
+        sessions: defaultList,
+      });
+    }
 
-  // Build Device -> Assistants groups strictly by real devices
-  const assistantDeviceGroups = useMemo(
-    () =>
-      deviceGroups.map((d) => ({
-        key: d.nodeId,
-        nodeId: d.nodeId,
-        name: d.name,
-        online: d.online,
-        busy: d.busy,
-      })),
-    [deviceGroups]
-  );
+    const idleProjects = registeredProjects
+      .filter((p) => !byProject.has(p.name))
+      .map((p) => ({
+        key: `${currentDevice.nodeId}::idle::${p.name}`,
+        name: p.name,
+        path: p.path,
+      }));
 
-  const countAssistantSessions = (botId: string, nodeId: string) =>
+    const archived = archivedSessions.filter(
+      (s) => (s.nodeId || fallbackNodeId) === currentDevice.nodeId
+    );
+
+    return {
+      nodeId: currentDevice.nodeId,
+      activeProjects,
+      idleProjects,
+      archived,
+    };
+  }, [currentDevice, deviceGroups, workspaceSessions, archivedSessions, projectsByNode]);
+
+  const countAssistantSessions = (botId: string, nodeId: string | null) =>
     sessions.filter(
-      (s) => s.kind === "assistant" && s.botId === botId && s.nodeId === nodeId
+      (s) => s.kind === "assistant" && s.botId === botId && (s.nodeId || null) === nodeId
     ).length;
 
   const onlineCount = nodes.length;
   const busyCount = nodes.filter((n) => n.busy).length;
 
-  const defaultNewNodeId =
-    activeSession?.nodeId || deviceGroups[0]?.nodeId || null;
+  const defaultNewNodeId = currentDevice?.nodeId || null;
   const defaultNewProject =
-    activeSession?.kind === "workspace" ? activeSession.project || null : null;
+    activeSession?.kind === "workspace" && activeSession.nodeId === defaultNewNodeId
+      ? activeSession.project || null
+      : null;
   const defaultNewProjectPath =
-    activeSession?.kind === "workspace" ? activeSession.projectPath || null : null;
+    activeSession?.kind === "workspace" && activeSession.nodeId === defaultNewNodeId
+      ? activeSession.projectPath || null
+      : null;
 
   return (
     <>
@@ -350,26 +350,129 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Top Brand */}
-        <div className="flex items-center justify-between px-4 pt-4 pb-3">
-          <div className="flex items-center gap-2.5">
-            <AvatarOrb botId="edith" size="sm" online={connected} />
-            <div className="leading-tight">
-              <div className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                TalkTalk
+        {/* Top Brand + Workspace Device Switcher (Notion/Linear style) */}
+        <div className="flex items-center justify-between gap-1.5 px-3 pt-4 pb-3">
+          <Popover
+            side="bottom"
+            align="left"
+            className="w-[236px]"
+            trigger={(isOpen) => (
+              <button
+                type="button"
+                title="点击切换当前执行设备"
+                className={cn(
+                  "flex min-w-0 max-w-[205px] items-center gap-2.5 rounded-[14px] px-2 py-1.5 text-left transition-colors",
+                  isOpen
+                    ? "bg-[var(--bg-surface-hover)]"
+                    : "hover:bg-[var(--bg-surface-hover)]/80"
+                )}
+              >
+                <AvatarOrb botId="edith" size="sm" online={connected} />
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      {currentDevice ? currentDevice.name : "TalkTalk"}
+                    </span>
+                    {currentDevice && (
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 shrink-0 rounded-full",
+                          currentDevice.online
+                            ? currentDevice.busy
+                              ? "bg-amber-500"
+                              : "bg-emerald-500"
+                            : "bg-stone-400"
+                        )}
+                      />
+                    )}
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                    TalkTalk · {connected ? "云端已同步" : "正在重连..."}
+                  </div>
+                </div>
+                <ChevronsUpDown
+                  size={13.5}
+                  strokeWidth={1.85}
+                  className="shrink-0 text-[var(--text-muted)]"
+                />
+              </button>
+            )}
+          >
+            {(close) => (
+              <div className="space-y-0.5">
+                <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  切换当前设备 ({deviceGroups.length})
+                </div>
+                {deviceGroups.length === 0 ? (
+                  <div className="px-2.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
+                    暂无已接入设备
+                  </div>
+                ) : (
+                  deviceGroups.map((dev) => {
+                    const isSelected = currentDevice?.nodeId === dev.nodeId;
+                    return (
+                      <button
+                        key={dev.nodeId}
+                        type="button"
+                        onClick={() => {
+                          if (!isSelected) onSelectDevice(dev.nodeId);
+                          close();
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 rounded-[12px] px-2.5 py-2 text-left text-[13px] transition-colors",
+                          isSelected
+                            ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-soft)] hover:text-[var(--text-primary)]"
+                        )}
+                      >
+                        <div className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)] text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)]">
+                          <Laptop size={13} strokeWidth={1.8} />
+                          <span
+                            className={cn(
+                              "absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-surface)]",
+                              dev.online
+                                ? dev.busy
+                                  ? "bg-amber-500"
+                                  : "bg-emerald-500"
+                                : "bg-stone-400"
+                            )}
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate leading-tight">{dev.name}</div>
+                          <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                            {dev.online ? (dev.busy ? "执行中" : "在线待命") : "已离线"}
+                          </div>
+                        </div>
+                        {isSelected && (
+                          <Check size={14} strokeWidth={2.2} className="shrink-0 text-emerald-500" />
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+                <div className="my-1 h-px bg-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    close();
+                    onOpenDevices();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-soft)] hover:text-[var(--text-primary)]"
+                >
+                  <Cpu size={12.5} strokeWidth={1.8} />
+                  <span>设备配对与账号额度管理…</span>
+                </button>
               </div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                {connected ? "云端已同步" : "正在重连..."}
-              </div>
-            </div>
-          </div>
+            )}
+          </Popover>
 
           <button
             type="button"
             onClick={onToggleDesktopCollapse}
             title="收起侧边栏 (⌘B)"
             aria-label="收起侧边栏"
-            className="hidden h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:flex"
+            className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:flex"
           >
             <PanelLeftClose size={16} strokeWidth={1.75} />
           </button>
@@ -378,22 +481,30 @@ export function Sidebar({
             type="button"
             onClick={onClose}
             aria-label="关闭侧栏"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] md:hidden"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] md:hidden"
           >
             <X size={16} strokeWidth={1.75} />
           </button>
         </div>
 
-        {/* Segmented Control: 会话 / 助理 */}
+        {/* Segmented Control: 会话 / 助理 (with spring sliding pill) */}
         <div className="px-3.5 pb-3">
-          <div className="grid grid-cols-2 rounded-[14px] bg-[var(--bg-surface-hover)] p-1">
+          <div className="relative grid grid-cols-2 rounded-[14px] bg-[var(--bg-surface-hover)] p-1">
+            <span
+              aria-hidden
+              className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-[10px] bg-[var(--bg-surface)] shadow-xs"
+              style={{
+                transform: sidebarTab === "assistants" ? "translateX(100%)" : "translateX(0%)",
+                transition: "transform 340ms cubic-bezier(0.34, 1.32, 0.64, 1)",
+              }}
+            />
             <button
               type="button"
               onClick={() => onSwitchTab("sessions")}
               className={cn(
-                "flex items-center justify-center gap-1.5 rounded-[10px] py-1.5 text-[13px] font-medium transition-all",
+                "relative z-10 flex items-center justify-center gap-1.5 rounded-[10px] py-1.5 text-[13px] font-medium transition-colors duration-200",
                 sidebarTab === "sessions"
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  ? "text-[var(--text-primary)]"
                   : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
               )}
             >
@@ -404,9 +515,9 @@ export function Sidebar({
               type="button"
               onClick={() => onSwitchTab("assistants")}
               className={cn(
-                "flex items-center justify-center gap-1.5 rounded-[10px] py-1.5 text-[13px] font-medium transition-all",
+                "relative z-10 flex items-center justify-center gap-1.5 rounded-[10px] py-1.5 text-[13px] font-medium transition-colors duration-200",
                 sidebarTab === "assistants"
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  ? "text-[var(--text-primary)]"
                   : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
               )}
             >
@@ -419,7 +530,7 @@ export function Sidebar({
         {/* Main Tree Area */}
         <div className="flex-1 overflow-y-auto px-3 pb-3">
           {sidebarTab === "sessions" ? (
-            <div className="space-y-3">
+            <div key="tab-sessions" className="space-y-3 animate-fade-up">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -437,8 +548,12 @@ export function Sidebar({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSyncIdeConversations(null)}
-                  title="同步所有在线设备中未归档的 Antigravity 桌面对话"
+                  onClick={() => onSyncIdeConversations(currentDevice?.nodeId || null)}
+                  title={
+                    currentDevice
+                      ? `同步「${currentDevice.name}」未归档的 Antigravity 桌面对话`
+                      : "同步在线设备未归档的 Antigravity 桌面对话"
+                  }
                   className="flex shrink-0 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.99]"
                 >
                   <History size={14} strokeWidth={1.9} />
@@ -446,128 +561,85 @@ export function Sidebar({
                 </button>
               </div>
 
-              {workspaceTree.map((dev) => {
-                const isDevCollapsed = Boolean(collapsedDevices[dev.key]);
-                const showIdle = Boolean(expandedIdleProjects[dev.key]);
-                return (
-                  <div key={dev.key} className="space-y-1">
-                    {/* Level 1: Device Header */}
-                    <div className="group/dev flex items-center gap-1.5 rounded-[10px] px-1.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60">
+              {/* Project quick actions for current device */}
+              {currentDevice && (
+                <div className="flex items-center justify-between px-1 pt-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span className="truncate">项目与会话</span>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title={`在「${currentDevice.name}」下添加项目`}
+                      onClick={() => onOpenAddProject(currentDevice.nodeId)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <FolderPlus size={12.5} strokeWidth={1.8} />
+                    </button>
+                    {currentDevice.online && (
                       <button
                         type="button"
-                        onClick={() => toggleDevice(dev.key)}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        title={`重新扫描「${currentDevice.name}」项目目录`}
+                        onClick={() => onRefreshProjects(currentDevice.nodeId)}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                       >
-                        {isDevCollapsed ? (
-                          <ChevronRight size={13} className="shrink-0 text-[var(--text-muted)]" />
-                        ) : (
-                          <ChevronDown size={13} className="shrink-0 text-[var(--text-muted)]" />
-                        )}
-                        <Laptop size={13} strokeWidth={1.8} className="shrink-0 text-[var(--text-muted)]" />
-                        <span className="truncate">{dev.name}</span>
-                        {dev.nodeId && (
-                          <span
-                            className={cn(
-                              "h-1.5 w-1.5 shrink-0 rounded-full",
-                              dev.online
-                                ? dev.busy
-                                  ? "bg-amber-500"
-                                  : "bg-emerald-500"
-                                : "bg-stone-400"
-                            )}
-                          />
-                        )}
+                        <RefreshCw size={12} strokeWidth={1.8} />
                       </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
-                      {dev.nodeId && (
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/dev:opacity-100">
+              {/* Direct Project -> Sessions list (no redundant Device nesting layer!) */}
+              {!currentDevice ? (
+                <div className="px-2.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  暂无在线设备，请点击下方设备栏接入
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {currentDeviceWorkspace.activeProjects.length === 0 &&
+                    currentDeviceWorkspace.idleProjects.length === 0 && (
+                      <div className="px-2.5 py-4 text-center text-[12px] text-[var(--text-muted)]">
+                        当前设备暂无会话，点上方「新建会话」开始
+                      </div>
+                    )}
+
+                  {currentDeviceWorkspace.activeProjects.map((proj) => {
+                    const isProjCollapsed = Boolean(collapsedProjects[proj.key]);
+                    return (
+                      <div key={proj.key} className="space-y-0.5">
+                        <div className="group/proj flex items-center gap-1.5 rounded-[10px] px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60">
                           <button
                             type="button"
-                            title="在该设备下新建项目"
-                            onClick={() => onOpenAddProject(dev.nodeId!)}
-                            className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            onClick={() => toggleProject(proj.key)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                           >
-                            <FolderPlus size={12} strokeWidth={1.8} />
+                            {isProjCollapsed ? (
+                              <Folder size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
+                            ) : (
+                              <FolderOpen size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            <span className="truncate font-medium">{proj.name}</span>
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {proj.sessions.length}
+                            </span>
                           </button>
-                          {dev.online && (
-                            <>
-                              <button
-                                type="button"
-                                title="同步该设备 Antigravity 未归档对话"
-                                onClick={() => onSyncIdeConversations(dev.nodeId!)}
-                                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                              >
-                                <History size={11.5} strokeWidth={1.85} />
-                              </button>
-                              <button
-                                type="button"
-                                title="重新扫描该设备项目目录"
-                                onClick={() => onRefreshProjects(dev.nodeId!)}
-                                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                              >
-                                <RefreshCw size={11.5} strokeWidth={1.8} />
-                              </button>
-                            </>
-                          )}
                           <button
                             type="button"
-                            title="在该设备下新建会话"
-                            onClick={() => onCreateWorkspaceSession(dev.nodeId, null, null)}
-                            className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            title={`在「${proj.name}」下新建会话`}
+                            onClick={() =>
+                              onCreateWorkspaceSession(
+                                currentDevice.nodeId,
+                                proj.projectValue,
+                                proj.path || null
+                              )
+                            }
+                            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100"
                           >
-                            <Plus size={12.5} strokeWidth={2} />
+                            <Plus size={12} strokeWidth={2} />
                           </button>
                         </div>
-                      )}
-                    </div>
 
-                    {/* Level 2: Projects under Device */}
-                    {!isDevCollapsed && (
-                      <div className="space-y-1 pl-2.5">
-                        {dev.activeProjects.length === 0 && dev.idleProjects.length === 0 && (
-                          <div className="px-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)]">
-                            暂无会话，点右侧 + 新建
-                          </div>
-                        )}
-
-                        {dev.activeProjects.map((proj) => {
-                          const isProjCollapsed = Boolean(collapsedProjects[proj.key]);
-                          return (
-                            <div key={proj.key} className="space-y-0.5">
-                              <div className="group/proj flex items-center gap-1.5 rounded-[10px] px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleProject(proj.key)}
-                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                                >
-                                  {isProjCollapsed ? (
-                                    <Folder size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
-                                  ) : (
-                                    <FolderOpen size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
-                                  )}
-                                  <span className="truncate font-medium">{proj.name}</span>
-                                  <span className="text-[11px] text-[var(--text-muted)]">
-                                    {proj.sessions.length}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  title={`在「${proj.name}」下新建会话`}
-                                  onClick={() =>
-                                    onCreateWorkspaceSession(
-                                      dev.nodeId,
-                                      proj.projectValue,
-                                      proj.path || null
-                                    )
-                                  }
-                                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100"
-                                >
-                                  <Plus size={12} strokeWidth={2} />
-                                </button>
-                              </div>
-
-                              {/* Level 3: Sessions under Project */}
-                              {!isProjCollapsed && (
+                        {/* Sessions under Project */}
+                        {!isProjCollapsed && (
                                 <div className="space-y-0.5 pl-2">
                                   {proj.sessions.map((s) => {
                                     const invokedBot = s.invokeBotId ? getBot(s.invokeBotId) : null;
@@ -672,34 +744,34 @@ export function Sidebar({
                         })}
 
                         {/* Scanned / registered projects without sessions yet */}
-                        {dev.idleProjects.length > 0 && (
+                        {currentDeviceWorkspace.idleProjects.length > 0 && (
                           <div className="pt-0.5">
                             <button
                               type="button"
                               onClick={() =>
                                 setExpandedIdleProjects((prev) => ({
                                   ...prev,
-                                  [dev.key]: !prev[dev.key],
+                                  [currentDevice.nodeId]: !prev[currentDevice.nodeId],
                                 }))
                               }
                               className="flex w-full items-center gap-1.5 rounded-[10px] px-2 py-1 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)]/50 hover:text-[var(--text-secondary)]"
                             >
-                              {showIdle ? (
+                              {expandedIdleProjects[currentDevice.nodeId] ? (
                                 <ChevronDown size={12} />
                               ) : (
                                 <ChevronRight size={12} />
                               )}
-                              <span>本机项目 ({dev.idleProjects.length})</span>
+                              <span>本机项目 ({currentDeviceWorkspace.idleProjects.length})</span>
                             </button>
 
-                            {showIdle && (
+                            {expandedIdleProjects[currentDevice.nodeId] && (
                               <div className="mt-0.5 space-y-0.5 pl-2">
-                                {dev.idleProjects.map((p) => (
+                                {currentDeviceWorkspace.idleProjects.map((p) => (
                                   <button
                                     key={p.key}
                                     type="button"
                                     onClick={() => {
-                                      onCreateWorkspaceSession(dev.nodeId, p.name, p.path || null);
+                                      onCreateWorkspaceSession(currentDevice.nodeId, p.name, p.path || null);
                                       onClose();
                                     }}
                                     title={p.path ? `${p.path} · 点击新建会话` : "点击新建会话"}
@@ -718,14 +790,11 @@ export function Sidebar({
                             )}
                           </div>
                         )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                </div>
+              )}
 
-              {/* Archived Sessions Collapsible Section */}
-              {archivedSessions.length > 0 && (
+              {/* Archived Sessions Collapsible Section (for current device) */}
+              {currentDeviceWorkspace.archived.length > 0 && (
                 <div className="border-t border-[var(--border-subtle)]/70 pt-2.5">
                   <button
                     type="button"
@@ -736,13 +805,13 @@ export function Sidebar({
                     <Archive size={12.5} strokeWidth={1.75} className="shrink-0" />
                     <span className="truncate">已归档会话</span>
                     <span className="ml-auto rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10.5px]">
-                      {archivedSessions.length}
+                      {currentDeviceWorkspace.archived.length}
                     </span>
                   </button>
 
                   {archivedExpanded && (
                     <div className="mt-1 space-y-0.5 pl-1.5">
-                      {archivedSessions.map((s) => {
+                      {currentDeviceWorkspace.archived.map((s) => {
                         const isActive = s.id === activeSessionId;
                         return (
                           <div
@@ -800,85 +869,53 @@ export function Sidebar({
               )}
             </div>
           ) : (
-            /* Assistants Tab: Grouped by Device */
-            <div className="space-y-3">
-              {assistantDeviceGroups.map((dev) => {
-                const devKey = `as::${dev.key}`;
-                const isCollapsed = Boolean(collapsedDevices[devKey]);
-                return (
-                  <div key={devKey} className="space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => toggleDevice(devKey)}
-                      className="flex w-full items-center gap-1.5 rounded-[10px] px-1.5 py-1 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60"
+            /* Assistants Tab: Flat list for the currently selected device */
+            <div key="tab-assistants" className="space-y-1.5 animate-fade-up">
+              {!currentDevice ? (
+                <div className="px-2.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  暂无在线设备，请点击下方设备栏接入
+                </div>
+              ) : (
+                bots.map((bot) => {
+                  const count = countAssistantSessions(bot.id, currentDevice.nodeId);
+                  const isActive =
+                    activeSession?.kind === "assistant" &&
+                    activeSession.botId === bot.id &&
+                    (activeSession.nodeId || null) === currentDevice.nodeId;
+                  return (
+                    <div
+                      key={bot.id}
+                      onClick={() => {
+                        onSelectAssistant(bot.id, currentDevice.nodeId);
+                        onClose();
+                      }}
+                      className={cn(
+                        "flex cursor-pointer items-center gap-2.5 rounded-[14px] p-2.5 transition-all",
+                        isActive
+                          ? "bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--border-subtle)]"
+                          : "hover:bg-[var(--bg-surface-hover)]/75"
+                      )}
                     >
-                      {isCollapsed ? (
-                        <ChevronRight size={13} className="shrink-0 text-[var(--text-muted)]" />
-                      ) : (
-                        <ChevronDown size={13} className="shrink-0 text-[var(--text-muted)]" />
-                      )}
-                      <Laptop size={13} strokeWidth={1.8} className="shrink-0 text-[var(--text-muted)]" />
-                      <span className="truncate">{dev.name}</span>
-                      {dev.nodeId && (
-                        <span
-                          className={cn(
-                            "h-1.5 w-1.5 shrink-0 rounded-full",
-                            dev.online
-                              ? dev.busy
-                                ? "bg-amber-500"
-                                : "bg-emerald-500"
-                              : "bg-stone-400"
+                      <AvatarOrb botId={bot.id} size="sm" breathing={isActive} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+                            {bot.name}
+                          </span>
+                          {count > 0 && (
+                            <span className="rounded-full bg-[var(--bg-surface-hover)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                              {count}
+                            </span>
                           )}
-                        />
-                      )}
-                    </button>
-
-                    {!isCollapsed && (
-                      <div className="space-y-1 pl-2">
-                        {bots.map((bot) => {
-                          const count = countAssistantSessions(bot.id, dev.nodeId);
-                          const isActive =
-                            activeSession?.kind === "assistant" &&
-                            activeSession.botId === bot.id &&
-                            (activeSession.nodeId || null) === dev.nodeId;
-                          return (
-                            <div
-                              key={`${dev.key}-${bot.id}`}
-                              onClick={() => {
-                                onSelectAssistant(bot.id, dev.nodeId);
-                                onClose();
-                              }}
-                              className={cn(
-                                "flex cursor-pointer items-center gap-2.5 rounded-[14px] p-2 transition-all",
-                                isActive
-                                  ? "bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--border-subtle)]"
-                                  : "hover:bg-[var(--bg-surface-hover)]/75"
-                              )}
-                            >
-                              <AvatarOrb botId={bot.id} size="sm" breathing={isActive} />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
-                                    {bot.name}
-                                  </span>
-                                  {count > 0 && (
-                                    <span className="rounded-full bg-[var(--bg-surface-hover)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
-                                      {count}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
-                                  {bot.role || "私人助理"}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
+                          {bot.role || "私人助理"}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+                    </div>
+                  );
+                })
+              )}
             </div>
           )}
         </div>
@@ -921,6 +958,30 @@ export function Sidebar({
 
           <button
             type="button"
+            onClick={() => {
+              onOpenPlugins();
+              onClose();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3 py-2 text-left transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)]"
+          >
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-soft)] text-[var(--text-secondary)]">
+              <Blocks size={14} strokeWidth={1.8} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                插件中心
+              </div>
+              <div className="truncate text-[11px] text-[var(--text-muted)]">
+                {totalPluginCount > 0
+                  ? `已启用 ${enabledPluginCount}/${totalPluginCount} 个能力与界面插槽`
+                  : "能力包与界面可编辑插槽"}
+              </div>
+            </div>
+            <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenDevices}
             className="flex w-full items-center gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-left transition-all hover:border-[var(--border-strong)]"
           >
@@ -929,24 +990,26 @@ export function Sidebar({
               <span
                 className={cn(
                   "absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-surface)]",
-                  onlineCount > 0
-                    ? busyCount > 0
+                  currentDevice?.online
+                    ? currentDevice.busy
                       ? "bg-amber-500"
                       : "bg-emerald-500"
-                    : "bg-stone-400"
+                    : onlineCount > 0
+                      ? busyCount > 0
+                        ? "bg-amber-500"
+                        : "bg-emerald-500"
+                      : "bg-stone-400"
                 )}
               />
             </div>
             <div className="min-w-0 flex-1">
               <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                {onlineCount > 0 ? `${onlineCount} 台执行机器在线` : "暂无在线执行机器"}
+                {onlineCount > 0 ? `${onlineCount} 台机器在线` : "暂无在线设备"}
               </div>
               <div className="truncate text-[11px] text-[var(--text-muted)]">
                 {pendingPairings.length > 0
                   ? `${pendingPairings.length} 个设备等待审批`
-                  : onlineCount > 0
-                    ? nodes.map((n) => cleanNodeName(n.nodeName)).join(" · ")
-                    : "点击管理或审批配对"}
+                  : "管理账号额度与设备配对"}
               </div>
             </div>
             {pendingPairings.length > 0 ? (

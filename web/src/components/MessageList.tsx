@@ -14,8 +14,8 @@ import {
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
-import { DocViewerDialog, type DocViewerTarget } from "@/components/DocViewerDialog";
-import { MarkdownContent } from "@/components/MarkdownContent";
+import type { DocViewerTarget } from "@/components/DocViewerDialog";
+import { MarkdownContent, type LinkContextInfo } from "@/components/MarkdownContent";
 import { MediaAttachments } from "@/components/MediaAttachments";
 import { apiUrl, cn, formatTime } from "@/lib/utils";
 import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
@@ -26,6 +26,9 @@ interface MessageListProps {
   bots: BotInfo[];
   token: string;
   onQuickPrompt: (text: string) => void;
+  onOpenLocalDoc: (target: DocViewerTarget) => void;
+  onOpenWebUrl: (url: string) => void;
+  onLinkContextMenu: (e: React.MouseEvent, info: LinkContextInfo, nodeId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -173,6 +176,9 @@ export function MessageList({
   bots,
   token,
   onQuickPrompt,
+  onOpenLocalDoc,
+  onOpenWebUrl,
+  onLinkContextMenu,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -180,7 +186,6 @@ export function MessageList({
   const stickToBottomRef = useRef(true);
   const ignoreScrollUntilRef = useRef(0);
   const [lightboxImg, setLightboxImg] = useState<{ url: string; filename: string } | null>(null);
-  const [docTarget, setDocTarget] = useState<DocViewerTarget | null>(null);
 
   const snapToBottom = () => {
     const el = scrollRef.current;
@@ -289,9 +294,9 @@ export function MessageList({
     <div
       ref={scrollRef}
       onScroll={handleScroll}
-      className="flex-1 overflow-y-auto px-4 pt-4 pb-6 md:px-6"
+      className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-4 pb-6 md:px-6"
     >
-      <div ref={contentRef} className="mx-auto flex max-w-[780px] flex-col gap-5">
+      <div ref={contentRef} className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-5">
         {messages.map((msg) => {
           if (msg.role === "system") {
             return (
@@ -440,11 +445,15 @@ export function MessageList({
                         <MarkdownContent
                           text={msg.text}
                           onOpenLocalDoc={(href, label) =>
-                            setDocTarget({
+                            onOpenLocalDoc({
                               nodeId: msg.nodeId || session?.nodeId || "",
                               filePath: href,
                               label,
                             })
+                          }
+                          onOpenWebUrl={onOpenWebUrl}
+                          onLinkContextMenu={(e, info) =>
+                            onLinkContextMenu(e, info, msg.nodeId || session?.nodeId || "")
                           }
                         />
                         {!msg.streaming && (
@@ -473,12 +482,6 @@ export function MessageList({
       </div>
 
       {/* User Image Lightbox */}
-      <DocViewerDialog
-        target={docTarget}
-        token={token}
-        onClose={() => setDocTarget(null)}
-      />
-
       {lightboxImg && (
         <div
           onClick={() => setLightboxImg(null)}

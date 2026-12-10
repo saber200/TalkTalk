@@ -316,13 +316,15 @@ function buildPrompt({
     : "";
 
   if (!hasExistingConversation) {
+    const browserCtlPath = path.resolve(__dirname, "..", "desktop", "browser-ctl.mjs");
+    const browserHint = `\n[内置侧栏浏览器控制] 当老板让你打开/查看/操作 TalkTalk 右侧内置浏览器时，可直接执行：node "${browserCtlPath}" <open <url> | snapshot | click <ref|text> | type <ref> <text> [--submit] | scroll [down|up|top|bottom] | screenshot>（操作提交/外发/支付前必须先请老板确认，遇验证码/登录停下请老板手动完成）。`;
     if (!isWorkspace && bot) {
       if (bot.systemPrompt) parts.push(`[角色设定]\n${bot.systemPrompt}`);
       const skillBlock = readBotSkill(bot);
       if (skillBlock) parts.push(skillBlock);
-      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「${bot.name}」专属1对1对话${projectNote}。`);
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「${bot.name}」专属1对1对话${projectNote}。${browserHint}`);
     } else {
-      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「工作台独立会话」${projectNote}。`);
+      parts.push(`[运行环境] 当前正在设备「${NODE_NAME}」（${os.platform()}）上通过 TalkTalk 进行「工作台独立会话」${projectNote}。${browserHint}`);
     }
   }
 
@@ -543,6 +545,66 @@ function handleMediaRead(msg) {
     }
   } catch (err) {
     sendJson({ type: "media_chunk", reqId, ok: false, status: 500, error: err.message });
+  }
+}
+
+function normalizeLocalFilePath(rawPath) {
+  let p = String(rawPath || "").trim();
+  if (!p) return "";
+  // Strip #L10-L20 anchor suffixes
+  p = p.replace(/#.*$/, "");
+  if (/^file:\/\//i.test(p)) {
+    try {
+      p = decodeURIComponent(p.replace(/^file:\/\//i, ""));
+    } catch {
+      p = p.replace(/^file:\/\//i, "");
+    }
+    // On Windows file:///C:/... becomes /C:/...
+    if (process.platform === "win32" && /^\/[A-Za-z]:/.test(p)) {
+      p = p.slice(1);
+    }
+  }
+  p = expandHome(p);
+  return path.normalize(p);
+}
+
+function handleFileAction(msg) {
+  const { reqId, action, filePath } = msg;
+  const resolved = normalizeLocalFilePath(filePath);
+  if (!resolved) {
+    sendJson({ type: "file_action_result", reqId, ok: false, error: "无效文件路径" });
+    return;
+  }
+  if (!fs.existsSync(resolved)) {
+    sendJson({ type: "file_action_result", reqId, ok: false, error: `本机找不到该文件：${resolved}` });
+    return;
+  }
+  try {
+    if (action === "reveal") {
+      if (process.platform === "darwin") {
+        spawn("open", ["-R", resolved], { stdio: "ignore", detached: true }).unref();
+      } else if (process.platform === "win32") {
+        spawn("explorer.exe", [`/select,${resolved}`], { stdio: "ignore", detached: true, windowsHide: false }).unref();
+      } else {
+        spawn("xdg-open", [path.dirname(resolved)], { stdio: "ignore", detached: true }).unref();
+      }
+      sendJson({ type: "file_action_result", reqId, ok: true, message: "已在访达 / 资源管理器中定位该文件" });
+      return;
+    }
+    if (action === "open") {
+      if (process.platform === "darwin") {
+        spawn("open", [resolved], { stdio: "ignore", detached: true }).unref();
+      } else if (process.platform === "win32") {
+        spawn("cmd.exe", ["/c", "start", "", resolved], { stdio: "ignore", detached: true, windowsHide: true }).unref();
+      } else {
+        spawn("xdg-open", [resolved], { stdio: "ignore", detached: true }).unref();
+      }
+      sendJson({ type: "file_action_result", reqId, ok: true, message: "已使用系统默认应用打开" });
+      return;
+    }
+    sendJson({ type: "file_action_result", reqId, ok: false, error: "不支持的文件操作" });
+  } catch (err) {
+    sendJson({ type: "file_action_result", reqId, ok: false, error: err.message || "执行文件操作失败" });
   }
 }
 
@@ -1026,6 +1088,29 @@ function maybeAutoCompactSession(sessionKey, kind, actorName) {
   });
 }
 
+const supersededTasks = new Set();
+
+function forceKillChild(child) {
+  if (!child || child.killed) return;
+  try {
+    if (process.platform === "win32" && child.pid) {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } else {
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+        } catch {}
+      }, 1200);
+    }
+  } catch {}
+}
+
 function enqueueSessionTask(msg) {
   const sessionKey = resolveTaskSessionKey(msg);
   let qState = sessionTaskQueues.get(sessionKey);
@@ -1034,6 +1119,30 @@ function enqueueSessionTask(msg) {
     sessionTaskQueues.set(sessionKey, qState);
   }
   if (qState.runningTaskId) {
+    if (msg.interrupt) {
+      const prevTaskId = qState.runningTaskId;
+      supersededTasks.add(prevTaskId);
+      qState.queue.unshift(msg);
+      const prevChild = runningChildren.get(prevTaskId);
+      console.log(`[runner] interrupting task ${prevTaskId.slice(0, 8)} with ${msg.taskId.slice(0, 8)} for ${sessionKey}`);
+      sendJson({
+        type: "task_status",
+        taskId: msg.taskId,
+        statusText: "正在接管上一轮任务...",
+      });
+      if (prevChild) {
+        forceKillChild(prevChild);
+      } else {
+        // Fallback if child handle already exited
+        qState.runningTaskId = null;
+        const nextMsg = qState.queue.shift();
+        if (nextMsg) {
+          qState.runningTaskId = nextMsg.taskId;
+          runTask(nextMsg);
+        }
+      }
+      return;
+    }
     qState.queue.push(msg);
     const ahead = qState.queue.length;
     console.log(`[runner] queued task ${msg.taskId.slice(0, 8)} for ${sessionKey} (ahead=${ahead})`);
@@ -1359,8 +1468,27 @@ function runTask(msg) {
     finishSessionSlot(sessionKey, taskId, kind, displayActor);
   };
 
+  const finishInterrupted = (partialText) => {
+    if (doneSent) return;
+    doneSent = true;
+    stopThinkingTail();
+    runningChildren.delete(taskId);
+    supersededTasks.delete(taskId);
+    sendJson({
+      type: "task_interrupted",
+      taskId,
+      text: partialText || textAcc || "",
+      durationSec: (Date.now() - startTs) / 1000,
+    });
+    finishSessionSlot(sessionKey, taskId, kind, displayActor);
+  };
+
   const finishError = (errText) => {
     if (doneSent) return;
+    if (supersededTasks.has(taskId)) {
+      finishInterrupted(textAcc);
+      return;
+    }
     doneSent = true;
     stopThinkingTail();
     runningChildren.delete(taskId);
@@ -1450,6 +1578,10 @@ function runTask(msg) {
   child.on("close", (code, signal) => {
     if (stdoutBuf.trim()) handleLine(stdoutBuf);
     if (doneSent) return;
+    if (supersededTasks.has(taskId)) {
+      finishInterrupted(textAcc);
+      return;
+    }
     if (signal === "SIGTERM" || signal === "SIGKILL") {
       finishDone(textAcc ? `${textAcc}\n\n（已手动停止）` : "（已停止生成）");
       return;
@@ -1825,6 +1957,11 @@ async function connectRelay() {
       return;
     }
 
+    if (msg.type === "file_action") {
+      handleFileAction(msg);
+      return;
+    }
+
     if (msg.type === "refresh_accounts") {
       syncAccountsToRelay({ forceRefresh: Boolean(msg.forceRefresh) }).then((res) => {
         if (msg.requestId) {
@@ -1869,7 +2006,7 @@ async function connectRelay() {
       const child = runningChildren.get(msg.taskId);
       if (child) {
         console.log(`[runner] cancelling task ${msg.taskId.slice(0, 8)}`);
-        try { child.kill("SIGTERM"); } catch {}
+        forceKillChild(child);
       }
       return;
     }

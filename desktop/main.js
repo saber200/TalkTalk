@@ -1,8 +1,13 @@
 import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, Menu, Tray, nativeImage, shell } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, webContents } from "electron";
+
+const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -12,6 +17,7 @@ const OUT_LOG_PATH = path.join(DATA_DIR, "runner.out.log");
 const ERR_LOG_PATH = path.join(DATA_DIR, "runner.err.log");
 const DESKTOP_CFG_PATH = path.join(DATA_DIR, "desktop_config.json");
 const ICON_PATH = path.join(ROOT_DIR, "relay", "public", "icon-512.png");
+const MAC_DOCK_ICON_PATH = path.join(__dirname, "icon-mac.png");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -69,9 +75,10 @@ function saveDesktopConfig(cfg) {
 
 const desktopCfg = loadDesktopConfig();
 let ephemeralMode =
-  process.argv.includes("--ephemeral") ||
-  Boolean(desktopCfg.ephemeral) ||
-  /^(1|true|yes)$/i.test(String(process.env.TALKTALK_EPHEMERAL || ""));
+  typeof desktopCfg.ephemeral === "boolean"
+    ? desktopCfg.ephemeral
+    : process.argv.includes("--ephemeral") ||
+      /^(1|true|yes)$/i.test(String(process.env.TALKTALK_EPHEMERAL || ""));
 
 let mainWindow = null;
 let tray = null;
@@ -81,6 +88,8 @@ let runnerRestartTimer = null;
 let runnerPaused = false;
 let isQuitting = false;
 let runnerState = "stopped"; // "running" | "starting" | "paused" | "stopped"
+
+app.setName("TalkTalk");
 
 // Single instance lock so double-clicking desktop icon won't spawn duplicate runners
 const gotLock = app.requestSingleInstanceLock();
@@ -132,6 +141,7 @@ function startRunner() {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
+      TALKTALK_EPHEMERAL: ephemeralMode ? "1" : "0",
     },
     stdio: ["ignore", outFd, errFd],
     windowsHide: true,
@@ -208,12 +218,43 @@ function createWindow() {
     backgroundColor: "#141418",
     autoHideMenuBar: true,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+    ...(process.platform === "darwin" ? { trafficLightPosition: { x: 14, y: 14 } } : {}),
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: true,
     },
   });
+
+  if (process.platform === "darwin") {
+    mainWindow.webContents.on("did-finish-load", () => {
+      mainWindow?.webContents
+        .insertCSS(`
+          header,
+          aside > div:first-child {
+            -webkit-app-region: drag;
+            user-select: none;
+          }
+          header button,
+          header a,
+          header input,
+          header select,
+          header textarea,
+          header [role="button"],
+          aside > div:first-child button,
+          aside > div:first-child a,
+          aside > div:first-child input {
+            -webkit-app-region: no-drag;
+          }
+          aside > div:first-child {
+            padding-top: 36px !important;
+          }
+        `)
+        .catch(() => {});
+    });
+  }
 
   mainWindow.loadURL(WEB_URL);
 
@@ -235,8 +276,9 @@ function createWindow() {
 }
 
 function getTrayIcon() {
-  if (!fs.existsSync(ICON_PATH)) return nativeImage.createEmpty();
-  const img = nativeImage.createFromPath(ICON_PATH);
+  const p = fs.existsSync(MAC_DOCK_ICON_PATH) ? MAC_DOCK_ICON_PATH : ICON_PATH;
+  if (!fs.existsSync(p)) return nativeImage.createEmpty();
+  const img = nativeImage.createFromPath(p);
   return img.resize({ width: process.platform === "darwin" ? 18 : 24, height: process.platform === "darwin" ? 18 : 24 });
 }
 
@@ -320,16 +362,113 @@ function refreshTrayMenu() {
   tray.setContextMenu(menu);
 }
 
+// ---- Localhost-only Browser Control Bridge (127.0.0.1:3108) ----
+const pendingBrowserCmds = new Map();
+let browserBridgeServer = null;
+
+ipcMain.on("browser-cmd-result", (_event, payload) => {
+  const reqId = payload?.reqId;
+  if (!reqId) return;
+  const pending = pendingBrowserCmds.get(reqId);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pendingBrowserCmds.delete(reqId);
+  pending.resolve(payload);
+});
+
+ipcMain.handle("browser-capture-webview", async (_event, wcId) => {
+  try {
+    const wc = webContents.fromId(Number(wcId));
+    if (!wc || wc.isDestroyed()) return { ok: false, error: "浏览器视图未就绪" };
+    const img = await wc.capturePage();
+    const dir = path.join(os.tmpdir(), "talktalk-browser-shots");
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, `shot-${Date.now()}.png`);
+    fs.writeFileSync(filePath, img.toPNG());
+    return { ok: true, path: filePath };
+  } catch (err) {
+    return { ok: false, error: err?.message || "截屏失败" };
+  }
+});
+
+function startBrowserBridgeServer() {
+  if (browserBridgeServer) return;
+  browserBridgeServer = http.createServer((req, res) => {
+    const send = (status, obj) => {
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.method === "GET" && req.url === "/health") {
+      send(200, { ok: true, windowReady: Boolean(mainWindow && !mainWindow.isDestroyed()) });
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/cmd") {
+      let bodyStr = "";
+      req.on("data", (c) => {
+        bodyStr += c.toString("utf8");
+        if (bodyStr.length > 512 * 1024) req.destroy();
+      });
+      req.on("end", () => {
+        let parsed = {};
+        try {
+          parsed = JSON.parse(bodyStr || "{}");
+        } catch {
+          send(400, { ok: false, error: "Invalid JSON" });
+          return;
+        }
+        if (!mainWindow || mainWindow.isDestroyed()) {
+          createWindow();
+        }
+        if (!mainWindow || mainWindow.isDestroyed()) {
+          send(503, { ok: false, error: "TalkTalk 桌面窗口未就绪" });
+          return;
+        }
+        const reqId = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          pendingBrowserCmds.delete(reqId);
+          send(504, { ok: false, error: "等待右侧浏览器响应超时" });
+        }, 20_000);
+        pendingBrowserCmds.set(reqId, {
+          timer,
+          resolve: (result) => send(result?.ok === false ? 400 : 200, result),
+        });
+        mainWindow.webContents.send("browser-cmd", {
+          reqId,
+          action: String(parsed.action || ""),
+          params: parsed.params || {},
+        });
+      });
+      return;
+    }
+
+    send(404, { ok: false, error: "Not Found" });
+  });
+
+  browserBridgeServer.on("error", (err) => {
+    console.warn("[desktop] browser bridge listen error:", err.message);
+  });
+  browserBridgeServer.listen(BROWSER_BRIDGE_PORT, "127.0.0.1");
+}
+
 app.on("second-instance", () => {
   createWindow();
 });
 
 app.whenReady().then(() => {
+  const dockIconPath = fs.existsSync(MAC_DOCK_ICON_PATH) ? MAC_DOCK_ICON_PATH : ICON_PATH;
+  if (process.platform === "darwin" && app.dock && fs.existsSync(dockIconPath)) {
+    try {
+      app.dock.setIcon(nativeImage.createFromPath(dockIconPath));
+    } catch {}
+  }
   tray = new Tray(getTrayIcon());
   tray.on("click", () => createWindow());
   tray.on("double-click", () => createWindow());
   refreshTrayMenu();
 
+  startBrowserBridgeServer();
   startRunner();
   createWindow();
 
@@ -340,6 +479,10 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  if (browserBridgeServer) {
+    try { browserBridgeServer.close(); } catch {}
+    browserBridgeServer = null;
+  }
   stopRunner();
 });
 

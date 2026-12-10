@@ -14,6 +14,8 @@ const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 const DOCS_DIR = path.join(DATA_DIR, "docs");
 const CLOUD_SKILLS_DIR = path.join(DATA_DIR, "skills");
 const CLOUD_SKILLS_CATALOG_FILE = path.join(DATA_DIR, "skills-catalog.json");
+const PLUGINS_DIR = path.join(DATA_DIR, "plugins");
+const PLUGINS_STATE_FILE = path.join(DATA_DIR, "plugins-state.json");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const PROJECTS_FILE = path.join(DATA_DIR, "projects.json");
@@ -35,6 +37,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(DOCS_DIR, { recursive: true });
 fs.mkdirSync(CLOUD_SKILLS_DIR, { recursive: true });
+fs.mkdirSync(PLUGINS_DIR, { recursive: true });
 
 function normalizeDocPathForKey(raw) {
   let s = String(raw || "").trim();
@@ -739,6 +742,376 @@ function resolveCloudSkillForText(userText) {
   }
 }
 
+// ---- Cloud-Hosted Modular Plugin System (Capabilities + Controlled UI Slots) ----
+const FOCUS_PANEL_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    background: transparent; color: #1c1917;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f3ef; }
+    .card { background: rgba(255,255,255,0.04) !important; border-color: rgba(255,255,255,0.09) !important; }
+    textarea { background: rgba(0,0,0,0.22) !important; color: #f5f3ef !important; border-color: rgba(255,255,255,0.1) !important; }
+    .muted { color: #9c968e !important; }
+    button.sec { background: rgba(255,255,255,0.08) !important; color: #e7e5e4 !important; }
+  }
+  .card {
+    border: 1px solid rgba(28,25,23,0.09); border-radius: 18px;
+    background: rgba(255,255,255,0.75); padding: 16px; margin-bottom: 14px;
+  }
+  .title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+  .muted { font-size: 12px; color: #78716c; }
+  .timer { font-size: 42px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; margin: 10px 0 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    border: 0; border-radius: 999px; padding: 7px 14px; font-size: 12.5px; font-weight: 500;
+    cursor: pointer; transition: opacity .15s ease, transform .15s ease;
+  }
+  button:active { transform: scale(0.96); }
+  button.pri { background: #c27835; color: #fff; }
+  button.sec { background: rgba(28,25,23,0.07); color: #292524; }
+  textarea {
+    width: 100%; min-height: 180px; border-radius: 12px; border: 1px solid rgba(28,25,23,0.1);
+    padding: 10px 12px; font-size: 13px; line-height: 1.65; resize: vertical; outline: none;
+    background: rgba(255,255,255,0.85); color: #1c1917;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="title">专注番茄钟（UI 插件沙盒示范）</div>
+    <div class="muted">由插件 muse-focus-studio 注入右侧工作栏，沙盒隔离运行，卸载即干净消失。</div>
+    <div id="clock" class="timer">25:00</div>
+    <div class="row">
+      <button class="pri" id="toggle">开始专注</button>
+      <button class="sec" id="reset">重置 25:00</button>
+      <button class="sec" id="short">休息 05:00</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="title">灵感速记便签（自动本地保存）</div>
+    <textarea id="note" placeholder="随时记下灵感、台词或待办，自动保存在本机..."></textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="sec" id="sendToChat">发送到 TalkTalk 输入框</button>
+    </div>
+  </div>
+<script>
+  let left = 25 * 60, timer = null;
+  const clock = document.getElementById("clock");
+  const toggleBtn = document.getElementById("toggle");
+  const render = () => {
+    const m = String(Math.floor(left / 60)).padStart(2, "0");
+    const s = String(left % 60).padStart(2, "0");
+    clock.textContent = m + ":" + s;
+  };
+  toggleBtn.onclick = () => {
+    if (timer) { clearInterval(timer); timer = null; toggleBtn.textContent = "继续专注"; return; }
+    toggleBtn.textContent = "暂停";
+    timer = setInterval(() => {
+      if (left > 0) { left--; render(); }
+      else { clearInterval(timer); timer = null; toggleBtn.textContent = "完成！再来一轮"; }
+    }, 1000);
+  };
+  document.getElementById("reset").onclick = () => { clearInterval(timer); timer = null; left = 25 * 60; toggleBtn.textContent = "开始专注"; render(); };
+  document.getElementById("short").onclick = () => { clearInterval(timer); timer = null; left = 5 * 60; toggleBtn.textContent = "开始休息"; render(); };
+  const note = document.getElementById("note");
+  note.value = localStorage.getItem("tt_plugin_focus_note") || "";
+  note.oninput = () => localStorage.setItem("tt_plugin_focus_note", note.value);
+  document.getElementById("sendToChat").onclick = () => {
+    if (!note.value.trim()) return;
+    window.parent.postMessage({ type: "talktalk_plugin_insert_prompt", text: note.value.trim() }, "*");
+  };
+  render();
+</script>
+</body>
+</html>`;
+
+const BUILTIN_PLUGIN_SEEDS = [
+  {
+    id: "creative-studio",
+    manifest: {
+      id: "creative-studio",
+      name: "影视与短片创作包",
+      version: "1.0.0",
+      description: "整合即梦漫剧、即梦画布、LibTV、故事创作、导演运镜与视频拉片 6 大技能，并在输入框注入快捷创作按钮。",
+      category: "能力包",
+      permissionLevel: "L2",
+      permissionSummary: "读写本地创作素材与调用生图/视频 CLI（扣积分或花钱前必先确认）",
+      defaultEnabled: true,
+      defaultScopes: ["all"],
+      capabilities: {
+        skills: [
+          "jimeng-drama",
+          "dreamina-canvas-cli",
+          "libtv-cli",
+          "laotang-storycraft-zh",
+          "导演运镜与机位构图",
+          "video-link-analyzer",
+        ],
+        mcpServers: [],
+      },
+      ui: {
+        composerTools: [
+          {
+            id: "quick-video-analyze",
+            label: "拉片拆解",
+            icon: "Film",
+            promptTemplate: "/video-link-analyzer 帮我拉一下这个视频并拆解它的前3秒钩子与节奏：",
+          },
+          {
+            id: "quick-storyboard",
+            label: "导演分镜",
+            icon: "Clapperboard",
+            promptTemplate: "/导演运镜与机位构图 帮我把这段剧情翻译成竖屏 9:16 分镜与机位方案：",
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: "thinking-advisors",
+    manifest: {
+      id: "thinking-advisors",
+      name: "思维视角与人物蒸馏包",
+      version: "1.0.0",
+      description: "打包女娲造人、马斯克第一性原理视角与蒂姆·波顿暗黑美学视角，一键切入大师思维框架。",
+      category: "能力包",
+      permissionLevel: "L1",
+      permissionSummary: "只读思维框架与深度分析（不改本地文件、不扣费）",
+      defaultEnabled: true,
+      defaultScopes: ["all"],
+      capabilities: {
+        skills: ["huashu-nuwa", "elon-musk-perspective", "tim-burton-perspective"],
+        mcpServers: [],
+      },
+      ui: {
+        composerTools: [
+          {
+            id: "quick-first-principles",
+            label: "第一性原理",
+            icon: "Orbit",
+            promptTemplate: "/elon-musk-perspective 请用第一性原理和成本结构帮我拆解这个问题：",
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: "ops-efficiency",
+    manifest: {
+      id: "ops-efficiency",
+      name: "平台运营与运维工具包",
+      version: "1.0.0",
+      description: "打包抖音开放平台 CLI、腾讯云轻量服务器运维专家与 Skill 脱水重构器。",
+      category: "能力包",
+      permissionLevel: "L3",
+      permissionSummary: "涉及云主机运维与平台接口调用（变更/外发/删除操作受硬审批约束）",
+      defaultEnabled: true,
+      defaultScopes: ["all"],
+      capabilities: {
+        skills: ["douyin-open-cli", "tencent-lighthouse-expert", "skill-distiller"],
+        mcpServers: [],
+      },
+      ui: {},
+    },
+  },
+  {
+    id: "muse-focus-studio",
+    manifest: {
+      id: "muse-focus-studio",
+      name: "暖砂胶片皮肤 & 专注工作台",
+      version: "1.0.0",
+      description: "界面可编辑插槽示范插件：启用后立即热切换暖砂胶片配色，并在顶栏和右侧工作栏注入沙盒「专注番茄钟与灵感便签」。",
+      category: "界面扩展",
+      permissionLevel: "L1",
+      permissionSummary: "仅修改 CSS 主题变量与挂载隔离沙盒右侧面板，零代码侵入主进程",
+      defaultEnabled: false,
+      defaultScopes: ["all"],
+      capabilities: {
+        skills: [],
+        mcpServers: [],
+      },
+      ui: {
+        themeTokens: {
+          light: {
+            "--bg-canvas": "#f9f4ec",
+            "--bg-sidebar": "#f0e7da",
+            "--bg-surface": "#fffdf9",
+            "--bg-bubble-user": "#2c221b",
+          },
+          dark: {
+            "--bg-canvas": "#14110f",
+            "--bg-sidebar": "#1b1613",
+            "--bg-surface": "#231d19",
+            "--bg-bubble-user": "#f3e5d3",
+            "--text-bubble-user": "#1b1613",
+          },
+        },
+        headerActions: [
+          {
+            id: "open-focus-panel",
+            label: "专注台",
+            icon: "Timer",
+            actionType: "open_panel",
+            panelId: "muse-focus-studio:focus-board",
+          },
+        ],
+        rightPanelTabs: [
+          {
+            id: "muse-focus-studio:focus-board",
+            label: "专注台",
+            icon: "Timer",
+            entry: "focus.html",
+          },
+        ],
+      },
+    },
+    files: {
+      "focus.html": FOCUS_PANEL_HTML,
+    },
+  },
+];
+
+function ensureBuiltinPluginsSeeded() {
+  for (const seed of BUILTIN_PLUGIN_SEEDS) {
+    const dir = path.join(PLUGINS_DIR, seed.id);
+    const manifestPath = path.join(dir, "plugin.json");
+    if (!fs.existsSync(manifestPath)) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(manifestPath, JSON.stringify(seed.manifest, null, 2), "utf8");
+    }
+    if (seed.files) {
+      for (const [fname, content] of Object.entries(seed.files)) {
+        const fpath = path.join(dir, fname);
+        if (!fs.existsSync(fpath)) {
+          fs.writeFileSync(fpath, content, "utf8");
+        }
+      }
+    }
+  }
+}
+
+ensureBuiltinPluginsSeeded();
+
+function loadPluginStates() {
+  try {
+    if (fs.existsSync(PLUGINS_STATE_FILE)) {
+      return JSON.parse(fs.readFileSync(PLUGINS_STATE_FILE, "utf8")) || {};
+    }
+  } catch {}
+  return {};
+}
+
+function savePluginStates(stateObj) {
+  const tmp = PLUGINS_STATE_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(stateObj, null, 2), "utf8");
+  fs.renameSync(tmp, PLUGINS_STATE_FILE);
+}
+
+function loadPlugins() {
+  if (!fs.existsSync(PLUGINS_DIR)) return [];
+  const states = loadPluginStates();
+  const entries = fs.readdirSync(PLUGINS_DIR, { withFileTypes: true });
+  const list = [];
+
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+    const manifestPath = path.join(PLUGINS_DIR, ent.name, "plugin.json");
+    if (!fs.existsSync(manifestPath)) continue;
+    try {
+      const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const id = String(m.id || ent.name).trim();
+      const saved = states[id] || {};
+      const enabled =
+        typeof saved.enabled === "boolean"
+          ? saved.enabled
+          : m.defaultEnabled !== false;
+      const scopes = Array.isArray(saved.scopes) && saved.scopes.length > 0
+        ? saved.scopes
+        : Array.isArray(m.defaultScopes) && m.defaultScopes.length > 0
+          ? m.defaultScopes
+          : ["all"];
+
+      const ui = m.ui && typeof m.ui === "object" ? m.ui : {};
+      const rightPanelTabs = Array.isArray(ui.rightPanelTabs)
+        ? ui.rightPanelTabs.map((t) => ({
+            ...t,
+            url: t.entry
+              ? `/api/plugins/${encodeURIComponent(id)}/panel/${encodeURIComponent(t.entry)}`
+              : t.url || "",
+          }))
+        : [];
+
+      list.push({
+        id,
+        name: String(m.name || id),
+        version: String(m.version || "1.0.0"),
+        description: String(m.description || ""),
+        category: String(m.category || "能力包"),
+        permissionLevel: String(m.permissionLevel || "L1"),
+        permissionSummary: String(m.permissionSummary || ""),
+        enabled,
+        scopes,
+        capabilities: {
+          skills: Array.isArray(m.capabilities?.skills) ? m.capabilities.skills : [],
+          mcpServers: Array.isArray(m.capabilities?.mcpServers) ? m.capabilities.mcpServers : [],
+        },
+        ui: {
+          themeTokens: ui.themeTokens || null,
+          headerActions: Array.isArray(ui.headerActions) ? ui.headerActions : [],
+          composerTools: Array.isArray(ui.composerTools) ? ui.composerTools : [],
+          rightPanelTabs,
+        },
+      });
+    } catch (err) {
+      console.warn("[relay] failed to parse plugin:", ent.name, err.message);
+    }
+  }
+
+  list.sort((a, b) => {
+    if (a.category !== b.category) return a.category === "能力包" ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+  return list;
+}
+
+function isPluginActiveForSession(plugin, session) {
+  if (!plugin || !plugin.enabled) return false;
+  const scopes = Array.isArray(plugin.scopes) ? plugin.scopes : ["all"];
+  if (scopes.includes("all")) return true;
+  if (!session) return false;
+  if (session.kind === "workspace") return scopes.includes("workspace");
+  if (session.kind === "assistant" && session.botId) {
+    return scopes.includes(`assistant:${session.botId}`);
+  }
+  return false;
+}
+
+function isSkillAllowedByPlugins(skillId, skillName, session) {
+  const plugins = loadPlugins();
+  const owners = plugins.filter((p) =>
+    (p.capabilities?.skills || []).some(
+      (s) => s.toLowerCase() === String(skillId).toLowerCase() || s.toLowerCase() === String(skillName).toLowerCase()
+    )
+  );
+  // If a skill isn't owned by any plugin package, allow it by default
+  if (owners.length === 0) return true;
+  // Otherwise at least one owning plugin must be enabled and mounted for this session
+  return owners.some((p) => isPluginActiveForSession(p, session));
+}
+
+function broadcastPlugins() {
+  broadcastClients({ type: "plugins_update", plugins: loadPlugins() });
+}
+
 // ---- Bots, Sessions & Models ----
 function loadBots() {
   if (!fs.existsSync(BOTS_DIR)) return [];
@@ -1066,8 +1439,21 @@ const runners = new Map();
 const activeTasks = new Map();
 // Pending media chunk requests: reqId -> { resolve, reject, timer }
 const pendingMediaRequests = new Map();
+const pendingFileActionRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
+
+function requestRunnerFileAction(runner, action, filePath) {
+  return new Promise((resolve, reject) => {
+    const reqId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      pendingFileActionRequests.delete(reqId);
+      reject(new Error("设备响应文件操作超时"));
+    }, 10_000);
+    pendingFileActionRequests.set(reqId, { resolve, reject, timer });
+    safeSend(runner.ws, { type: "file_action", reqId, action, filePath });
+  });
+}
 
 function requestRunnerMediaChunk(runner, filePath, start = 0, end = null) {
   return new Promise((resolve, reject) => {
@@ -1141,7 +1527,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [] }) {
+function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -1252,8 +1638,12 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     }
   }
 
-  // Hydrate cloud-hosted skill if user invoked /<cloud-skill>
-  const cloudSkill = resolveCloudSkillForText(userText);
+  // Hydrate cloud-hosted skill if user invoked /<cloud-skill> (respecting plugin power switch & scopes)
+  const rawCloudSkill = resolveCloudSkillForText(userText);
+  const cloudSkill =
+    rawCloudSkill && isSkillAllowedByPlugins(rawCloudSkill.id, rawCloudSkill.name, session)
+      ? rawCloudSkill
+      : null;
 
   safeSend(runner.ws, {
     type: "run_task",
@@ -1269,6 +1659,7 @@ function dispatchTurn({ session, nodeId, model, userText, userSeq = null, sender
     userText,
     attachments: runnerAttachments,
     cloudSkill,
+    interrupt: Boolean(interrupt),
     senderLabel,
     targetSeq: botMsg.seq,
     missedMessages,
@@ -1302,6 +1693,16 @@ function handleRunnerEvent(runner, msg) {
     if (pending) {
       clearTimeout(pending.timer);
       pendingMediaRequests.delete(msg.reqId);
+      pending.resolve(msg);
+    }
+    return;
+  }
+
+  if (msg.type === "file_action_result" && msg.reqId) {
+    const pending = pendingFileActionRequests.get(msg.reqId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingFileActionRequests.delete(msg.reqId);
       pending.resolve(msg);
     }
     return;
@@ -1580,6 +1981,56 @@ function handleRunnerEvent(runner, msg) {
       delta: msg.delta || "",
       statusText: msg.statusText || "",
     });
+    return;
+  }
+
+  if (msg.type === "task_interrupted") {
+    runner.busyTasks.delete(task.taskId);
+    activeTasks.delete(task.taskId);
+    broadcastNodes();
+
+    const partialText = String(msg.text || task.textAcc || "").trim();
+    if (!partialText) {
+      // Silently remove empty placeholder bubble for seamless interruption
+      const list = historyByRoom[task.sessionId];
+      if (Array.isArray(list)) {
+        const idx = list.findIndex((m) => m.id === task.messageId);
+        if (idx >= 0) {
+          list.splice(idx, 1);
+          scheduleSaveHistory();
+        }
+      }
+      broadcastClients({
+        type: "message_remove",
+        sessionId: task.sessionId,
+        roomId: task.sessionId,
+        messageId: task.messageId,
+      });
+    } else {
+      const donePatch = {
+        id: task.messageId,
+        sessionId: task.sessionId,
+        roomId: task.sessionId,
+        text: partialText,
+        thinking: task.thinkingAcc || undefined,
+        streaming: false,
+        statusText: "",
+        durationSec: msg.durationSec || null,
+        error: false,
+      };
+      appendMessage(task.sessionId, donePatch);
+      broadcastClients({
+        type: "message_done",
+        sessionId: task.sessionId,
+        roomId: task.sessionId,
+        messageId: task.messageId,
+        taskId: task.taskId,
+        text: partialText,
+        thinking: task.thinkingAcc || undefined,
+        durationSec: msg.durationSec || null,
+        error: false,
+      });
+    }
     return;
   }
 
@@ -1951,6 +2402,10 @@ function handleClientEvent(ws, user, msg) {
     });
     broadcastClients({ type: "message_new", message: userMsg });
 
+    // Assistant mode defaults to seamless interrupt (personal agent feel);
+    // Workspace mode only interrupts when explicitly requested (e.g. clicking "Send Now" on queued message)
+    const shouldInterrupt = sess.kind === "assistant" ? true : Boolean(msg.interrupt);
+
     dispatchTurn({
       session: sess,
       nodeId: msg.nodeId || null,
@@ -1959,6 +2414,7 @@ function handleClientEvent(ws, user, msg) {
       userSeq: userMsg.seq,
       senderLabel: "老板",
       attachments,
+      interrupt: shouldInterrupt,
     });
     return;
   }
@@ -2545,6 +3001,115 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ---- Authenticated Device Local File Action API (Reveal in Finder/Explorer, Open) ----
+  if (relPath === "/api/file/action" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const nodeId = String(body.nodeId || "").trim();
+      const action = String(body.action || "").trim();
+      const filePath = String(body.path || "").trim();
+      if (!filePath || !["reveal", "open"].includes(action)) {
+        sendJson(res, 400, { error: "参数无效" });
+        return;
+      }
+      const runner = (nodeId && runners.get(nodeId)) || pickRunner(nodeId);
+      if (!runner) {
+        sendJson(res, 503, { error: "目标设备当前不在线，无法执行本机定位" });
+        return;
+      }
+      const result = await requestRunnerFileAction(runner, action, filePath);
+      if (!result?.ok) {
+        sendJson(res, 400, { error: result?.error || "文件操作失败" });
+        return;
+      }
+      sendJson(res, 200, { ok: true, message: result.message || "已完成" });
+    } catch (err) {
+      sendJson(res, 502, { error: err.message || "文件操作失败" });
+    }
+    return;
+  }
+
+  // ---- Authenticated Cloud Plugins APIs ----
+  if (relPath === "/api/plugins" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    sendJson(res, 200, { plugins: loadPlugins() });
+    return;
+  }
+
+  if (relPath === "/api/plugins/state" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const id = String(body.id || "").trim();
+      if (!id) {
+        sendJson(res, 400, { error: "缺少插件 id" });
+        return;
+      }
+      const states = loadPluginStates();
+      const prev = states[id] || {};
+      const next = { ...prev };
+      if (typeof body.enabled === "boolean") next.enabled = body.enabled;
+      if (Array.isArray(body.scopes)) {
+        next.scopes = body.scopes.map((s) => String(s).trim()).filter(Boolean);
+        if (next.scopes.length === 0) next.scopes = ["all"];
+      }
+      states[id] = next;
+      savePluginStates(states);
+      const updated = loadPlugins();
+      broadcastPlugins();
+      sendJson(res, 200, { ok: true, plugins: updated });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message || "更新插件状态失败" });
+    }
+    return;
+  }
+
+  if (relPath.startsWith("/api/plugins/") && relPath.includes("/panel/") && req.method === "GET") {
+    const queryToken = parsed.searchParams.get("token") || "";
+    const user = getBearerUser(req) || verifySessionToken(queryToken);
+    if (!user) {
+      res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Unauthorized");
+      return;
+    }
+    const rest = relPath.slice("/api/plugins/".length);
+    const [pluginIdRaw, marker, ...fileParts] = rest.split("/");
+    const pluginId = path.basename(decodeURIComponent(pluginIdRaw || ""));
+    const fileName = path.basename(decodeURIComponent(fileParts.join("/") || ""));
+    if (marker !== "panel" || !pluginId || !fileName) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+    const pluginDir = path.join(PLUGINS_DIR, pluginId);
+    const fullPath = path.join(pluginDir, fileName);
+    if (!fullPath.startsWith(pluginDir) || !fs.existsSync(fullPath)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    res.writeHead(200, {
+      "Content-Type": MIME[ext] || "text/html; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    fs.createReadStream(fullPath).pipe(res);
+    return;
+  }
+
   // ---- Authenticated Cloud Skills API ----
   if (relPath === "/api/skills" && req.method === "GET") {
     const user = getBearerUser(req);
@@ -2885,6 +3450,7 @@ server.on("upgrade", (req, socket, head) => {
         sessions: publicSessions(),
         projects: projectsByNode,
         cloudSkills: loadCloudSkills(),
+        plugins: loadPlugins(),
         accountsByNode,
         models: MODELS,
         nodes: publicNodes(),
@@ -3075,6 +3641,7 @@ io.on("connection", (rawSocket) => {
       sessions: publicSessions(),
       projects: projectsByNode,
       cloudSkills: loadCloudSkills(),
+      plugins: loadPlugins(),
       accountsByNode,
       models: MODELS,
       nodes: publicNodes(),

@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   ArrowLeftRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   KeyRound,
   Laptop,
   RefreshCw,
@@ -58,6 +60,7 @@ export function DevicesDialog({
 }: DevicesDialogProps) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [expandedAccountsMap, setExpandedAccountsMap] = useState<Record<string, boolean>>({});
   // nodeId -> previous updatedAt timestamp when refresh was clicked
   const [refreshingMap, setRefreshingMap] = useState<Record<string, number>>({});
 
@@ -197,16 +200,8 @@ export function DevicesDialog({
 
         <div className="space-y-2.5">
           <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-muted)]">
-            <span>已授权机器 ({merged.length})</span>
-            {selectedNodeId && (
-              <button
-                type="button"
-                onClick={() => onSelectNode("")}
-                className="text-[12px] text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text-primary)]"
-              >
-                恢复自动选择
-              </button>
-            )}
+            <span>选择当前设备 ({merged.length})</span>
+            <span className="text-[11px] font-normal">点击设备即可切换视角</span>
           </div>
 
           {merged.length === 0 ? (
@@ -216,7 +211,7 @@ export function DevicesDialog({
           ) : (
             <div className="space-y-3">
               {merged.map((n) => {
-                const isSelected = n.online && selectedNodeId === n.nodeId;
+                const isSelected = selectedNodeId === n.nodeId;
                 const isConfirming = confirmRevokeId === n.deviceId;
                 const accState = accountsByNode[n.nodeId];
 
@@ -225,22 +220,21 @@ export function DevicesDialog({
                     key={n.deviceId || n.nodeId}
                     className={cn(
                       "rounded-[18px] border transition-all",
-                      !n.online && "opacity-65",
+                      !n.online && !isSelected && "opacity-75",
                       isSelected
-                        ? "border-emerald-500/40 bg-emerald-500/6"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]"
+                        ? "border-emerald-500/45 bg-emerald-500/8"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] hover:border-[var(--border-strong)]"
                     )}
                   >
                     {/* Device Header Row */}
                     <div
                       onClick={() => {
-                        if (!n.online) return;
-                        onSelectNode(isSelected ? "" : n.nodeId);
+                        if (!isSelected) {
+                          onSelectNode(n.nodeId);
+                        }
+                        onClose();
                       }}
-                      className={cn(
-                        "flex items-center gap-3 p-3.5",
-                        n.online && "cursor-pointer"
-                      )}
+                      className="flex cursor-pointer items-center gap-3 p-3.5"
                     >
                       <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-xs">
                         <Laptop size={16} strokeWidth={1.75} />
@@ -261,9 +255,13 @@ export function DevicesDialog({
                           <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
                             {n.nodeName}
                           </span>
-                          {isSelected && (
+                          {isSelected ? (
                             <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                              默认节点
+                              当前设备
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                              点击切换
                             </span>
                           )}
                         </div>
@@ -312,17 +310,36 @@ export function DevicesDialog({
                       )}
                     </div>
 
-                    {/* Antigravity Tools Accounts Sub-panel (for online devices) */}
-                    {n.online && (
-                      <div className="border-t border-[var(--border-subtle)] px-3.5 py-3">
-                        <div className="mb-2 flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                    {/* Antigravity Tools Accounts Sub-panel (collapsed by default for non-active devices) */}
+                    {n.online && (() => {
+                      const isAccExpanded =
+                        expandedAccountsMap[n.nodeId] !== undefined
+                          ? expandedAccountsMap[n.nodeId]
+                          : isSelected;
+                      return (
+                      <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedAccountsMap((prev) => ({
+                                ...prev,
+                                [n.nodeId]: !isAccExpanded,
+                              }))
+                            }
+                            className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            {isAccExpanded ? (
+                              <ChevronDown size={13} strokeWidth={1.9} />
+                            ) : (
+                              <ChevronRight size={13} strokeWidth={1.9} />
+                            )}
                             <KeyRound size={12.5} strokeWidth={1.8} />
                             <span>
                               Antigravity 账号
                               {accState?.available ? ` (${accState.accounts.length})` : ""}
                             </span>
-                          </div>
+                          </button>
                           {(() => {
                             const isRefreshing = Object.prototype.hasOwnProperty.call(
                               refreshingMap,
@@ -351,6 +368,8 @@ export function DevicesDialog({
                           })()}
                         </div>
 
+                        {isAccExpanded && (
+                        <div className="mt-2.5">
                         {!accState ? (
                           <div className="text-[12px] text-[var(--text-muted)]">
                             当前 Runner 尚未上报账号（请先升级并重启该设备 Runner）。
@@ -443,8 +462,11 @@ export function DevicesDialog({
                             })}
                           </div>
                         )}
+                        </div>
+                        )}
                       </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 );
               })}

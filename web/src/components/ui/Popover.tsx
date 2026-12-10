@@ -45,8 +45,8 @@ export function Popover({
       {open && (
         <div
           className={cn(
-            "absolute z-40 min-w-[210px] rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 animate-fade-up",
-            side === "top" ? "bottom-full mb-2" : "top-full mt-2",
+            "absolute z-40 min-w-[210px] rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 animate-popover-in",
+            side === "top" ? "bottom-full mb-2 origin-bottom" : "top-full mt-2 origin-top",
             align === "left" ? "left-0" : "right-0",
             className
           )}

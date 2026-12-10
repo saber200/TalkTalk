@@ -30,6 +30,57 @@ export interface CloudSkillInfo {
   source?: string;
 }
 
+export interface PluginComposerTool {
+  id: string;
+  label: string;
+  description?: string;
+  promptTemplate: string;
+}
+
+export interface PluginHeaderAction {
+  id: string;
+  label: string;
+  title?: string;
+  action?: "open_panel" | "insert_prompt" | string;
+  actionType?: "open_panel" | "insert_prompt" | string;
+  panelId?: string;
+  promptTemplate?: string;
+}
+
+export interface PluginRightPanelTab {
+  id: string;
+  label: string;
+  entry?: string;
+  url: string;
+}
+
+export interface PluginThemeTokens {
+  light?: Record<string, string>;
+  dark?: Record<string, string>;
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  permissionLevel: "L1" | "L2" | "L3" | string;
+  permissionSummary?: string;
+  enabled: boolean;
+  scopes: string[];
+  capabilities: {
+    skills: string[];
+    mcpServers: string[];
+  };
+  ui: {
+    themeTokens?: PluginThemeTokens | null;
+    headerActions: PluginHeaderAction[];
+    composerTools: PluginComposerTool[];
+    rightPanelTabs: PluginRightPanelTab[];
+  };
+}
+
 export interface AccountQuota {
   name: string;
   percentage: number | null;
@@ -113,6 +164,13 @@ export interface ChatAttachment {
   filename: string;
   mime: string;
   url: string;
+}
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  attachments: ChatAttachment[];
+  createdAt: number;
 }
 
 export interface ChatMessage {

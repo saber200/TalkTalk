@@ -13,10 +13,12 @@ import {
   Brain,
   Check,
   ChevronDown,
+  Clock,
   Cpu,
   ImagePlus,
   Layers,
   Loader2,
+  Send,
   Slash,
   Sparkles,
   Square,
@@ -33,6 +35,8 @@ import type {
   CloudSkillInfo,
   DeviceInfo,
   ModelInfo,
+  PluginComposerTool,
+  QueuedMessageItem,
   RunnerNode,
   SessionInfo,
 } from "@/types";
@@ -120,9 +124,13 @@ interface ComposerProps {
   onStop: () => void;
   token: string;
   cloudSkills: CloudSkillInfo[];
+  pluginTools?: PluginComposerTool[];
   attachments: ChatAttachment[];
   onAddAttachment: (att: ChatAttachment) => void;
   onRemoveAttachment: (id: string) => void;
+  queuedMessages: QueuedMessageItem[];
+  onSendQueuedNow: (id: string) => void;
+  onRemoveQueued: (id: string) => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
   connected: boolean;
   isBusy: boolean;
@@ -220,9 +228,13 @@ export function Composer({
   onStop,
   token,
   cloudSkills,
+  pluginTools = [],
   attachments,
   onAddAttachment,
   onRemoveAttachment,
+  queuedMessages,
+  onSendQueuedNow,
+  onRemoveQueued,
   onToast,
   connected,
   isBusy,
@@ -322,10 +334,14 @@ export function Composer({
 
   const placeholder =
     session?.kind === "assistant"
-      ? `发消息给 ${activeAssistant?.name || "助理"}…`
-      : invokedBot
-        ? `在当前工作台借用 ${invokedBot.name} 能力…`
-        : "输入想法或任务，Enter 发送…";
+      ? isBusy
+        ? `随时补充或插话，${activeAssistant?.name || "助理"} 将直接接管最新指令…`
+        : `发消息给 ${activeAssistant?.name || "助理"}…`
+      : isBusy
+        ? "当前任务执行中，发送将加入排队（可点「立即发送」打断插队）…"
+        : invokedBot
+          ? `在当前工作台借用 ${invokedBot.name} 能力…`
+          : "输入想法或任务，Enter 发送…";
 
   const parsedModel = useMemo(() => parseModelId(selectedModel), [selectedModel]);
 
@@ -499,10 +515,56 @@ export function Composer({
   return (
     <div className="shrink-0 px-3 pt-1 pb-3 md:px-6 md:pb-5">
       <div className="relative mx-auto max-w-[780px]">
+        {/* Queued Messages Strip (Workspace mode: interrupt & send immediately, or wait in order) */}
+        {queuedMessages.length > 0 && (
+          <div className="mb-2 space-y-1.5 rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/90 px-3 py-2 backdrop-blur-md animate-popover-in origin-bottom">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Clock size={11.5} strokeWidth={1.85} />
+                <span>排队中 ({queuedMessages.length}) · 当前任务结束后自动发送</span>
+              </span>
+            </div>
+            <div className="space-y-1">
+              {queuedMessages.map((q) => (
+                <div
+                  key={q.id}
+                  className="flex items-center gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text-primary)]">
+                    {q.text || (q.attachments.length > 0 ? `[${q.attachments.length} 张图片]` : "")}
+                    {q.text && q.attachments.length > 0 && (
+                      <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                        +{q.attachments.length}图
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSendQueuedNow(q.id)}
+                    title="停掉当前任务，立即插入并处理这条消息"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-bubble-user)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-bubble-user)] transition-opacity hover:opacity-90 active:scale-95"
+                  >
+                    <Send size={10.5} strokeWidth={2} />
+                    <span>立即发送</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveQueued(q.id)}
+                    title="取消排队"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X size={12} strokeWidth={1.9} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Slash Commands & Cloud Skills Popover Menu */}
         {slashMenuOpen && (
           <div
-            className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 backdrop-blur-2xl"
+            className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 backdrop-blur-2xl animate-popover-in origin-bottom"
             style={{ boxShadow: "var(--shadow-popover)" }}
           >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2">
@@ -681,6 +743,33 @@ export function Composer({
             >
               <ImagePlus size={14.5} strokeWidth={1.8} />
             </button>
+
+            {/* Plugin Slot: composer.tools */}
+            {pluginTools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                disabled={!connected || !session}
+                title={tool.description || tool.label}
+                onClick={() => {
+                  const nextVal = value.trim()
+                    ? `${tool.promptTemplate}${value}`
+                    : tool.promptTemplate;
+                  onChange(nextVal);
+                  requestAnimationFrame(() => {
+                    const el = textareaRef.current;
+                    if (el) {
+                      el.focus();
+                      el.setSelectionRange(nextVal.length, nextVal.length);
+                    }
+                  });
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+              >
+                <Sparkles size={11.5} strokeWidth={1.85} className="opacity-75" />
+                <span>{tool.label}</span>
+              </button>
+            ))}
             {/* Workspace Mode: Invoke Assistant Ability Selector */}
             {session?.kind === "workspace" && (
               <div className="inline-flex items-center">
