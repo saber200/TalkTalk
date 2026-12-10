@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { io, type Socket } from "socket.io-client";
 import {
   Archive,
   Menu,
@@ -18,7 +19,7 @@ import { MemoryNetworkView } from "@/components/MemoryNetworkView";
 import { MessageList } from "@/components/MessageList";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
-import { apiUrl, cleanNodeName, cn, wsUrl } from "@/lib/utils";
+import { apiUrl, cleanNodeName, cn } from "@/lib/utils";
 import type {
   BotInfo,
   ChatAttachment,
@@ -120,7 +121,7 @@ export default function App() {
   const [moveNodeId, setMoveNodeId] = useState("");
   const [moveProject, setMoveProject] = useState("");
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const wsRef = useRef<Socket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const tokenRef = useRef(token);
   tokenRef.current = token;
@@ -163,8 +164,8 @@ export default function App() {
   }, []);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify(payload));
+    if (wsRef.current && wsRef.current.connected) {
+      wsRef.current.emit("msg", payload);
     }
   }, []);
 
@@ -312,36 +313,64 @@ export default function App() {
       }
       if (wsRef.current) {
         try {
-          wsRef.current.close();
+          wsRef.current.disconnect();
         } catch {
           // ignore
         }
         wsRef.current = null;
       }
 
-      const ws = new WebSocket(wsUrl(authToken));
-      wsRef.current = ws;
-      let opened = false;
+      const basePath = apiUrl("").replace(/\/+$/, "");
+      const socket = io(window.location.origin, {
+        path: `${basePath}/socket.io`,
+        transports: ["websocket", "polling"],
+        auth: {
+          role: "client",
+          token: authToken,
+        },
+        reconnection: true,
+        reconnectionAttempts: Infinity,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 8000,
+      });
+      wsRef.current = socket;
 
-      ws.onopen = () => {
-        opened = true;
+      socket.on("connect", () => {
         setConnected(true);
         setAuthed(true);
         setAuthReady(true);
         localStorage.setItem(TOKEN_KEY, authToken);
         setToken(authToken);
-      };
+      });
 
-      ws.onmessage = (ev) => {
-        let msg: any;
-        try {
-          msg = JSON.parse(ev.data);
-        } catch {
-          return;
+      socket.on("connect_error", (err) => {
+        setConnected(false);
+        const errMsg = String(err?.message || "");
+        if (errMsg.includes("UNAUTHORIZED")) {
+          localStorage.removeItem(TOKEN_KEY);
+          setToken("");
+          setAuthed(false);
+          setAuthReady(true);
+          setAuthError("登录状态已过期，请重新登录");
+          try { socket.disconnect(); } catch {}
         }
+      });
+
+      socket.on("msg", (rawMsg: any) => {
+        const msg =
+          typeof rawMsg === "string"
+            ? (() => {
+                try {
+                  return JSON.parse(rawMsg);
+                } catch {
+                  return null;
+                }
+              })()
+            : rawMsg;
+        if (!msg || typeof msg !== "object") return;
 
         if (msg.type === "ping") {
-          ws.send(JSON.stringify({ type: "pong" }));
+          socket.emit("msg", { type: "pong" });
           return;
         }
 
@@ -521,21 +550,11 @@ export default function App() {
           const sid = msg.sessionId || msg.roomId || "";
           setHistory((prev) => ({ ...prev, [sid]: [] }));
         }
-      };
+      });
 
-      ws.onclose = () => {
+      socket.on("disconnect", () => {
         setConnected(false);
-        if (!opened) {
-          localStorage.removeItem(TOKEN_KEY);
-          setToken("");
-          setAuthed(false);
-          setAuthReady(true);
-          return;
-        }
-        reconnectTimerRef.current = window.setTimeout(() => {
-          if (tokenRef.current) connectWs(tokenRef.current);
-        }, 2500);
-      };
+      });
     },
     [pushToast, selectSession]
   );
@@ -571,7 +590,7 @@ export default function App() {
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) {
         try {
-          wsRef.current.close();
+          wsRef.current.disconnect();
         } catch {
           // ignore
         }

@@ -3,10 +3,12 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "TalkTalk stage 0: one person, a Mac window.",
-  "main": "src/main.js",
+  "description": "TalkTalk: Cross-platform AI Assistant Desktop App & Cloud Relay.",
+  "main": "desktop/main.js",
   "scripts": {
     "start": "electron .",
+    "desktop": "electron .",
+    "desktop:ephemeral": "electron . --ephemeral",
     "relay": "node relay/server.js",
     "runner": "node runner/runner.js",
     "build:web": "npm --prefix web run build",
@@ -19,6 +21,8 @@
     "electron": "^33.2.1"
   },
   "dependencies": {
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
     "ws": "^8.23.1"
   }
 }

@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
+import { Server as SocketIOServer } from "socket.io";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -1085,7 +1086,12 @@ function broadcastAccounts() {
 }
 
 function safeSend(ws, payload) {
-  if (ws && ws.readyState === 1) {
+  if (!ws) return;
+  if (ws.__isSocketIO) {
+    if (ws.connected) ws.emit("msg", payload);
+    return;
+  }
+  if (ws.readyState === 1) {
     ws.send(JSON.stringify(payload));
   }
 }
@@ -1093,7 +1099,11 @@ function safeSend(ws, payload) {
 function broadcastClients(payload) {
   const data = JSON.stringify(payload);
   for (const ws of clients) {
-    if (ws.readyState === 1) ws.send(data);
+    if (ws.__isSocketIO) {
+      if (ws.connected) ws.emit("msg", payload);
+    } else if (ws.readyState === 1) {
+      ws.send(data);
+    }
   }
 }
 
@@ -2775,6 +2785,10 @@ function startRunnerReconnectGrace(runner, device, replacedOrRevoked = false) {
 server.on("upgrade", (req, socket, head) => {
   const parsed = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const relPath = stripBase(parsed.pathname);
+  // Let Socket.IO handle its own WebSocket upgrade requests
+  if (relPath.startsWith("/socket.io")) {
+    return;
+  }
   if (relPath !== "/ws") {
     socket.destroy();
     return;
@@ -2922,6 +2936,171 @@ setInterval(() => {
     safeSend(ws, { type: "ping", ts: now });
   }
 }, 20_000);
+
+// ---- Socket.IO Server (auto fallback polling<->ws + 2m connectionStateRecovery) ----
+function wrapSocketIOAdapter(socket) {
+  socket.__isSocketIO = true;
+  socket.close = () => {
+    try { socket.disconnect(true); } catch {}
+  };
+  socket.terminate = () => {
+    try { socket.disconnect(true); } catch {}
+  };
+  return socket;
+}
+
+const io = new SocketIOServer(server, {
+  path: `${BASE_PATH}/socket.io`,
+  cors: { origin: "*" },
+  maxHttpBufferSize: 16 * 1024 * 1024,
+  pingInterval: 20_000,
+  pingTimeout: 45_000,
+  connectionStateRecovery: {
+    maxDisconnectionDuration: 2 * 60 * 1000,
+    skipMiddlewares: false,
+  },
+});
+
+io.use((socket, next) => {
+  const auth = socket.handshake.auth || {};
+  const query = socket.handshake.query || {};
+  const role = String(auth.role || query.role || "").trim();
+  const token = String(auth.token || query.token || "").trim();
+
+  if (role === "runner") {
+    const device = findActiveDeviceByToken(token);
+    let legacyAuthed = false;
+    if (!device && LEGACY_RUNNER_TOKEN && token) {
+      const a = Buffer.from(token);
+      const b = Buffer.from(LEGACY_RUNNER_TOKEN);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        legacyAuthed = true;
+      }
+    }
+    if (!device && !legacyAuthed) {
+      return next(new Error("UNAUTHORIZED_RUNNER"));
+    }
+    socket.data.role = "runner";
+    socket.data.device = device || null;
+    socket.data.nodeId = String(device?.nodeId || auth.nodeId || query.nodeId || crypto.randomUUID()).slice(0, 64);
+    socket.data.nodeName = String(auth.nodeName || query.nodeName || device?.nodeName || socket.data.nodeId).slice(0, 64);
+    socket.data.platform = String(auth.platform || query.platform || device?.platform || "unknown").slice(0, 32);
+    return next();
+  }
+
+  if (role === "client") {
+    const user = verifySessionToken(token);
+    if (!user) {
+      return next(new Error("UNAUTHORIZED_CLIENT"));
+    }
+    socket.data.role = "client";
+    socket.data.user = user;
+    return next();
+  }
+
+  return next(new Error("INVALID_ROLE"));
+});
+
+io.on("connection", (rawSocket) => {
+  const socket = wrapSocketIOAdapter(rawSocket);
+  const { role } = socket.data;
+
+  if (role === "runner") {
+    const { device, nodeId, nodeName, platform } = socket.data;
+    if (device) {
+      device.nodeName = nodeName;
+      device.platform = platform;
+      device.lastSeenAt = Date.now();
+      saveDevices();
+    }
+
+    const prev = runners.get(nodeId);
+    if (prev && prev.ws !== socket) {
+      try { prev.ws.close(4000, "replaced"); } catch {}
+    }
+
+    const runner = {
+      ws: socket,
+      deviceId: device?.deviceId || null,
+      ephemeral: Boolean(device?.ephemeral),
+      nodeId,
+      nodeName,
+      platform,
+      connectedAt: Date.now(),
+      lastPong: Date.now(),
+      busyTasks: new Set(),
+      cursors: new Map(),
+      transport: "socket.io",
+    };
+    runners.set(nodeId, runner);
+    clearReconnectGrace(nodeId, true);
+    console.log(`[relay] runner online [socket.io]: ${nodeName} (${nodeId}, ${platform})${device ? ` [device:${device.tokenPrefix}]` : " [legacy]"}`);
+    safeSend(socket, { type: "welcome", nodeId, deviceId: runner.deviceId, bots: BOTS.map((b) => b.id) });
+    broadcastNodes();
+    broadcastDevices();
+
+    socket.on("msg", (payload, ack) => {
+      runner.lastPong = Date.now();
+      try {
+        const parsedMsg = typeof payload === "string" ? JSON.parse(payload) : payload;
+        if (parsedMsg && typeof parsedMsg === "object") {
+          handleRunnerEvent(runner, parsedMsg);
+        }
+        if (typeof ack === "function") ack({ ok: true });
+      } catch (err) {
+        console.warn("[relay] bad runner socket.io msg:", err.message);
+        if (typeof ack === "function") ack({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on("disconnect", (reason) => {
+      if (runners.get(nodeId)?.ws === socket) {
+        runners.delete(nodeId);
+        const isImmediate = reason === "server namespace disconnect";
+        startRunnerReconnectGrace(runner, device, isImmediate);
+        broadcastNodes();
+        broadcastDevices();
+      }
+    });
+    return;
+  }
+
+  if (role === "client") {
+    const { user } = socket.data;
+    clients.add(socket);
+    safeSend(socket, {
+      type: "bootstrap",
+      user: { id: user.id, username: user.username, role: user.role },
+      bots: BOTS,
+      sessions: publicSessions(),
+      projects: projectsByNode,
+      cloudSkills: loadCloudSkills(),
+      accountsByNode,
+      models: MODELS,
+      nodes: publicNodes(),
+      devices: publicDevices(),
+      pendingPairings: publicPendingPairings(),
+      history: historyByRoom,
+    });
+
+    socket.on("msg", (payload, ack) => {
+      try {
+        const parsedMsg = typeof payload === "string" ? JSON.parse(payload) : payload;
+        if (parsedMsg && typeof parsedMsg === "object") {
+          handleClientEvent(socket, user, parsedMsg);
+        }
+        if (typeof ack === "function") ack({ ok: true });
+      } catch (err) {
+        console.warn("[relay] bad client socket.io msg:", err.message);
+        if (typeof ack === "function") ack({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on("disconnect", () => {
+      clients.delete(socket);
+    });
+  }
+});
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[relay] TalkTalk Relay listening on http://127.0.0.1:${PORT}${BASE_PATH}`);

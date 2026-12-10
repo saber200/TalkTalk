@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import WebSocket from "ws";
+import { io as socketIO } from "socket.io-client";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -372,8 +372,8 @@ let ws = null;
 let reconnectDelay = 1500;
 
 function sendJson(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
+  if (ws && ws.connected) {
+    ws.emit("msg", obj);
   }
 }
 
@@ -1697,21 +1697,36 @@ async function connectRelay() {
     await waitForCloudApproval();
   }
 
-  const url = new URL(RELAY_WS_URL);
-  url.searchParams.set("role", "runner");
-  url.searchParams.set("token", activeToken);
-  url.searchParams.set("nodeId", NODE_ID);
-  url.searchParams.set("nodeName", NODE_NAME);
-  url.searchParams.set("platform", `${os.platform()}/${os.arch()}`);
+  if (ws) {
+    try { ws.removeAllListeners(); ws.disconnect(); } catch {}
+    ws = null;
+  }
 
-  console.log(`[runner] connecting to ${url.origin}${url.pathname} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
-  let opened = false;
+  const httpBase = new URL(RELAY_HTTP_BASE);
+  const ioPath = `${httpBase.pathname.replace(/\/+$/, "")}/socket.io`;
+  const origin = httpBase.origin;
+
+  console.log(`[runner] connecting [socket.io] to ${origin}${ioPath} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
   let authRejected = false;
   let lastHeardAt = Date.now();
   let watchdogTimer = null;
-  let handshakeTimer = null;
 
-  const currentWs = new WebSocket(url.toString());
+  const currentWs = socketIO(origin, {
+    path: ioPath,
+    transports: ["websocket", "polling"],
+    auth: {
+      role: "runner",
+      token: activeToken,
+      nodeId: NODE_ID,
+      nodeName: NODE_NAME,
+      platform: `${os.platform()}/${os.arch()}`,
+    },
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 1500,
+    reconnectionDelayMax: 10000,
+    timeout: 20000,
+  });
   ws = currentWs;
 
   const clearTimers = () => {
@@ -1719,69 +1734,59 @@ async function connectRelay() {
       clearInterval(watchdogTimer);
       watchdogTimer = null;
     }
-    if (handshakeTimer) {
-      clearTimeout(handshakeTimer);
-      handshakeTimer = null;
-    }
   };
 
-  // Guard against hung TCP handshake (e.g. waking from sleep before network is ready)
-  handshakeTimer = setTimeout(() => {
-    if (!opened && currentWs.readyState === WebSocket.CONNECTING) {
-      console.warn("[runner] ws handshake timeout (20s), terminating to retry...");
-      try { currentWs.terminate(); } catch {}
-    }
-  }, 20_000);
-
-  currentWs.on("open", () => {
-    opened = true;
+  currentWs.on("connect", () => {
     reconnectDelay = 1500;
     lastHeardAt = Date.now();
-    if (handshakeTimer) {
-      clearTimeout(handshakeTimer);
-      handshakeTimer = null;
-    }
-    console.log(`[runner] CONNECTED! Node "${NODE_NAME}" is online and ready.`);
+    console.log(`[runner] CONNECTED [socket.io/${currentWs.io.engine.transport.name}]! Node "${NODE_NAME}" is online and ready.`);
     syncCursorsToRelay();
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
 
-    // Client-side heartbeat watchdog: relay pings every 20s and times out at 65s;
-    // if silent > 55s, terminate stale half-open socket to force immediate reconnect.
+    clearTimers();
     watchdogTimer = setInterval(() => {
       const silentMs = Date.now() - lastHeardAt;
-      if (silentMs > 55_000) {
-        console.warn(`[runner] heartbeat watchdog timeout (${Math.round(silentMs / 1000)}s silent), terminating stale socket to reconnect...`);
-        clearTimers();
-        try { currentWs.terminate(); } catch {}
+      if (silentMs > 75_000) {
+        console.warn(`[runner] heartbeat watchdog timeout (${Math.round(silentMs / 1000)}s silent), forcing socket.io reconnect...`);
+        lastHeardAt = Date.now();
+        try {
+          currentWs.disconnect();
+          currentWs.connect();
+        } catch {}
       }
-    }, 15_000);
+    }, 20_000);
   });
 
-  currentWs.on("pong", () => {
-    lastHeardAt = Date.now();
-  });
-
-  currentWs.on("unexpected-response", (_req, res) => {
-    if (res.statusCode === 401 || res.statusCode === 403) {
+  currentWs.on("connect_error", (err) => {
+    const errMsg = String(err?.message || "");
+    if (errMsg.includes("UNAUTHORIZED")) {
       authRejected = true;
-      console.warn(`[runner] 设备工牌已失效或被吊销 (HTTP ${res.statusCode})，清理旧工牌并重新发起云端配对...`);
+      console.warn(`[runner] 设备工牌已失效或被吊销 (${errMsg})，清理旧工牌并重新发起云端配对...`);
       activeToken = "";
       clearStoredDeviceToken();
       clearTimers();
-      try { currentWs.terminate(); } catch {}
+      try { currentWs.disconnect(); } catch {}
+      scheduleReconnect(1500);
+    } else {
+      console.warn(`[runner] socket.io connect_error: ${errMsg}`);
     }
   });
 
-  currentWs.on("message", (buf) => {
+  currentWs.on("msg", (payload) => {
     lastHeardAt = Date.now();
-    let msg;
-    try {
-      msg = JSON.parse(buf.toString("utf8"));
-    } catch {
-      return;
-    }
+    const msg =
+      typeof payload === "string"
+        ? (() => {
+            try {
+              return JSON.parse(payload);
+            } catch {
+              return null;
+            }
+          })()
+        : payload;
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "ping") {
       sendJson({ type: "pong", ts: Date.now() });
@@ -1884,28 +1889,14 @@ async function connectRelay() {
     }
   });
 
-  currentWs.on("close", (code, reason) => {
+  currentWs.on("disconnect", (reason) => {
     clearTimers();
-    const reasonStr = reason?.toString() || "";
-    if (code === 4003 || authRejected) {
-      console.warn(`[runner] 本设备已被云端吊销 (code=${code})，清除本地工牌并重新等待审批...`);
-      activeToken = "";
-      clearStoredDeviceToken();
-      scheduleReconnect(1500);
-      return;
-    }
-    if (!opened) {
-      console.warn(`[runner] connection closed before open (code=${code}, reason=${reasonStr}), retrying in ${reconnectDelay}ms...`);
-    } else {
-      console.warn(`[runner] disconnected (code=${code}, reason=${reasonStr}), retrying in ${reconnectDelay}ms...`);
-    }
-    scheduleReconnect(reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 1.5, 10000);
-  });
-
-  currentWs.on("error", (err) => {
-    if (!authRejected) {
-      console.warn(`[runner] ws error: ${err.message}`);
+    console.warn(`[runner] socket.io disconnected (${reason})`);
+    if (reason === "io server disconnect" && !authRejected) {
+      // Server kicked us (e.g. replaced or restarted) — reconnect automatically
+      setTimeout(() => {
+        try { currentWs.connect(); } catch {}
+      }, 1500);
     }
   });
 }
