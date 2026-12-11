@@ -948,10 +948,34 @@ function getActiveAgySlotId() {
   return loadAgySlotsStore().activeSlotId || "agy:default";
 }
 
-function safeLinkEntry(src, dest) {
+function safeLinkEntry(src, dest, { mergeDirIntoSrc = false } = {}) {
   try {
     if (!fs.existsSync(src)) return;
-    if (fs.existsSync(dest)) return;
+    let destStat = null;
+    try {
+      destStat = fs.lstatSync(dest);
+    } catch {}
+    if (destStat) {
+      if (destStat.isSymbolicLink()) return;
+      if (mergeDirIntoSrc && destStat.isDirectory() && fs.statSync(src).isDirectory()) {
+        // Safely migrate any non-conflicting files created before symlink existed, then replace dir with symlink
+        const entries = fs.readdirSync(dest);
+        for (const name of entries) {
+          const from = path.join(dest, name);
+          const to = path.join(src, name);
+          if (!fs.existsSync(to)) {
+            fs.renameSync(from, to);
+          }
+        }
+        if (fs.readdirSync(dest).length === 0) {
+          fs.rmdirSync(dest);
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const isDir = fs.statSync(src).isDirectory();
     const type = isDir ? (process.platform === "win32" ? "junction" : "dir") : "file";
@@ -967,8 +991,8 @@ function getSlotHomeDir(slotId) {
   const slotHome = path.join(AGY_SLOTS_DIR, safeId, "home");
   fs.mkdirSync(slotHome, { recursive: true });
 
-  // Share workspace folders, SSH, Skills, MCP & Brain history via symlinks; isolate only agy OAuth credentials
-  const topEntries = ["Desktop", "Documents", "Downloads", ".ssh", ".agents", ".local", ".npmrc", ".gitconfig"];
+  // Share workspace folders, SSH, Skills, MCP & Brain/Conversation history via symlinks; isolate only agy OAuth credentials
+  const topEntries = ["Desktop", "Documents", "Downloads", ".ssh", ".agents", ".local", ".nvm", ".npmrc", ".gitconfig", ".git-credentials"];
   for (const name of topEntries) {
     safeLinkEntry(path.join(REAL_HOME_DIR, name), path.join(slotHome, name));
   }
@@ -983,8 +1007,10 @@ function getSlotHomeDir(slotId) {
   const realCli = path.join(realGemini, "antigravity-cli");
   const slotCli = path.join(slotGemini, "antigravity-cli");
   fs.mkdirSync(slotCli, { recursive: true });
-  for (const name of ["brain", "mcp", "mcp_config.json", "settings.json"]) {
-    safeLinkEntry(path.join(realCli, name), path.join(slotCli, name));
+  for (const name of ["brain", "conversations", "annotations", "mcp", "mcp_config.json", "settings.json", "plugin_bin"]) {
+    safeLinkEntry(path.join(realCli, name), path.join(slotCli, name), {
+      mergeDirIntoSrc: name === "conversations" || name === "annotations",
+    });
   }
 
   return slotHome;
@@ -1178,6 +1204,32 @@ async function addNativeAgyAccountSlot(label = "") {
         return;
       }
       const store = loadAgySlotsStore();
+      const dup = probed.email
+        ? store.slots.find(
+            (s) => s.email && s.email.toLowerCase() === probed.email.toLowerCase()
+          )
+        : null;
+      if (dup) {
+        // Same Google account already exists in another slot: clean up duplicate slot dir and activate existing one
+        try {
+          const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+          fs.rmSync(path.join(AGY_SLOTS_DIR, safeId), { recursive: true, force: true });
+        } catch {}
+        dup.quotas = probed.quotas;
+        dup.signedIn = true;
+        dup.updatedAt = Date.now();
+        store.activeSlotId = dup.id;
+        saveAgySlotsStore(store);
+        await syncAccountsToRelay({ forceRefresh: false });
+        resolve({
+          ok: true,
+          email: probed.email,
+          slotId: dup.id,
+          duplicate: true,
+        });
+        return;
+      }
+
       const cleanLabel = String(label || "").trim() || (probed.email ? probed.email.split("@")[0] : `账号 ${store.slots.length + 1}`);
       store.slots.push({
         id: slotId,
@@ -1841,6 +1893,7 @@ function runTask(msg) {
     doneSent = true;
     stopThinkingTail();
     runningChildren.delete(taskId);
+    console.warn(`[runner] task ${taskId.slice(0, 8)} error: ${String(errText || "").slice(0, 400)}`);
     sendJson({
       type: "task_error",
       taskId,
@@ -1884,7 +1937,13 @@ function runTask(msg) {
       const r = ev.result;
       if (r.conversation_id) saveConvId(r.conversation_id);
       if (r.status && r.status !== "SUCCESS") {
-        finishError(r.error || r.response || `agy status: ${r.status}`);
+        const errMsg = String(r.error || r.response || `agy status: ${r.status}`);
+        if (existingConvId && /conversation|not found|invalid/i.test(errMsg)) {
+          sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
+          saveSessions();
+          syncCursorsToRelay();
+        }
+        finishError(errMsg);
       } else {
         const finalResp = (r.response || textAcc || "").trim();
         if (!finalResp && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
