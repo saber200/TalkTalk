@@ -1,0 +1,28 @@
+relay/public/assets/index-EAwX3a66.css
+  h_6b6f2372d0e692 1
+relay/public/assets/index-gb708rrD.js
+  h_6b6f2372d0e692 544,5980
+relay/public/index.html
+  h_6b6f2372d0e692 17-18
+relay/server.js
+  h_6b6f2372d0e692 1759,1763-1838,2489-2503,3181-3182,3186,3191-3250,3252-3263,3266,3268-3276,3279-3309,3311,3313-3318,3320-3376,3378-3385,3390,3392-3406,3408-3409,3411-3414,3416-3426
+runner/runner.js
+  h_6b6f2372d0e692 4,621-754,1122-1145,1174,2528,2616-2620
+web/src/components/HandoffDialog.tsx
+  h_6b6f2372d0e692 274
+web/src/components/MessageList.tsx
+  h_6b6f2372d0e692 213-221,223,225
+web/src/types.ts
+  h_6b6f2372d0e692 217
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ab72ab68a27366c2abd51d6b8ce0d8ab0ad1fc23",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
