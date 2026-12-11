@@ -1223,6 +1223,7 @@ function createSessionObj({
   archived = false,
   ideConvId = null,
   ideSyncedCount = 0,
+  compactedContext = null,
   createdAt = Date.now(),
   updatedAt = Date.now(),
 }) {
@@ -1247,6 +1248,9 @@ function createSessionObj({
   if (ideConvId) {
     obj.ideConvId = String(ideConvId);
     obj.ideSyncedCount = Number(ideSyncedCount) || 0;
+  }
+  if (compactedContext && typeof compactedContext === "object" && compactedContext.summary) {
+    obj.compactedContext = compactedContext;
   }
   return obj;
 }
@@ -2386,6 +2390,14 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
 
   // Inject permission preset guidance when balanced/strict is selected
   let effectiveRecalledContext = recalledContext || "";
+  if (session.compactedContext && !session.compactedContext.injected && session.compactedContext.summary) {
+    const compactHeader = `[当前会话已完成 Antigravity 结构化上下文压缩，底层对话已轻装重置。请直接基于以下交接摘要无缝继续对话，不要复读摘要或重新寒暄]\n${session.compactedContext.summary}`;
+    effectiveRecalledContext = effectiveRecalledContext
+      ? `${compactHeader}\n\n${effectiveRecalledContext}`
+      : compactHeader;
+    session.compactedContext = { ...session.compactedContext, injected: true };
+    scheduleSaveSessions();
+  }
   if (permissionPreset === "balanced") {
     const note = "[权限策略：平衡模式] 只读与常规开发可直接执行；在执行高危命令、批量改动或影响系统状态的操作前，先简要说明并向老板确认。";
     effectiveRecalledContext = effectiveRecalledContext ? `${note}\n\n${effectiveRecalledContext}` : note;
@@ -3552,6 +3564,159 @@ function handleClientEvent(ws, user, msg) {
       createdAt: Date.now(),
     });
     broadcastClients({ type: "message_new", message: userMsg });
+
+    // Unified /compact command: runs the exact same Antigravity-style LLM structured compression as handoff,
+    // then resets the bloated underlying CLI conversation and injects the clean summary on the next turn.
+    const compactMatch = attachments.length === 0 ? text.match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
+    if (compactMatch) {
+      const focusNote = String(compactMatch[1] || "").trim().slice(0, 400);
+      const priorMsgs = getRoomMessages(sess.id).filter((m) => m.id !== userMsg.id);
+      const extracted = extractValidHandoffMessages(priorMsgs);
+      const effectiveBotId = sess.kind === "assistant" ? sess.botId : sess.invokeBotId || null;
+      const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
+
+      if (extracted.valid.length < 2 || extracted.originalChars < 300) {
+        const replyMsg = appendMessage(sess.id, {
+          id: crypto.randomUUID(),
+          sessionId: sess.id,
+          roomId: sess.id,
+          role: "assistant",
+          botId: bot ? bot.id : null,
+          botName: bot ? bot.name : "工作台",
+          text: "当前会话上下文还很轻（不足 2 轮或 300 字），暂不需要压缩。",
+          createdAt: Date.now(),
+        });
+        broadcastClients({ type: "message_new", message: replyMsg });
+        return;
+      }
+
+      const compressRunner = pickCompressRunner(msg.nodeId || sess.nodeId || null);
+      if (!compressRunner) {
+        const errMsg = appendMessage(sess.id, {
+          id: crypto.randomUUID(),
+          sessionId: sess.id,
+          roomId: sess.id,
+          role: "assistant",
+          botId: bot ? bot.id : null,
+          botName: bot ? bot.name : "工作台",
+          error: true,
+          text: "⚠️ 当前没有支持 AI 语义压缩的在线设备（请重启本机 TalkTalk 桌面端以启用新版压缩引擎）。",
+          createdAt: Date.now(),
+        });
+        broadcastClients({ type: "message_new", message: errMsg });
+        return;
+      }
+
+      const startTs = Date.now();
+      const statusMsgId = crypto.randomUUID();
+      const statusMsg = appendMessage(sess.id, {
+        id: statusMsgId,
+        sessionId: sess.id,
+        roomId: sess.id,
+        role: "assistant",
+        botId: bot ? bot.id : null,
+        botName: bot ? bot.name : "工作台",
+        text: "",
+        streaming: true,
+        statusText: `${compressRunner.nodeName} 正在用 AI 生成 Antigravity 结构化压缩摘要（${extracted.valid.length} 条对话）...`,
+        createdAt: startTs,
+      });
+      broadcastClients({ type: "message_new", message: statusMsg });
+
+      (async () => {
+        try {
+          const res = await requestRunnerCompress(compressRunner, {
+            sourceTitle: sess.title || "未命名会话",
+            sourceProject: sess.project || null,
+            messages: extracted.valid.map((m) => ({
+              role: m.role,
+              botName: m.botName || null,
+              text: m.text || "",
+              attachments: Array.isArray(m.attachments)
+                ? m.attachments.map((a) => ({ filename: a.filename || "image" }))
+                : [],
+            })),
+            note: focusNote,
+            model: msg.model || null,
+          });
+          const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+          if (!res || !res.ok || !String(res.summary || "").trim()) {
+            throw new Error(res?.error || "AI 压缩返回为空");
+          }
+          const summaryText = String(res.summary).trim();
+          const compressedChars = summaryText.length;
+          const savedPercent =
+            extracted.originalChars > 0
+              ? Math.max(0, Math.min(99, Math.round((1 - compressedChars / extracted.originalChars) * 100)))
+              : 0;
+
+          // Reset bloated underlying CLI conversation on device so next turn starts fresh with this summary
+          const targetRunner = (sess.nodeId && runners.get(sess.nodeId)) || compressRunner;
+          if (targetRunner) {
+            safeSend(targetRunner.ws, {
+              type: "reset_session",
+              sessionId: sess.id,
+              roomId: sess.id,
+            });
+          }
+
+          sess.compactedContext = {
+            summary: summaryText,
+            compactedAt: Date.now(),
+            originalChars: extracted.originalChars,
+            compressedChars,
+            savedPercent,
+            injected: false,
+          };
+          sess.updatedAt = Date.now();
+          scheduleSaveSessions();
+          broadcastSessions();
+
+          const finalText = [
+            `✨ **上下文压缩完成**（原 ${extracted.valid.length} 条 · ${extracted.originalChars} → ${compressedChars} 字 · 省 ${savedPercent}% · 耗时 ${sec}s）`,
+            `底层旧对话已轻装重置，下一条消息将自动携带以下结构化摘要无缝接力：`,
+            `---`,
+            summaryText,
+          ].join("\n\n");
+
+          const doneMsg = appendMessage(sess.id, {
+            id: statusMsgId,
+            text: finalText,
+            streaming: false,
+            statusText: "",
+            durationSec: sec,
+          });
+          broadcastClients({
+            type: "message_done",
+            sessionId: sess.id,
+            roomId: sess.id,
+            messageId: statusMsgId,
+            text: finalText,
+            durationSec: sec,
+            message: doneMsg,
+          });
+        } catch (err) {
+          const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+          const errText = `⚠️ AI 上下文压缩失败：${err.message}`;
+          appendMessage(sess.id, {
+            id: statusMsgId,
+            text: errText,
+            streaming: false,
+            statusText: "",
+            error: true,
+            durationSec: sec,
+          });
+          broadcastClients({
+            type: "message_error",
+            sessionId: sess.id,
+            roomId: sess.id,
+            messageId: statusMsgId,
+            error: errText,
+          });
+        }
+      })();
+      return;
+    }
 
     // Assistant mode defaults to seamless interrupt (personal agent feel);
     // Workspace mode only interrupts when explicitly requested (e.g. clicking "Send Now" on queued message)

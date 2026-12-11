@@ -1768,69 +1768,7 @@ function runTask(msg) {
     effectiveUserText = `${effectiveUserText}\n\n[老板随消息发送了 ${savedAttachments.length} 张图片，已保存到本机路径，请务必先调用 read_file 工具查看这些图片再作答]\n${lines.join("\n")}`.trim();
   }
 
-  // Handle pure /compact command directly via `agy conversations compact -y <convId>`
-  if (/^\/compact\s*$/i.test(effectiveUserText)) {
-    if (!existingConvId) {
-      sendJson({
-        type: "task_done",
-        taskId,
-        text: "当前是全新会话，还没有历史上下文可压缩。",
-        durationSec: 0,
-      });
-      return;
-    }
-    const startTs = Date.now();
-    sendJson({
-      type: "task_status",
-      taskId,
-      statusText: `${NODE_NAME} 正在压缩当前会话上下文...`,
-    });
-    const compactChild = spawn(AGY_BIN, ["conversations", "compact", "-y", existingConvId], {
-      cwd: effectiveCwd,
-      env: buildAgyEnvForSlot(getActiveAgySlotId()),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: false,
-    });
-    runningChildren.set(taskId, compactChild);
-    let outBuf = "";
-    let errBuf = "";
-    compactChild.stdout.on("data", (c) => (outBuf += c.toString("utf8")));
-    compactChild.stderr.on("data", (c) => (errBuf += c.toString("utf8")));
-    compactChild.on("error", (err) => {
-      runningChildren.delete(taskId);
-      sendJson({ type: "task_error", taskId, error: `压缩上下文失败：${err.message}` });
-      finishSessionSlot(sessionKey, taskId, kind, displayActor);
-    });
-    compactChild.on("close", (code) => {
-      runningChildren.delete(taskId);
-      const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
-      const summary = (outBuf || errBuf || "").trim();
-      if (code === 0) {
-        if (sessions[sessionKey]) {
-          sessions[sessionKey].turnsSinceCompact = 0;
-          sessions[sessionKey].lastCompactAt = Date.now();
-          saveSessions();
-        }
-        sendJson({
-          type: "task_done",
-          taskId,
-          text: summary
-            ? `上下文压缩完成：\n\`\`\`\n${summary}\n\`\`\``
-            : "当前会话上下文已压缩完成（原记录已自动保留备份）。",
-          durationSec: sec,
-        });
-      } else {
-        sendJson({
-          type: "task_error",
-          taskId,
-          error: summary || `压缩失败（退出码 ${code}）`,
-        });
-      }
-      finishSessionSlot(sessionKey, taskId, kind, displayActor);
-    });
-    return;
-  }
+  // Note: /compact is now handled centrally by Relay + handleCompressContext (Antigravity-style LLM structured compression)
 
   // Materialize cloud-hosted skill into temp dir (zero local residue, works on any fresh machine!)
   const localCloudSkillPath = materializeCloudSkill(cloudSkill);
