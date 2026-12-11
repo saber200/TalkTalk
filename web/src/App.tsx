@@ -44,6 +44,7 @@ import {
   playNotificationChime,
   resolveEffectiveTheme,
   savePreferences,
+  shiftHexBrightness,
   type TalkTalkPreferences,
 } from "@/lib/preferences";
 import { apiUrl, cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
@@ -300,48 +301,26 @@ export default function App() {
     if (meta) meta.setAttribute("content", theme === "dark" ? "#111113" : "#FAF8F5");
   }, [theme]);
 
-  // Apply real Appearance preferences (font family, font size, contrast, theme preset / custom hex)
+  // Sync desktop-level app preferences (preventSleep, keepInTray, remoteControlEnabled) via Electron IPC
   useEffect(() => {
-    const root = document.documentElement;
-    const fontInfo = FONT_STACKS[prefs.fontFamily] || FONT_STACKS.system;
-    root.style.setProperty("font-family", fontInfo.stack);
-    root.style.setProperty("font-size", `${prefs.fontSize || 14}px`);
-
-    if (prefs.contrast === "high") {
-      root.style.setProperty(
-        "--border-subtle",
-        theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.2)"
-      );
-      root.style.setProperty(
-        "--border-strong",
-        theme === "dark" ? "rgba(255,255,255,0.38)" : "rgba(0,0,0,0.36)"
-      );
-    } else {
-      root.style.removeProperty("--border-subtle");
-      root.style.removeProperty("--border-strong");
-    }
-
-    const preset = THEME_PRESETS[prefs.themePreset]?.[theme];
-    const bg = prefs.customBg || (prefs.themePreset !== "default" ? preset?.bg : "");
-    const fg = prefs.customFg || (prefs.themePreset !== "default" ? preset?.fg : "");
-    const accent = prefs.customAccent || (prefs.themePreset !== "default" ? preset?.accent : "");
-
-    if (bg) root.style.setProperty("--bg-canvas", bg);
-    else root.style.removeProperty("--bg-canvas");
-    if (fg) root.style.setProperty("--text-primary", fg);
-    else root.style.removeProperty("--text-primary");
-    if (accent) root.style.setProperty("--ring-focus", `${accent}33`);
-    else root.style.removeProperty("--ring-focus");
-  }, [
-    prefs.fontFamily,
-    prefs.fontSize,
-    prefs.contrast,
-    prefs.themePreset,
-    prefs.customBg,
-    prefs.customFg,
-    prefs.customAccent,
-    theme,
-  ]);
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        updateAppPrefs?: (p: {
+          preventSleep: boolean;
+          keepInTray: boolean;
+          remoteControlEnabled: boolean;
+        }) => Promise<unknown>;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.updateAppPrefs) return;
+    desktopApi
+      .updateAppPrefs({
+        preventSleep: prefs.preventSleep,
+        keepInTray: prefs.keepInTray,
+        remoteControlEnabled: prefs.remoteControlEnabled,
+      })
+      .catch(() => {});
+  }, [prefs.preventSleep, prefs.keepInTray, prefs.remoteControlEnabled]);
 
   // Persist desktop sidebar collapsed state + Cmd/Ctrl+B shortcut
   useEffect(() => {
@@ -543,30 +522,98 @@ export default function App() {
     [plugins]
   );
 
-  // Plugin Slot 1 (theme.tokens): apply safe CSS variable overrides and clean up on disable
+  // Unified Theme Pipeline: Plugin Slot 1 (theme.tokens) + User Appearance Preferences (higher priority)
   useEffect(() => {
     const root = document.documentElement;
     for (const key of appliedPluginCssVarsRef.current) {
       root.style.removeProperty(key);
     }
-    const nextKeys: string[] = [];
+    const nextKeys = new Set<string>();
+    const setVar = (k: string, v: string) => {
+      root.style.setProperty(k, v);
+      nextKeys.add(k);
+    };
+
+    // 1) Active plugin theme tokens (base layer)
     for (const p of activePlugins) {
       const tokens = theme === "dark" ? p.ui?.themeTokens?.dark : p.ui?.themeTokens?.light;
       if (!tokens || typeof tokens !== "object") continue;
       for (const [k, v] of Object.entries(tokens)) {
         if (k.startsWith("--") && typeof v === "string" && v.trim()) {
-          root.style.setProperty(k, v.trim());
-          nextKeys.push(k);
+          setVar(k, v.trim());
         }
       }
     }
-    appliedPluginCssVarsRef.current = nextKeys;
+
+    // 2) Font family & size
+    const fontInfo = FONT_STACKS[prefs.fontFamily] || FONT_STACKS.system;
+    root.style.setProperty("font-family", fontInfo.stack);
+    root.style.setProperty("font-size", `${prefs.fontSize || 14}px`);
+
+    // 3) Contrast override
+    if (prefs.contrast === "high") {
+      setVar(
+        "--border-subtle",
+        theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.2)"
+      );
+      setVar(
+        "--border-strong",
+        theme === "dark" ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.38)"
+      );
+    }
+
+    // 4) User theme color preset & custom hex overrides (full palette: canvas + sidebar + surface + fg + accent)
+    const hasCustomPalette =
+      prefs.themePreset !== "default" ||
+      Boolean(prefs.customBg) ||
+      Boolean(prefs.customFg) ||
+      Boolean(prefs.customAccent);
+
+    if (hasCustomPalette) {
+      const preset = THEME_PRESETS[prefs.themePreset]?.[theme] || THEME_PRESETS.default[theme];
+      const bg = prefs.customBg || preset.bg;
+      const sidebar = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 8 : -10)
+        : preset.sidebar;
+      const surface = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 14 : 6)
+        : preset.surface;
+      const surfaceSoft = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 20 : -5)
+        : preset.surfaceSoft;
+      const fg = prefs.customFg || preset.fg;
+      const accent = prefs.customAccent || preset.accent;
+
+      setVar("--bg-canvas", bg);
+      setVar("--bg-sidebar", sidebar);
+      setVar("--bg-surface", surface);
+      setVar("--bg-surface-soft", surfaceSoft);
+      setVar("--text-primary", fg);
+      setVar("--ring-focus", `${accent}38`);
+      if (prefs.customAccent || prefs.themePreset !== "default") {
+        setVar("--bg-bubble-user", accent);
+        setVar("--text-bubble-user", "#FFFFFF");
+      }
+    }
+
+    const appliedList = Array.from(nextKeys);
+    appliedPluginCssVarsRef.current = appliedList;
     return () => {
-      for (const key of nextKeys) {
+      for (const key of appliedList) {
         root.style.removeProperty(key);
       }
     };
-  }, [activePlugins, theme]);
+  }, [
+    activePlugins,
+    theme,
+    prefs.fontFamily,
+    prefs.fontSize,
+    prefs.contrast,
+    prefs.themePreset,
+    prefs.customBg,
+    prefs.customFg,
+    prefs.customAccent,
+  ]);
 
   // Plugin Slot 4 (rightPanel.tabs): safe postMessage bridge for sandboxed plugin iframes
   useEffect(() => {
@@ -1205,11 +1252,24 @@ export default function App() {
       interrupt = false
     ) => {
       if (!connected) return;
+      const projOverride = session.project
+        ? prefsRef.current.projectOverrides[session.project]
+        : undefined;
+      const effectivePermission =
+        projOverride?.permissionPreset && projOverride.permissionPreset !== "inherit"
+          ? projOverride.permissionPreset
+          : prefsRef.current.permissionPreset;
+      const effectiveModel =
+        projOverride?.defaultModel && projOverride.defaultModel.trim()
+          ? projOverride.defaultModel.trim()
+          : selectedModel;
+
       const payload: Record<string, unknown> = {
         type: "send_message",
         sessionId: session.id,
         nodeId: effectiveDeviceId || selectedNodeId || null,
-        model: selectedModel,
+        model: effectiveModel,
+        permissionPreset: effectivePermission,
         text,
         attachments,
         interrupt,
@@ -1304,6 +1364,14 @@ export default function App() {
 
     const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, action, params }) => {
       try {
+        if (!prefsRef.current.allowAgentBrowserControl) {
+          desktopApi.sendBrowserResult?.({
+            reqId,
+            ok: false,
+            error: "已在「设置 → 浏览器」中关闭「允许助理操控右侧浏览器」",
+          });
+          return;
+        }
         setMainView("chat");
         setRightPanelMode("browser");
         setRightPanelOpen(true);
@@ -1777,8 +1845,8 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* Plugin Slot 2: header.actions */}
-            {activePluginHeaderActions.map((act) => {
+            {/* Plugin Slot 2: header.actions (hidden in compact Knowledge Work layout) */}
+            {prefs.layoutMode === "engineering" && activePluginHeaderActions.map((act) => {
               const kind = act.actionType || act.action;
               const isOpenThisPanel =
                 kind === "open_panel" &&
@@ -1820,6 +1888,9 @@ export default function App() {
                 if (rightPanelOpen && rightPanelMode === "browser") {
                   setRightPanelOpen(false);
                 } else {
+                  if (!rightBrowserUrl && prefs.browserDefaultHome.trim()) {
+                    setRightBrowserUrl(prefs.browserDefaultHome.trim());
+                  }
                   setRightPanelMode("browser");
                   setRightPanelOpen(true);
                 }

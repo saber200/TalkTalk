@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, Notification, session, Tray, nativeImage, shell, webContents } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, Notification, powerSaveBlocker, session, Tray, nativeImage, shell, webContents } from "electron";
 
 const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
@@ -93,8 +93,29 @@ let tray = null;
 let runnerChild = null;
 let caffeinateChild = null;
 let runnerRestartTimer = null;
-let runnerPaused = false;
+let runnerPaused = desktopCfg.remoteControlEnabled === false;
+let preventSleepPref = desktopCfg.preventSleep !== false;
+let keepInTrayPref = desktopCfg.keepInTray !== false;
+let powerSaveBlockerId = null;
 let isQuitting = false;
+
+function syncPowerSaveBlocker() {
+  if (preventSleepPref) {
+    if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      try {
+        powerSaveBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      } catch {}
+    }
+  } else {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      try {
+        powerSaveBlocker.stop(powerSaveBlockerId);
+      } catch {}
+    }
+    powerSaveBlockerId = null;
+    stopCaffeinate();
+  }
+}
 let runnerState = "stopped"; // "running" | "starting" | "paused" | "stopped"
 
 app.setName("TalkTalk");
@@ -180,8 +201,8 @@ function startRunner() {
   runnerState = "running";
   refreshTrayMenu();
 
-  // On macOS, keep system awake on AC power while runner is active
-  if (process.platform === "darwin" && child.pid) {
+  // On macOS, keep system awake on AC power while runner is active (respecting preventSleepPref)
+  if (preventSleepPref && process.platform === "darwin" && child.pid) {
     try {
       caffeinateChild = spawn("caffeinate", ["-is", "-w", String(child.pid)], {
         stdio: "ignore",
@@ -299,11 +320,15 @@ function createWindow() {
     clearUnreadBadge();
   });
 
-  // Hide to tray when closing window so built-in runner stays online silently
+  // Hide to tray when closing window if keepInTrayPref is enabled, otherwise quit cleanly
   mainWindow.on("close", (e) => {
-    if (!isQuitting) {
+    if (!isQuitting && keepInTrayPref) {
       e.preventDefault();
       mainWindow.hide();
+    } else if (!isQuitting && !keepInTrayPref) {
+      isQuitting = true;
+      stopRunner();
+      app.quit();
     }
   });
 }
@@ -395,7 +420,35 @@ function refreshTrayMenu() {
   tray.setContextMenu(menu);
 }
 
-// ---- Native Desktop Notifications (macOS & Windows) ----
+// ---- Native Desktop Notifications & App Preferences IPC (macOS & Windows) ----
+ipcMain.handle("talktalk:update-app-prefs", (_event, prefs = {}) => {
+  try {
+    if (typeof prefs.preventSleep === "boolean") {
+      preventSleepPref = prefs.preventSleep;
+      desktopCfg.preventSleep = preventSleepPref;
+      syncPowerSaveBlocker();
+    }
+    if (typeof prefs.keepInTray === "boolean") {
+      keepInTrayPref = prefs.keepInTray;
+      desktopCfg.keepInTray = keepInTrayPref;
+    }
+    if (typeof prefs.remoteControlEnabled === "boolean") {
+      desktopCfg.remoteControlEnabled = prefs.remoteControlEnabled;
+      const shouldPause = !prefs.remoteControlEnabled;
+      if (shouldPause !== runnerPaused) {
+        runnerPaused = shouldPause;
+        if (runnerPaused) stopRunner();
+        else startRunner();
+      }
+    }
+    saveDesktopConfig(desktopCfg);
+    refreshTrayMenu();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "更新桌面设置失败" };
+  }
+});
+
 ipcMain.on("talktalk:clear-badge", () => {
   clearUnreadBadge();
 });
@@ -584,6 +637,7 @@ app.whenReady().then(() => {
   refreshTrayMenu();
 
   startBrowserBridgeServer();
+  syncPowerSaveBlocker();
   startRunner();
   createWindow();
 

@@ -1819,7 +1819,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null }) {
+async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null, permissionPreset = "fast" }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -2283,6 +2283,16 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
       ? rawCloudSkill
       : null;
 
+  // Inject permission preset guidance when balanced/strict is selected
+  let effectiveRecalledContext = recalledContext || "";
+  if (permissionPreset === "balanced") {
+    const note = "[权限策略：平衡模式] 只读与常规开发可直接执行；在执行高危命令、批量改动或影响系统状态的操作前，先简要说明并向老板确认。";
+    effectiveRecalledContext = effectiveRecalledContext ? `${note}\n\n${effectiveRecalledContext}` : note;
+  } else if (permissionPreset === "strict") {
+    const note = "[权限策略：严格模式] 仅只读查询可直接执行；任何文件修改、删除或终端写入命令前，必须先列出变更清单并等待老板明确批准后再动手。";
+    effectiveRecalledContext = effectiveRecalledContext ? `${note}\n\n${effectiveRecalledContext}` : note;
+  }
+
   safeSend(runner.ws, {
     type: "run_task",
     taskId,
@@ -2295,7 +2305,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     project: session.project || null,
     projectPath: session.projectPath || null,
     userText,
-    recalledContext: recalledContext || undefined,
+    recalledContext: effectiveRecalledContext || undefined,
     attachments: runnerAttachments,
     cloudSkill,
     interrupt: Boolean(interrupt),
@@ -3299,6 +3309,7 @@ function handleClientEvent(ws, user, msg) {
       senderLabel: "老板",
       attachments,
       interrupt: shouldInterrupt,
+      permissionPreset: typeof msg.permissionPreset === "string" ? msg.permissionPreset : "fast",
     });
     return;
   }

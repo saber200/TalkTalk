@@ -82,35 +82,115 @@ export const DEFAULT_PREFERENCES: TalkTalkPreferences = {
   projectOverrides: {},
 };
 
+export interface ThemePalette {
+  bg: string;
+  sidebar: string;
+  surface: string;
+  surfaceSoft: string;
+  fg: string;
+  accent: string;
+}
+
 export const THEME_PRESETS: Record<
   ThemeColorPreset,
   {
     label: string;
-    light: { bg: string; fg: string; accent: string };
-    dark: { bg: string; fg: string; accent: string };
+    light: ThemePalette;
+    dark: ThemePalette;
   }
 > = {
   default: {
     label: "默认主题",
-    light: { bg: "#FAF8F5", fg: "#1C1B19", accent: "#2F71E3" },
-    dark: { bg: "#111113", fg: "#F3F2EE", accent: "#5E92F3" },
+    light: {
+      bg: "#FAF8F5",
+      sidebar: "#F2EFE9",
+      surface: "#FFFFFF",
+      surfaceSoft: "#F5F3EE",
+      fg: "#1C1B19",
+      accent: "#2F71E3",
+    },
+    dark: {
+      bg: "#111113",
+      sidebar: "#161619",
+      surface: "#1C1C20",
+      surfaceSoft: "#222227",
+      fg: "#F3F2EE",
+      accent: "#5E92F3",
+    },
   },
   obsidian: {
     label: "Antigravity 深邃黑",
-    light: { bg: "#F7F8FA", fg: "#111318", accent: "#2F71E3" },
-    dark: { bg: "#070708", fg: "#FFFFFF", accent: "#2F71E3" },
+    light: {
+      bg: "#F6F8FB",
+      sidebar: "#ECEFF4",
+      surface: "#FFFFFF",
+      surfaceSoft: "#F1F4F8",
+      fg: "#111318",
+      accent: "#2F71E3",
+    },
+    dark: {
+      bg: "#070708",
+      sidebar: "#0C0C0E",
+      surface: "#121215",
+      surfaceSoft: "#18181C",
+      fg: "#FFFFFF",
+      accent: "#2F71E3",
+    },
   },
   sand: {
     label: "暖砂胶片",
-    light: { bg: "#F6F0E6", fg: "#261F18", accent: "#C96A3B" },
-    dark: { bg: "#161310", fg: "#F2E9DD", accent: "#E08B58" },
+    light: {
+      bg: "#F6EFE4",
+      sidebar: "#ECE2D3",
+      surface: "#FFFDF8",
+      surfaceSoft: "#F2E9DB",
+      fg: "#261F18",
+      accent: "#C96A3B",
+    },
+    dark: {
+      bg: "#16120E",
+      sidebar: "#1D1712",
+      surface: "#241D17",
+      surfaceSoft: "#2C241D",
+      fg: "#F3E9DC",
+      accent: "#E08B58",
+    },
   },
   slate: {
     label: "冷灰极简",
-    light: { bg: "#F4F6F8", fg: "#18202A", accent: "#3B82F6" },
-    dark: { bg: "#0F141B", fg: "#ECF1F8", accent: "#60A5FA" },
+    light: {
+      bg: "#F2F5F8",
+      sidebar: "#E7ECF2",
+      surface: "#FFFFFF",
+      surfaceSoft: "#EDF1F6",
+      fg: "#17202A",
+      accent: "#3B82F6",
+    },
+    dark: {
+      bg: "#0D131A",
+      sidebar: "#121A24",
+      surface: "#17212D",
+      surfaceSoft: "#1E2A38",
+      fg: "#ECF2F8",
+      accent: "#60A5FA",
+    },
   },
 };
+
+/**
+ * Shift a hex color slightly lighter or darker so custom background colors
+ * also update sidebar / surface / modal cards harmoniously.
+ */
+export function shiftHexBrightness(hex: string, delta: number): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return hex;
+  const num = parseInt(m[1], 16);
+  const clamp = (n: number) => Math.max(0, Math.min(255, n));
+  const r = clamp(((num >> 16) & 255) + delta);
+  const g = clamp(((num >> 8) & 255) + delta);
+  const b = clamp((num & 255) + delta);
+  return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+}
 
 export const FONT_STACKS: Record<FontChoice, { label: string; stack: string }> = {
   system: {
