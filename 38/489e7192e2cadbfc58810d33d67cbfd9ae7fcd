@@ -1,0 +1,14 @@
+runner/runner.js
+  h_6b6f2372d0e692 951,954-978,994-995,1010-1013,1207-1232,1896,1940-1946
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "38489e7192e2cadbfc58810d33d67cbfd9ae7fcd",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
