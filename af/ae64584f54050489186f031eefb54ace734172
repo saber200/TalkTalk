@@ -1,0 +1,18 @@
+relay/public/assets/index-BaSpsmNc.js
+  h_6b6f2372d0e692 17,25,41,43-46,48-49,519,523,527,4349,4603,4651,4656,4700,4727,4751,4753,5252-5253,5262,5268,5272,5278,5280,5284,5290-5291,5295-5297,5299-5301,5304,5494,5504,5506,5580,5702,5708,5843,5866-5868,5894,5920-5921,5923,5955,6058-6060,6063-6064
+relay/public/index.html
+  h_6b6f2372d0e692 14
+web/src/components/Sidebar.tsx
+  h_6b6f2372d0e692 497-498,983-1010
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "afae64584f54050489186f031eefb54ace734172",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
