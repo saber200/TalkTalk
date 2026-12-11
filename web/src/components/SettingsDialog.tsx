@@ -1320,6 +1320,27 @@ export function SettingsDialog({
                         options={models.map((m) => ({ value: m.id, label: m.label }))}
                       />
                     </div>
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)]/70 pt-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          上下文自动压缩上限
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          按所选模型官方窗口计算（Gemini 1M / Claude 200k / DeepSeek & GLM 128k），到达阈值后自动生成结构化交接单并轻装重置。
+                        </div>
+                      </div>
+                      <SettingSelect<string>
+                        value={String(prefs.autoCompactThreshold ?? 85)}
+                        minWidthClass="min-w-[190px]"
+                        onChange={(val) => onUpdatePrefs({ autoCompactThreshold: Number(val) })}
+                        options={[
+                          { value: "85", label: "85%（推荐，对齐官方）" },
+                          { value: "75", label: "75%（均衡）" },
+                          { value: "60", label: "60%（省额度快响应）" },
+                          { value: "0", label: "关闭自动压缩" },
+                        ]}
+                      />
+                    </div>
                   </div>
 
                   {/* 1. Gemini Official Antigravity (Compliant CLI) */}

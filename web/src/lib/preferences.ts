@@ -20,6 +20,7 @@ export interface TalkTalkPreferences {
   permissionPreset: PermissionPreset;
   queueMode: QueueSendMode;
   sendKey: ComposerSendKey;
+  autoCompactThreshold: number; // 0 = off, 60 | 75 | 85 (%)
 
   // 应用
   preventSleep: boolean;
@@ -58,6 +59,7 @@ export const DEFAULT_PREFERENCES: TalkTalkPreferences = {
   permissionPreset: "fast",
   queueMode: "queue",
   sendKey: "enter",
+  autoCompactThreshold: 85,
 
   preventSleep: true,
   keepInTray: true,
@@ -293,4 +295,83 @@ export function playNotificationChime(volumePercent = 80): void {
   } catch {
     // ignore audio errors
   }
+}
+
+export function getModelContextLimit(modelId?: string | null): number {
+  const id = String(modelId || "").toLowerCase();
+  if (id.startsWith("gemini") || id.includes("gemini")) return 1_000_000;
+  if (id.startsWith("claude") || id.includes("claude")) return 200_000;
+  if (id.startsWith("deepseek") || id.startsWith("glm")) return 128_000;
+  return 128_000;
+}
+
+export function formatTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1)}k`;
+  }
+  return String(Math.max(0, Math.round(tokens)));
+}
+
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk * 0.72 + other * 0.28);
+}
+
+export interface ContextUsageInfo {
+  usedTokens: number;
+  limitTokens: number;
+  percent: number;
+  turnCount: number;
+  thresholdPercent: number;
+}
+
+export function estimateSessionContext(
+  messages: Array<{
+    role?: string;
+    text?: string;
+    createdAt?: number;
+    streaming?: boolean;
+    attachments?: unknown[];
+  }>,
+  compactedContext: { compactedAt?: number; compressedChars?: number } | null | undefined,
+  modelId?: string | null,
+  thresholdPercent = 85
+): ContextUsageInfo {
+  const limitTokens = getModelContextLimit(modelId);
+  const since = compactedContext?.compactedAt || 0;
+  let usedTokens = 1800; // Base system prompt / rules overhead
+  if (since > 0 && compactedContext?.compressedChars) {
+    usedTokens += Math.ceil(compactedContext.compressedChars * 0.65);
+  }
+  let turnCount = 0;
+  for (const m of messages) {
+    if (!m || m.streaming) continue;
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    if (since > 0 && (m.createdAt || 0) <= since) continue;
+    turnCount++;
+    usedTokens += estimateTextTokens(String(m.text || "")) + 24;
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      usedTokens += m.attachments.length * 1024;
+    }
+  }
+  const percent = Math.min(100, Math.round((usedTokens / limitTokens) * 1000) / 10);
+  return {
+    usedTokens,
+    limitTokens,
+    percent,
+    turnCount,
+    thresholdPercent,
+  };
 }

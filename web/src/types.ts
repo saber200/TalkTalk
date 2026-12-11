@@ -118,6 +118,12 @@ export interface SessionInfo {
   title: string;
   customTitle?: boolean;
   archived?: boolean;
+  compactedContext?: {
+    compactedAt: number;
+    originalChars: number;
+    compressedChars: number;
+    savedPercent: number;
+  } | null;
   createdAt: number;
   updatedAt: number;
 }

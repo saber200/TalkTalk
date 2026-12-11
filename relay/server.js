@@ -1776,6 +1776,238 @@ function requestRunnerCompress(runner, payload, timeoutMs = 68_000) {
   });
 }
 
+function getModelContextLimit(modelId) {
+  const id = String(modelId || "").toLowerCase();
+  if (id.includes("gemini")) return 1_000_000;
+  if (id.includes("claude")) return 200_000;
+  if (id.startsWith("deepseek") || id.startsWith("glm")) return 128_000;
+  return 128_000;
+}
+
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk * 0.72 + other * 0.28);
+}
+
+function estimateSessionActiveTokens(sess) {
+  const msgs = getRoomMessages(sess.id);
+  const since = sess.compactedContext?.compactedAt || 0;
+  let used = 1800;
+  if (since > 0 && sess.compactedContext?.compressedChars) {
+    used += Math.ceil(sess.compactedContext.compressedChars * 0.65);
+  }
+  for (const m of msgs) {
+    if (!m || m.streaming) continue;
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    if (since > 0 && (m.createdAt || 0) <= since) continue;
+    used += estimateTextTokens(String(m.text || "")) + 24;
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      used += m.attachments.length * 1024;
+    }
+  }
+  return used;
+}
+
+const activeAutoCompactSessions = new Set();
+
+function runSessionCompact({
+  sess,
+  focusNote = "",
+  model = null,
+  nodeId = null,
+  autoTriggered = false,
+  excludeMsgId = null,
+  thresholdPct = 85,
+}) {
+  if (!sess || activeAutoCompactSessions.has(sess.id)) return;
+  const since = sess.compactedContext?.compactedAt || 0;
+  const priorMsgs = getRoomMessages(sess.id).filter(
+    (m) => m.id !== excludeMsgId && (!since || (m.createdAt || 0) > since)
+  );
+  const extracted = extractValidHandoffMessages(priorMsgs);
+  const effectiveBotId = sess.kind === "assistant" ? sess.botId : sess.invokeBotId || null;
+  const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
+
+  if (extracted.valid.length < 2 || extracted.originalChars < 300) {
+    if (!autoTriggered) {
+      const replyMsg = appendMessage(sess.id, {
+        id: crypto.randomUUID(),
+        sessionId: sess.id,
+        roomId: sess.id,
+        role: "assistant",
+        botId: bot ? bot.id : null,
+        botName: bot ? bot.name : "工作台",
+        text: "当前会话上下文还很轻（不足 2 轮或 300 字），暂不需要压缩。",
+        createdAt: Date.now(),
+      });
+      broadcastClients({ type: "message_new", message: replyMsg });
+    }
+    return;
+  }
+
+  const compressRunner = pickCompressRunner(nodeId || sess.nodeId || null);
+  if (!compressRunner) {
+    if (!autoTriggered) {
+      const errMsg = appendMessage(sess.id, {
+        id: crypto.randomUUID(),
+        sessionId: sess.id,
+        roomId: sess.id,
+        role: "assistant",
+        botId: bot ? bot.id : null,
+        botName: bot ? bot.name : "工作台",
+        error: true,
+        text: "⚠️ 当前没有支持 AI 语义压缩的在线设备（请重启本机 TalkTalk 桌面端以启用新版压缩引擎）。",
+        createdAt: Date.now(),
+      });
+      broadcastClients({ type: "message_new", message: errMsg });
+    }
+    return;
+  }
+
+  activeAutoCompactSessions.add(sess.id);
+  const startTs = Date.now();
+  const statusMsgId = crypto.randomUUID();
+  const statusMsg = appendMessage(sess.id, {
+    id: statusMsgId,
+    sessionId: sess.id,
+    roomId: sess.id,
+    role: "assistant",
+    botId: bot ? bot.id : null,
+    botName: bot ? bot.name : "工作台",
+    text: "",
+    streaming: true,
+    statusText: autoTriggered
+      ? `上下文已达 ${thresholdPct}% 上限，${compressRunner.nodeName} 正在自动生成 Antigravity 结构化压缩摘要...`
+      : `${compressRunner.nodeName} 正在用 AI 生成 Antigravity 结构化压缩摘要（${extracted.valid.length} 条对话）...`,
+    createdAt: startTs,
+  });
+  broadcastClients({ type: "message_new", message: statusMsg });
+
+  (async () => {
+    try {
+      const res = await requestRunnerCompress(compressRunner, {
+        sourceTitle: sess.title || "未命名会话",
+        sourceProject: sess.project || null,
+        messages: extracted.valid.map((m) => ({
+          role: m.role,
+          botName: m.botName || null,
+          text: m.text || "",
+          attachments: Array.isArray(m.attachments)
+            ? m.attachments.map((a) => ({ filename: a.filename || "image" }))
+            : [],
+        })),
+        note: focusNote,
+        model: model || null,
+      });
+      const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+      if (!res || !res.ok || !String(res.summary || "").trim()) {
+        throw new Error(res?.error || "AI 压缩返回为空");
+      }
+      const summaryText = String(res.summary).trim();
+      const compressedChars = summaryText.length;
+      const savedPercent =
+        extracted.originalChars > 0
+          ? Math.max(0, Math.min(99, Math.round((1 - compressedChars / extracted.originalChars) * 100)))
+          : 0;
+
+      const targetRunner = (sess.nodeId && runners.get(sess.nodeId)) || compressRunner;
+      if (targetRunner) {
+        safeSend(targetRunner.ws, {
+          type: "reset_session",
+          sessionId: sess.id,
+          roomId: sess.id,
+        });
+      }
+
+      sess.compactedContext = {
+        summary: summaryText,
+        compactedAt: Date.now(),
+        originalChars: extracted.originalChars,
+        compressedChars,
+        savedPercent,
+        injected: false,
+      };
+      sess.updatedAt = Date.now();
+      scheduleSaveSessions();
+      broadcastSessions();
+
+      const heading = autoTriggered
+        ? `✨ **已达 ${thresholdPct}% 上下文上限，自动压缩完成**（原 ${extracted.valid.length} 条 · ${extracted.originalChars} → ${compressedChars} 字 · 省 ${savedPercent}% · 耗时 ${sec}s）`
+        : `✨ **上下文压缩完成**（原 ${extracted.valid.length} 条 · ${extracted.originalChars} → ${compressedChars} 字 · 省 ${savedPercent}% · 耗时 ${sec}s）`;
+      const finalText = [
+        heading,
+        `底层旧对话已轻装重置，下一条消息将自动携带以下结构化摘要无缝接力：`,
+        `---`,
+        summaryText,
+      ].join("\n\n");
+
+      const doneMsg = appendMessage(sess.id, {
+        id: statusMsgId,
+        text: finalText,
+        streaming: false,
+        statusText: "",
+        durationSec: sec,
+      });
+      broadcastClients({
+        type: "message_done",
+        sessionId: sess.id,
+        roomId: sess.id,
+        messageId: statusMsgId,
+        text: finalText,
+        durationSec: sec,
+        message: doneMsg,
+      });
+    } catch (err) {
+      const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+      const errText = `⚠️ AI 上下文压缩失败：${err.message}`;
+      appendMessage(sess.id, {
+        id: statusMsgId,
+        text: errText,
+        streaming: false,
+        statusText: "",
+        error: true,
+        durationSec: sec,
+      });
+      broadcastClients({
+        type: "message_error",
+        sessionId: sess.id,
+        roomId: sess.id,
+        messageId: statusMsgId,
+        error: errText,
+      });
+    } finally {
+      activeAutoCompactSessions.delete(sess.id);
+    }
+  })();
+}
+
+function maybeAutoCompactSession(sess, modelId, nodeId) {
+  if (!sess) return;
+  const threshold = Number.isFinite(sess.autoCompactThreshold) ? sess.autoCompactThreshold : 85;
+  if (threshold <= 0) return;
+  const limit = getModelContextLimit(modelId);
+  const used = estimateSessionActiveTokens(sess);
+  const pct = (used / limit) * 100;
+  if (pct >= threshold) {
+    console.log(`[relay] session ${sess.id} reached ${pct.toFixed(1)}% of ${limit} tokens (>= ${threshold}%), triggering auto-compact`);
+    runSessionCompact({
+      sess,
+      focusNote: "",
+      model: modelId || null,
+      nodeId: nodeId || sess.nodeId || null,
+      autoTriggered: true,
+      thresholdPct: threshold,
+    });
+  }
+}
+
 function pickCompressRunner(preferredNodeId = null) {
   if (preferredNodeId) {
     const preferred = runners.get(preferredNodeId);
@@ -2912,6 +3144,10 @@ function handleRunnerEvent(runner, msg) {
           console.warn("[butler] async retain error:", err.message);
         });
     }
+
+    if (msg.type === "task_done" && sess) {
+      maybeAutoCompactSession(sess, task.model || null, task.nodeId || runner.nodeId || null);
+    }
   }
 }
 
@@ -3554,6 +3790,10 @@ function handleClientEvent(ws, user, msg) {
     scheduleSaveSessions();
     broadcastSessions();
 
+    if (typeof msg.autoCompactThreshold === "number" && Number.isFinite(msg.autoCompactThreshold)) {
+      sess.autoCompactThreshold = Math.max(0, Math.min(95, Math.round(msg.autoCompactThreshold)));
+    }
+
     const userMsg = appendMessage(sess.id, {
       id: crypto.randomUUID(),
       sessionId: sess.id,
@@ -3565,156 +3805,18 @@ function handleClientEvent(ws, user, msg) {
     });
     broadcastClients({ type: "message_new", message: userMsg });
 
-    // Unified /compact command: runs the exact same Antigravity-style LLM structured compression as handoff,
-    // then resets the bloated underlying CLI conversation and injects the clean summary on the next turn.
+    // Unified /compact command: runs the exact same Antigravity-style LLM structured compression as handoff
     const compactMatch = attachments.length === 0 ? text.match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
     if (compactMatch) {
       const focusNote = String(compactMatch[1] || "").trim().slice(0, 400);
-      const priorMsgs = getRoomMessages(sess.id).filter((m) => m.id !== userMsg.id);
-      const extracted = extractValidHandoffMessages(priorMsgs);
-      const effectiveBotId = sess.kind === "assistant" ? sess.botId : sess.invokeBotId || null;
-      const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
-
-      if (extracted.valid.length < 2 || extracted.originalChars < 300) {
-        const replyMsg = appendMessage(sess.id, {
-          id: crypto.randomUUID(),
-          sessionId: sess.id,
-          roomId: sess.id,
-          role: "assistant",
-          botId: bot ? bot.id : null,
-          botName: bot ? bot.name : "工作台",
-          text: "当前会话上下文还很轻（不足 2 轮或 300 字），暂不需要压缩。",
-          createdAt: Date.now(),
-        });
-        broadcastClients({ type: "message_new", message: replyMsg });
-        return;
-      }
-
-      const compressRunner = pickCompressRunner(msg.nodeId || sess.nodeId || null);
-      if (!compressRunner) {
-        const errMsg = appendMessage(sess.id, {
-          id: crypto.randomUUID(),
-          sessionId: sess.id,
-          roomId: sess.id,
-          role: "assistant",
-          botId: bot ? bot.id : null,
-          botName: bot ? bot.name : "工作台",
-          error: true,
-          text: "⚠️ 当前没有支持 AI 语义压缩的在线设备（请重启本机 TalkTalk 桌面端以启用新版压缩引擎）。",
-          createdAt: Date.now(),
-        });
-        broadcastClients({ type: "message_new", message: errMsg });
-        return;
-      }
-
-      const startTs = Date.now();
-      const statusMsgId = crypto.randomUUID();
-      const statusMsg = appendMessage(sess.id, {
-        id: statusMsgId,
-        sessionId: sess.id,
-        roomId: sess.id,
-        role: "assistant",
-        botId: bot ? bot.id : null,
-        botName: bot ? bot.name : "工作台",
-        text: "",
-        streaming: true,
-        statusText: `${compressRunner.nodeName} 正在用 AI 生成 Antigravity 结构化压缩摘要（${extracted.valid.length} 条对话）...`,
-        createdAt: startTs,
+      runSessionCompact({
+        sess,
+        focusNote,
+        model: msg.model || null,
+        nodeId: msg.nodeId || sess.nodeId || null,
+        autoTriggered: false,
+        excludeMsgId: userMsg.id,
       });
-      broadcastClients({ type: "message_new", message: statusMsg });
-
-      (async () => {
-        try {
-          const res = await requestRunnerCompress(compressRunner, {
-            sourceTitle: sess.title || "未命名会话",
-            sourceProject: sess.project || null,
-            messages: extracted.valid.map((m) => ({
-              role: m.role,
-              botName: m.botName || null,
-              text: m.text || "",
-              attachments: Array.isArray(m.attachments)
-                ? m.attachments.map((a) => ({ filename: a.filename || "image" }))
-                : [],
-            })),
-            note: focusNote,
-            model: msg.model || null,
-          });
-          const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
-          if (!res || !res.ok || !String(res.summary || "").trim()) {
-            throw new Error(res?.error || "AI 压缩返回为空");
-          }
-          const summaryText = String(res.summary).trim();
-          const compressedChars = summaryText.length;
-          const savedPercent =
-            extracted.originalChars > 0
-              ? Math.max(0, Math.min(99, Math.round((1 - compressedChars / extracted.originalChars) * 100)))
-              : 0;
-
-          // Reset bloated underlying CLI conversation on device so next turn starts fresh with this summary
-          const targetRunner = (sess.nodeId && runners.get(sess.nodeId)) || compressRunner;
-          if (targetRunner) {
-            safeSend(targetRunner.ws, {
-              type: "reset_session",
-              sessionId: sess.id,
-              roomId: sess.id,
-            });
-          }
-
-          sess.compactedContext = {
-            summary: summaryText,
-            compactedAt: Date.now(),
-            originalChars: extracted.originalChars,
-            compressedChars,
-            savedPercent,
-            injected: false,
-          };
-          sess.updatedAt = Date.now();
-          scheduleSaveSessions();
-          broadcastSessions();
-
-          const finalText = [
-            `✨ **上下文压缩完成**（原 ${extracted.valid.length} 条 · ${extracted.originalChars} → ${compressedChars} 字 · 省 ${savedPercent}% · 耗时 ${sec}s）`,
-            `底层旧对话已轻装重置，下一条消息将自动携带以下结构化摘要无缝接力：`,
-            `---`,
-            summaryText,
-          ].join("\n\n");
-
-          const doneMsg = appendMessage(sess.id, {
-            id: statusMsgId,
-            text: finalText,
-            streaming: false,
-            statusText: "",
-            durationSec: sec,
-          });
-          broadcastClients({
-            type: "message_done",
-            sessionId: sess.id,
-            roomId: sess.id,
-            messageId: statusMsgId,
-            text: finalText,
-            durationSec: sec,
-            message: doneMsg,
-          });
-        } catch (err) {
-          const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
-          const errText = `⚠️ AI 上下文压缩失败：${err.message}`;
-          appendMessage(sess.id, {
-            id: statusMsgId,
-            text: errText,
-            streaming: false,
-            statusText: "",
-            error: true,
-            durationSec: sec,
-          });
-          broadcastClients({
-            type: "message_error",
-            sessionId: sess.id,
-            roomId: sess.id,
-            messageId: statusMsgId,
-            error: errText,
-          });
-        }
-      })();
       return;
     }
 

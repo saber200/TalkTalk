@@ -39,6 +39,7 @@ import { Dialog } from "@/components/ui/Dialog";
 import {
   FONT_STACKS,
   THEME_PRESETS,
+  estimateSessionContext,
   loadPreferences,
   playNotificationChime,
   resolveEffectiveTheme,
@@ -1604,6 +1605,7 @@ export default function App() {
         nodeId: targetNodeId,
         model: effectiveModel,
         permissionPreset: effectivePermission,
+        autoCompactThreshold: prefs.autoCompactThreshold ?? 85,
         text,
         attachments,
         interrupt,
@@ -2477,6 +2479,24 @@ export default function App() {
             }}
             onSetInvokeBot={handleSetInvokeBot}
             sendKey={prefs.sendKey}
+            contextUsage={
+              activeSession && !isDraftSession(activeSession)
+                ? estimateSessionContext(
+                    activeMessages,
+                    activeSession.compactedContext,
+                    selectedModel,
+                    prefs.autoCompactThreshold ?? 85
+                  )
+                : null
+            }
+            onCompactSession={() => {
+              if (!activeSession || isDraftSession(activeSession) || !connected) return;
+              if (activeTaskId) {
+                pushToast("当前正在回复中，请等本轮结束后再压缩", "info");
+                return;
+              }
+              dispatchChatMessage(activeSession, "/compact", [], false);
+            }}
           />
           )}
         </div>
