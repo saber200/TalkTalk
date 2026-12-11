@@ -82,6 +82,7 @@ interface SidebarProps {
   onSelectAssistant: (botId: string, nodeId: string | null) => void;
   onCreateWorkspaceSession: (nodeId?: string | null, project?: string | null, projectPath?: string | null) => void;
   onOpenAddProject: (nodeId: string) => void;
+  onDeleteProject?: (nodeId: string, projectName: string) => void;
   onRefreshProjects: (nodeId: string) => void;
   onSyncIdeConversations: (nodeId?: string | null) => void;
   onOpenMoveSession: (sess: SessionInfo) => void;
@@ -129,6 +130,7 @@ export function Sidebar({
   onSelectAssistant,
   onCreateWorkspaceSession,
   onOpenAddProject,
+  onDeleteProject,
   onRefreshProjects,
   onSyncIdeConversations,
   onOpenMoveSession,
@@ -214,6 +216,7 @@ export function Sidebar({
           name: string;
           projectValue: string | null;
           path?: string;
+          manual?: boolean;
           sessions: SessionInfo[];
         }>,
         archived: [] as SessionInfo[],
@@ -226,8 +229,10 @@ export function Sidebar({
     );
     const registeredProjects = projectsByNode[currentDevice.nodeId] || [];
     const projPathMap = new Map<string, string>();
+    const manualProjectSet = new Set<string>();
     for (const p of registeredProjects) {
       if (p.path) projPathMap.set(p.name, p.path);
+      if (p.manual) manualProjectSet.add(p.name);
     }
 
     const byProject = new Map<string, SessionInfo[]>();
@@ -242,6 +247,7 @@ export function Sidebar({
       name: string;
       projectValue: string | null;
       path?: string;
+      manual?: boolean;
       sessions: SessionInfo[];
     }> = [];
 
@@ -249,13 +255,30 @@ export function Sidebar({
       .filter(([k]) => k !== DEFAULT_PROJECT_KEY)
       .sort((a, b) => (b[1][0]?.updatedAt || 0) - (a[1][0]?.updatedAt || 0));
 
+    const includedNames = new Set<string>();
     for (const [pName, list] of namedEntries) {
+      includedNames.add(pName);
       activeProjects.push({
         key: `${currentDevice.nodeId}::${pName}`,
         name: pName,
         projectValue: pName,
         path: list[0]?.projectPath || projPathMap.get(pName),
+        manual: manualProjectSet.has(pName),
         sessions: list,
+      });
+    }
+
+    // Always retain manually added projects even when they currently have 0 active sessions
+    for (const p of registeredProjects) {
+      if (!p.manual || !p.name || includedNames.has(p.name)) continue;
+      includedNames.add(p.name);
+      activeProjects.push({
+        key: `${currentDevice.nodeId}::${p.name}`,
+        name: p.name,
+        projectValue: p.name,
+        path: p.path || undefined,
+        manual: true,
+        sessions: [],
       });
     }
 
@@ -265,6 +288,7 @@ export function Sidebar({
         key: `${currentDevice.nodeId}::${DEFAULT_PROJECT_KEY}`,
         name: "默认工作区",
         projectValue: null,
+        manual: false,
         sessions: defaultList,
       });
     }
@@ -558,9 +582,23 @@ export function Sidebar({
 
                   {currentDeviceWorkspace.activeProjects.map((proj) => {
                     const isProjCollapsed = Boolean(collapsedProjects[proj.key]);
+                    const isDraftInProject = Boolean(
+                      !activeSessionId &&
+                        activeSession &&
+                        activeSession.kind === "workspace" &&
+                        (activeSession.project || null) === proj.projectValue &&
+                        (activeSession.nodeId || currentDevice.nodeId) === currentDevice.nodeId
+                    );
                     return (
                       <div key={proj.key} className="space-y-0.5">
-                        <div className="group/proj flex items-center gap-1.5 rounded-[10px] px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60">
+                        <div
+                          className={cn(
+                            "group/proj flex items-center gap-1.5 rounded-[10px] px-2 py-1 text-[12px] transition-colors",
+                            isDraftInProject
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] ring-1 ring-[var(--border-subtle)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60"
+                          )}
+                        >
                           <button
                             type="button"
                             onClick={() => toggleProject(proj.key)}
@@ -579,22 +617,60 @@ export function Sidebar({
                           <button
                             type="button"
                             title={`在「${proj.name}」下新建会话`}
-                            onClick={() =>
+                            onClick={() => {
                               onCreateWorkspaceSession(
                                 currentDevice.nodeId,
                                 proj.projectValue,
                                 proj.path || null
-                              )
-                            }
-                            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100"
+                              );
+                              onClose();
+                            }}
+                            className={cn(
+                              "flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]",
+                              proj.sessions.length === 0
+                                ? "opacity-70 group-hover/proj:opacity-100"
+                                : "opacity-0 group-hover/proj:opacity-100"
+                            )}
                           >
                             <Plus size={12} strokeWidth={2} />
                           </button>
+                          {proj.manual && proj.projectValue && onDeleteProject && (
+                            <button
+                              type="button"
+                              title={`移除项目「${proj.name}」（不会删除已有会话）`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteProject(currentDevice.nodeId, proj.projectValue!);
+                              }}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-red-500/10 hover:text-red-500 group-hover/proj:opacity-100"
+                            >
+                              <X size={11.5} strokeWidth={2} />
+                            </button>
+                          )}
                         </div>
 
                         {/* Sessions under Project */}
                         {!isProjCollapsed && (
                                 <div className="space-y-0.5 pl-2">
+                                  {proj.sessions.length === 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onCreateWorkspaceSession(
+                                          currentDevice.nodeId,
+                                          proj.projectValue,
+                                          proj.path || null
+                                        );
+                                        onClose();
+                                      }}
+                                      className="flex w-full items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)]/75 hover:text-[var(--text-secondary)]"
+                                    >
+                                      <Plus size={11.5} strokeWidth={2} className="shrink-0" />
+                                      <span className="truncate">
+                                        {isDraftInProject ? "新对话草稿（发消息后保存）" : "暂无会话，点击新建"}
+                                      </span>
+                                    </button>
+                                  )}
                                   {proj.sessions.map((s) => {
                                     const invokedBot = s.invokeBotId ? getBot(s.invokeBotId) : null;
                                     const isActive = s.id === activeSessionId;

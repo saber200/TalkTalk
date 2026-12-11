@@ -1768,6 +1768,18 @@ export default function App() {
           setAddProjectName("");
           setAddProjectPath("");
         }}
+        onDeleteProject={(nodeId, projectName) => {
+          if (!connected) return;
+          sendWs({ type: "delete_project", nodeId, name: projectName });
+          setProjectsByNode((prev) => ({
+            ...prev,
+            [nodeId]: (prev[nodeId] || []).filter((p) => p.name !== projectName),
+          }));
+          if (draftSession && draftSession.nodeId === nodeId && draftSession.project === projectName) {
+            setDraftSession((prev) => (prev ? { ...prev, project: null, projectPath: null } : prev));
+          }
+          pushToast(`已移除项目「${projectName}」`, "info");
+        }}
         onRefreshProjects={(nodeId) => {
           if (connected) {
             sendWs({ type: "refresh_projects", nodeId });
@@ -2698,6 +2710,14 @@ export default function App() {
               nodeId: addProjectNodeId,
               name,
               path: projPath,
+            });
+            setProjectsByNode((prev) => {
+              const list = Array.isArray(prev[addProjectNodeId]) ? prev[addProjectNodeId] : [];
+              const rest = list.filter((p) => p.name !== name);
+              return {
+                ...prev,
+                [addProjectNodeId]: [{ name, path: projPath || undefined, manual: true }, ...rest],
+              };
             });
             openDraftSession({
               kind: "workspace",
