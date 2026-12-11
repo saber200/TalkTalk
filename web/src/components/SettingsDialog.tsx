@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   Bell,
   Briefcase,
   Check,
@@ -16,6 +18,7 @@ import {
   Moon,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sun,
   Trash2,
@@ -37,13 +40,14 @@ import {
   type ThemeColorPreset,
   type ThemePreference,
 } from "@/lib/preferences";
-import { cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
+import { cleanNodeName, cn, copyTextToClipboard, formatShortDate } from "@/lib/utils";
 import type {
   CliEngineStatus,
   ModelInfo,
   ModelProviderInfo,
   ProjectInfo,
   RunnerNode,
+  SessionInfo,
   ThemeMode,
   UserInfo,
 } from "@/types";
@@ -79,6 +83,11 @@ interface SettingsDialogProps {
   onOpenDevices: () => void;
   onTestNotification: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
+  archivedSessions: SessionInfo[];
+  activeSessionId: string | null;
+  onSelectSession: (id: string) => void;
+  onRestoreSession: (sess: SessionInfo) => void;
+  onDeleteSession: (sess: SessionInfo) => void;
 }
 
 type BuiltinSection =
@@ -88,7 +97,8 @@ type BuiltinSection =
   | "shortcuts"
   | "notifications"
   | "models"
-  | "browser";
+  | "browser"
+  | "archived";
 
 type ActiveSection = BuiltinSection | `project:${string}`;
 
@@ -100,6 +110,7 @@ const NAV_ITEMS: Array<{ id: BuiltinSection; label: string }> = [
   { id: "notifications", label: "通知" },
   { id: "models", label: "模型" },
   { id: "browser", label: "浏览器" },
+  { id: "archived", label: "已归档会话" },
 ];
 
 function ToggleSwitch({
@@ -227,11 +238,17 @@ export function SettingsDialog({
   onOpenDevices,
   onTestNotification,
   onToast,
+  archivedSessions,
+  activeSessionId,
+  onSelectSession,
+  onRestoreSession,
+  onDeleteSession,
 }: SettingsDialogProps) {
   const [section, setSection] = useState<ActiveSection>("general");
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [archivedQuery, setArchivedQuery] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -262,6 +279,25 @@ export function SettingsDialog({
     () => nodes.find((n) => n.nodeId === activeDeviceId) || nodes[0] || null,
     [nodes, activeDeviceId]
   );
+
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of nodes) {
+      map.set(n.nodeId, cleanNodeName(n.nodeName || n.nodeId));
+    }
+    return map;
+  }, [nodes]);
+
+  const filteredArchivedSessions = useMemo(() => {
+    const q = archivedQuery.trim().toLowerCase();
+    if (!q) return archivedSessions;
+    return archivedSessions.filter((s) => {
+      const title = (s.title || "").toLowerCase();
+      const project = (s.project || "").toLowerCase();
+      const nodeName = (s.nodeId ? nodeNameById.get(s.nodeId) || s.nodeId : "").toLowerCase();
+      return title.includes(q) || project.includes(q) || nodeName.includes(q);
+    });
+  }, [archivedSessions, archivedQuery, nodeNameById]);
 
   const antigravityProvider = providers.find((p) => p.id === "antigravity");
   const apiProviders = providers.filter((p) => p.kind === "api");
@@ -314,10 +350,66 @@ export function SettingsDialog({
         role="dialog"
         aria-modal="true"
         aria-label="设置"
-        className="relative flex h-[min(84vh,690px)] w-full max-w-[940px] overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl animate-modal-in"
+        className="relative flex h-[min(90dvh,720px)] w-full max-w-[940px] flex-col overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl animate-modal-in md:h-[min(84vh,690px)] md:flex-row"
       >
-        {/* Left Navigation Column (Antigravity-style; use div to avoid Electron aside titlebar drag CSS) */}
-        <div className="flex w-[196px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 sm:w-[214px]">
+        {/* Mobile Top Navigation Strip (replaces left sidebar on narrow screens) */}
+        <div className="flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 px-3 pt-3 pb-2.5 md:hidden">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="px-1 text-[15px] font-semibold text-[var(--text-primary)]">
+              设置
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭设置"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X size={16} strokeWidth={1.85} />
+            </button>
+          </div>
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {NAV_ITEMS.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={cn(
+                    "shrink-0 rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors",
+                    active
+                      ? "bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                      : "bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                  )}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+            {projectList.map((proj) => {
+              const key: ActiveSection = `project:${proj.name}`;
+              const active = section === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSection(key)}
+                  className={cn(
+                    "shrink-0 rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors",
+                    active
+                      ? "bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
+                      : "bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                  )}
+                >
+                  {proj.name}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Desktop Left Navigation Column (Antigravity-style; use div to avoid Electron aside titlebar drag CSS) */}
+        <div className="hidden w-[214px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 md:flex">
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-4 pb-3">
             <div className="px-2.5 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
               设置
@@ -331,13 +423,18 @@ export function SettingsDialog({
                     type="button"
                     onClick={() => setSection(item.id)}
                     className={cn(
-                      "flex w-full items-center rounded-[10px] px-3 py-2 text-left text-[13.5px] transition-colors",
+                      "flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left text-[13.5px] transition-colors",
                       active
                         ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60 hover:text-[var(--text-primary)]"
                     )}
                   >
-                    {item.label}
+                    <span className="truncate">{item.label}</span>
+                    {item.id === "archived" && archivedSessions.length > 0 && (
+                      <span className="rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[11px] font-normal text-[var(--text-muted)]">
+                        {archivedSessions.length}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -413,18 +510,18 @@ export function SettingsDialog({
         </div>
 
         {/* Right Detail Panel */}
-        <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
-          {/* Top-right Close Button */}
+        <section className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
+          {/* Desktop Top-right Close Button */}
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭设置"
-            className="absolute top-4 right-4 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            className="absolute top-4 right-4 z-10 hidden h-8 w-8 items-center justify-center rounded-full border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:flex"
           >
             <X size={16} strokeWidth={1.85} />
           </button>
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-7 py-7 sm:px-10 sm:py-8">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7 sm:py-7 md:px-10 md:py-8">
             <div className="mx-auto max-w-[600px] space-y-6">
               {/* 1. 常规 */}
               {section === "general" && (
@@ -853,6 +950,54 @@ export function SettingsDialog({
                           }))}
                         />
                       </div>
+
+                      {/* UI Zoom */}
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            界面缩放
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            支持 ⌘/Ctrl + +/-/0 或按住 ⌘/Ctrl 滚轮缩放整个界面
+                          </div>
+                        </div>
+                        <div className="inline-flex items-center rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[12.5px]">
+                          <button
+                            type="button"
+                            title="缩小界面"
+                            disabled={(prefs.uiZoom || 100) <= 70}
+                            onClick={() =>
+                              onUpdatePrefs({
+                                uiZoom: Math.max(70, Math.round((prefs.uiZoom || 100) - 10)),
+                              })
+                            }
+                            className="flex h-7 w-8 items-center justify-center rounded-[8px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            −
+                          </button>
+                          <button
+                            type="button"
+                            title="点击重置为 100%"
+                            onClick={() => onUpdatePrefs({ uiZoom: 100 })}
+                            className="min-w-[52px] rounded-[8px] px-2 py-1 text-center font-mono text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)]"
+                          >
+                            {Math.round(prefs.uiZoom || 100)}%
+                          </button>
+                          <button
+                            type="button"
+                            title="放大界面"
+                            disabled={(prefs.uiZoom || 100) >= 160}
+                            onClick={() =>
+                              onUpdatePrefs({
+                                uiZoom: Math.min(160, Math.round((prefs.uiZoom || 100) + 10)),
+                              })
+                            }
+                            className="flex h-7 w-8 items-center justify-center rounded-[8px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
@@ -985,6 +1130,16 @@ export function SettingsDialog({
                         label: "刷新云端最新界面",
                         desc: "无需重启桌面端即可热更新前端版本",
                         keys: ["⌘ / Ctrl", "R"],
+                      },
+                      {
+                        label: "放大 / 缩小界面",
+                        desc: "也支持按住 ⌘ / Ctrl 滚动鼠标滚轮或触控板双指捏合",
+                        keys: ["⌘ / Ctrl", "+ / -"],
+                      },
+                      {
+                        label: "重置界面缩放",
+                        desc: "将界面恢复为默认 100% 比例",
+                        keys: ["⌘ / Ctrl", "0"],
                       },
                       {
                         label: "关闭当前弹窗或菜单",
@@ -1479,7 +1634,143 @@ export function SettingsDialog({
                 </>
               )}
 
-              {/* 8. 项目级覆盖 */}
+              {/* 8. 已归档会话 */}
+              {section === "archived" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      已归档会话
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      集中管理已归档的历史会话，可随时点击查看、恢复到工作区或彻底删除。
+                    </p>
+                  </div>
+
+                  {archivedSessions.length > 0 && (
+                    <div className="relative">
+                      <Search
+                        size={14}
+                        strokeWidth={1.85}
+                        className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[var(--text-muted)]"
+                      />
+                      <input
+                        type="text"
+                        value={archivedQuery}
+                        onChange={(e) => setArchivedQuery(e.target.value)}
+                        placeholder={`搜索 ${archivedSessions.length} 条已归档会话（标题、项目或设备）…`}
+                        className="h-9 w-full rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 pr-8 pl-8.5 text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)]"
+                      />
+                      {archivedQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setArchivedQuery("")}
+                          aria-label="清空搜索"
+                          className="absolute top-1/2 right-2.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {archivedSessions.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/45 px-6 py-12 text-center">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-surface-hover)] text-[var(--text-muted)]">
+                        <Archive size={18} strokeWidth={1.75} />
+                      </div>
+                      <div className="mt-3 text-[13.5px] font-medium text-[var(--text-primary)]">
+                        暂无已归档会话
+                      </div>
+                      <div className="mt-1 text-[12px] text-[var(--text-muted)]">
+                        在左侧会话列表中归档的会话会收纳到这里。
+                      </div>
+                    </div>
+                  ) : filteredArchivedSessions.length === 0 ? (
+                    <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/45 px-6 py-10 text-center text-[12.5px] text-[var(--text-muted)]">
+                      未找到匹配「{archivedQuery}」的已归档会话
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      {filteredArchivedSessions.map((s) => {
+                        const isActive = s.id === activeSessionId;
+                        const deviceLabel = s.nodeId
+                          ? nodeNameById.get(s.nodeId) || s.nodeId
+                          : null;
+                        return (
+                          <div
+                            key={s.id}
+                            onClick={() => {
+                              onSelectSession(s.id);
+                              onClose();
+                            }}
+                            className={cn(
+                              "group flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors first:rounded-t-[14px] last:rounded-b-[14px]",
+                              isActive
+                                ? "bg-[var(--bg-surface-hover)]/85"
+                                : "hover:bg-[var(--bg-surface-hover)]/60"
+                            )}
+                          >
+                            <Archive
+                              size={15}
+                              strokeWidth={1.75}
+                              className="shrink-0 text-[var(--text-muted)]"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+                                {s.title || "未命名会话"}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-[var(--text-muted)]">
+                                <span>{formatShortDate(s.updatedAt)}</span>
+                                {s.project && (
+                                  <span className="inline-flex items-center gap-1 truncate">
+                                    <span>·</span>
+                                    <Folder size={11} className="shrink-0" />
+                                    <span className="truncate">{s.project}</span>
+                                  </span>
+                                )}
+                                {deviceLabel && (
+                                  <span className="inline-flex items-center gap-1 truncate">
+                                    <span>·</span>
+                                    <Monitor size={11} className="shrink-0" />
+                                    <span className="truncate">{deviceLabel}</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                title="恢复取消归档"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRestoreSession(s);
+                                }}
+                                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-600 dark:hover:text-emerald-400"
+                              >
+                                <ArchiveRestore size={12.5} strokeWidth={1.8} />
+                                <span>恢复</span>
+                              </button>
+                              <button
+                                type="button"
+                                title="彻底删除"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteSession(s);
+                                }}
+                                className="flex h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                              >
+                                <Trash2 size={13} strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* 9. 项目级覆盖 */}
               {selectedProjectName && (
                 <>
                   <div>

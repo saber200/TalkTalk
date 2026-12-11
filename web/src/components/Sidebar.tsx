@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
+  AlertCircle,
   Archive,
-  ArchiveRestore,
   Blocks,
   Check,
   ChevronDown,
@@ -14,9 +15,11 @@ import {
   FolderPlus,
   Forward,
   Laptop,
+  Loader2,
   LogOut,
   MessageSquare,
   Moon,
+  MoreHorizontal,
   Network,
   PanelLeftClose,
   Pencil,
@@ -31,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
+import { OverlayScrollArea } from "@/components/ui/OverlayScrollArea";
 import { Popover } from "@/components/ui/Popover";
 import { cn, formatShortDate } from "@/lib/utils";
 import type {
@@ -75,6 +79,8 @@ interface SidebarProps {
   onSelectDevice: (nodeId: string) => void;
   activeSessionId: string;
   activeSession: SessionInfo | null;
+  runningSessionIds: Set<string>;
+  completedBadges: Record<string, "done" | "error">;
   nodes: RunnerNode[];
   devices: DeviceInfo[];
   pendingPairings: PendingPairing[];
@@ -124,6 +130,8 @@ export function Sidebar({
   onSelectDevice,
   activeSessionId,
   activeSession,
+  runningSessionIds,
+  completedBadges,
   nodes,
   pendingPairings,
   onSelectSession,
@@ -152,15 +160,50 @@ export function Sidebar({
   const startWidthRef = useRef(desktopWidth);
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [sessionMenu, setSessionMenu] = useState<{
+    session: SessionInfo;
+    x: number;
+    y: number;
+    openUpward: boolean;
+  } | null>(null);
 
-  const archivedSessions = useMemo(
-    () =>
-      sessions
-        .filter((s) => Boolean(s.archived))
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
-    [sessions]
-  );
+  const openSessionMenu = (
+    session: SessionInfo,
+    anchorX: number,
+    anchorY: number,
+    alignRight = false
+  ) => {
+    const menuWidth = 180;
+    const estimatedHeight = onHandoffSession ? 216 : 180;
+    const padding = 10;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+
+    let x = alignRight ? anchorX - menuWidth : anchorX;
+    x = Math.max(padding, Math.min(x, vw - menuWidth - padding));
+
+    const spaceBelow = vh - anchorY;
+    const openUpward = spaceBelow < estimatedHeight + padding && anchorY > estimatedHeight + padding;
+    const y = openUpward
+      ? Math.max(padding, vh - anchorY + 4)
+      : Math.min(anchorY + 4, vh - estimatedHeight - padding);
+
+    setSessionMenu({ session, x, y, openUpward });
+  };
+
+  useEffect(() => {
+    if (!sessionMenu) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSessionMenu(null);
+    };
+    const handleResize = () => setSessionMenu(null);
+    window.addEventListener("keydown", handleKey);
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.removeEventListener("keydown", handleKey);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, [sessionMenu]);
 
   useEffect(() => {
     if (!resizing) return;
@@ -219,7 +262,6 @@ export function Sidebar({
           manual?: boolean;
           sessions: SessionInfo[];
         }>,
-        archived: [] as SessionInfo[],
       };
     }
 
@@ -293,21 +335,40 @@ export function Sidebar({
       });
     }
 
-    const archived = archivedSessions.filter(
-      (s) => (s.nodeId || fallbackNodeId) === currentDevice.nodeId
-    );
-
     return {
       nodeId: currentDevice.nodeId,
       activeProjects,
-      archived,
     };
-  }, [currentDevice, deviceGroups, workspaceSessions, archivedSessions, projectsByNode]);
+  }, [currentDevice, deviceGroups, workspaceSessions, projectsByNode]);
 
   const countAssistantSessions = (botId: string, nodeId: string | null) =>
     sessions.filter(
       (s) => s.kind === "assistant" && s.botId === botId && (s.nodeId || null) === nodeId
     ).length;
+
+  const tabIndicators = useMemo(() => {
+    const fallbackNodeId = deviceGroups[0]?.nodeId || null;
+    const targetNodeId = currentDevice?.nodeId || null;
+    const ws = { running: 0, done: 0, error: 0 };
+    const asst = { running: 0, done: 0, error: 0 };
+
+    for (const s of sessions) {
+      if (s.archived) continue;
+      if (targetNodeId) {
+        const sNode = s.kind === "workspace" ? s.nodeId || fallbackNodeId : s.nodeId || null;
+        if (sNode !== targetNodeId) continue;
+      }
+      const bucket = s.kind === "assistant" ? asst : ws;
+      if (runningSessionIds.has(s.id)) {
+        bucket.running += 1;
+      } else if (completedBadges[s.id] === "error") {
+        bucket.error += 1;
+      } else if (completedBadges[s.id] === "done") {
+        bucket.done += 1;
+      }
+    }
+    return { workspace: ws, assistants: asst };
+  }, [sessions, currentDevice, deviceGroups, runningSessionIds, completedBadges]);
 
   const onlineCount = nodes.length;
   const busyCount = nodes.filter((n) => n.busy).length;
@@ -494,6 +555,23 @@ export function Sidebar({
             >
               <MessageSquare size={13.5} strokeWidth={1.8} />
               <span>会话</span>
+              {tabIndicators.workspace.running > 0 ? (
+                <Loader2
+                  size={11}
+                  strokeWidth={2.2}
+                  className="shrink-0 animate-spin text-violet-500 dark:text-violet-400"
+                />
+              ) : tabIndicators.workspace.error > 0 ? (
+                <span
+                  title="有会话执行出错"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                />
+              ) : tabIndicators.workspace.done > 0 ? (
+                <span
+                  title="有会话已完成"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                />
+              ) : null}
             </button>
             <button
               type="button"
@@ -507,23 +585,40 @@ export function Sidebar({
             >
               <Sparkles size={13.5} strokeWidth={1.8} />
               <span>助理</span>
+              {tabIndicators.assistants.running > 0 ? (
+                <Loader2
+                  size={11}
+                  strokeWidth={2.2}
+                  className="shrink-0 animate-spin text-violet-500 dark:text-violet-400"
+                />
+              ) : tabIndicators.assistants.error > 0 ? (
+                <span
+                  title="有助理任务执行出错"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                />
+              ) : tabIndicators.assistants.done > 0 ? (
+                <span
+                  title="有助理任务已完成"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                />
+              ) : null}
             </button>
           </div>
         </div>
 
         {/* Main Tree Area */}
-        <div className="flex-1 overflow-y-auto px-3 pb-3">
+        <OverlayScrollArea className="flex-1" viewportClassName="px-3 pb-3">
           {sidebarTab === "sessions" ? (
             <div key="tab-sessions" className="space-y-3 animate-fade-up">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 @container">
                 <button
                   type="button"
                   onClick={() => onCreateWorkspaceSession(defaultNewNodeId, null, null)}
                   title="新建无项目会话（默认工作区）"
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:shadow-xs active:scale-[0.99]"
+                  className="flex h-[38px] min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 @[224px]:px-3 text-[13.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:shadow-xs active:scale-[0.99]"
                 >
-                  <Plus size={15} strokeWidth={2} />
-                  <span>新建会话</span>
+                  <Plus size={15} strokeWidth={2} className="shrink-0" />
+                  <span className="truncate">新建会话</span>
                 </button>
                 <button
                   type="button"
@@ -533,10 +628,10 @@ export function Sidebar({
                       ? `同步「${currentDevice.name}」未归档的 Antigravity 桌面对话`
                       : "同步在线设备未归档的 Antigravity 桌面对话"
                   }
-                  className="flex shrink-0 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.99]"
+                  className="flex h-[38px] w-[38px] @[224px]:w-auto shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-0 @[224px]:px-3 text-[12.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.99]"
                 >
-                  <History size={14} strokeWidth={1.9} />
-                  <span>同步桌面</span>
+                  <History size={14} strokeWidth={1.9} className="shrink-0" />
+                  <span className="hidden @[224px]:inline">同步桌面</span>
                 </button>
               </div>
 
@@ -582,6 +677,15 @@ export function Sidebar({
 
                   {currentDeviceWorkspace.activeProjects.map((proj) => {
                     const isProjCollapsed = Boolean(collapsedProjects[proj.key]);
+                    const projRunningCount = proj.sessions.filter((s) =>
+                      runningSessionIds.has(s.id)
+                    ).length;
+                    const projErrorCount = proj.sessions.filter(
+                      (s) => !runningSessionIds.has(s.id) && completedBadges[s.id] === "error"
+                    ).length;
+                    const projDoneCount = proj.sessions.filter(
+                      (s) => !runningSessionIds.has(s.id) && completedBadges[s.id] === "done"
+                    ).length;
                     const isDraftInProject = Boolean(
                       !activeSessionId &&
                         activeSession &&
@@ -613,6 +717,24 @@ export function Sidebar({
                             <span className="text-[11px] text-[var(--text-muted)]">
                               {proj.sessions.length}
                             </span>
+                            {isProjCollapsed &&
+                              (projRunningCount > 0 ? (
+                                <Loader2
+                                  size={11}
+                                  strokeWidth={2.2}
+                                  className="shrink-0 animate-spin text-violet-500 dark:text-violet-400"
+                                />
+                              ) : projErrorCount > 0 ? (
+                                <span
+                                  title={`${projErrorCount} 个会话执行出错`}
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                                />
+                              ) : projDoneCount > 0 ? (
+                                <span
+                                  title={`${projDoneCount} 个会话已完成`}
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                                />
+                              ) : null)}
                           </button>
                           <button
                             type="button"
@@ -674,6 +796,9 @@ export function Sidebar({
                                   {proj.sessions.map((s) => {
                                     const invokedBot = s.invokeBotId ? getBot(s.invokeBotId) : null;
                                     const isActive = s.id === activeSessionId;
+                                    const isMenuOpen = sessionMenu?.session.id === s.id;
+                                    const isRunning = runningSessionIds.has(s.id);
+                                    const badge = !isRunning ? completedBadges[s.id] : undefined;
                                     return (
                                       <div
                                         key={s.id}
@@ -681,22 +806,25 @@ export function Sidebar({
                                           onSelectSession(s.id);
                                           onClose();
                                         }}
+                                        onContextMenu={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          openSessionMenu(s, e.clientX, e.clientY, false);
+                                        }}
                                         className={cn(
                                           "group relative flex cursor-pointer items-center gap-2 rounded-[12px] px-2.5 py-2 transition-all",
                                           isActive
                                             ? "bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--border-subtle)]"
-                                            : "hover:bg-[var(--bg-surface-hover)]/75"
+                                            : isMenuOpen
+                                              ? "bg-[var(--bg-surface-hover)]/75"
+                                              : "hover:bg-[var(--bg-surface-hover)]/75"
                                         )}
                                       >
-                                        <AvatarOrb
-                                          botId={invokedBot?.id || "workspace"}
-                                          size="xs"
-                                        />
                                         <div className="min-w-0 flex-1">
                                           <div
                                             className={cn(
                                               "truncate text-[13px]",
-                                              isActive
+                                              isActive || badge
                                                 ? "font-medium text-[var(--text-primary)]"
                                                 : "text-[var(--text-secondary)]"
                                             )}
@@ -715,66 +843,79 @@ export function Sidebar({
                                               </span>
                                             )}
                                             <span>{formatShortDate(s.updatedAt)}</span>
+                                            {isRunning && (
+                                              <span className="text-[10.5px] font-medium text-violet-600 dark:text-violet-400">
+                                                · 执行中
+                                              </span>
+                                            )}
                                           </div>
                                         </div>
 
-                                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                                          {onHandoffSession && (
-                                            <button
-                                              type="button"
-                                              title="压缩并发送给指定助理"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                onHandoffSession(s);
-                                              }}
-                                              className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-violet-600 dark:hover:text-violet-400"
+                                        <div className="relative flex h-6 w-6 shrink-0 items-center justify-center">
+                                          {isRunning ? (
+                                            <span
+                                              title="任务正在运行中…"
+                                              aria-label="任务正在运行中"
+                                              className={cn(
+                                                "flex h-5 w-5 items-center justify-center text-violet-500 transition-opacity dark:text-violet-400",
+                                                isMenuOpen
+                                                  ? "opacity-0"
+                                                  : "opacity-100 group-hover:opacity-0"
+                                              )}
                                             >
-                                              <Forward size={12} strokeWidth={1.85} />
-                                            </button>
-                                          )}
+                                              <Loader2 size={14} strokeWidth={2.2} className="animate-spin" />
+                                            </span>
+                                          ) : badge === "done" ? (
+                                            <span
+                                              title="任务已完成，点击查看"
+                                              aria-label="任务已完成"
+                                              className={cn(
+                                                "flex h-[18px] w-[18px] items-center justify-center rounded-full bg-emerald-500 text-white shadow-xs transition-opacity",
+                                                isMenuOpen
+                                                  ? "opacity-0"
+                                                  : "opacity-100 group-hover:opacity-0"
+                                              )}
+                                            >
+                                              <Check size={11} strokeWidth={2.8} />
+                                            </span>
+                                          ) : badge === "error" ? (
+                                            <span
+                                              title="任务执行出错，点击查看"
+                                              aria-label="任务执行出错"
+                                              className={cn(
+                                                "flex h-[18px] w-[18px] items-center justify-center rounded-full bg-red-500 text-white shadow-xs transition-opacity",
+                                                isMenuOpen
+                                                  ? "opacity-0"
+                                                  : "opacity-100 group-hover:opacity-0"
+                                              )}
+                                            >
+                                              <AlertCircle size={11.5} strokeWidth={2.4} />
+                                            </span>
+                                          ) : null}
+
                                           <button
                                             type="button"
-                                            title="移动到其他设备/项目"
+                                            title="更多操作"
+                                            aria-label="更多操作"
+                                            aria-haspopup="menu"
+                                            aria-expanded={isMenuOpen}
                                             onClick={(e) => {
                                               e.stopPropagation();
-                                              onOpenMoveSession(s);
+                                              if (isMenuOpen) {
+                                                setSessionMenu(null);
+                                                return;
+                                              }
+                                              const rect = e.currentTarget.getBoundingClientRect();
+                                              openSessionMenu(s, rect.right, rect.bottom, true);
                                             }}
-                                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                                            className={cn(
+                                              "absolute inset-0 flex h-6 w-6 items-center justify-center rounded-lg transition-all",
+                                              isMenuOpen
+                                                ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)] opacity-100"
+                                                : "text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] focus-visible:opacity-100"
+                                            )}
                                           >
-                                            <FolderInput size={12} strokeWidth={1.75} />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title="重命名"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              onRenameSession(s);
-                                            }}
-                                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                                          >
-                                            <Pencil size={12} strokeWidth={1.75} />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title="归档（隐藏并保留历史）"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              onArchiveSession(s, true);
-                                            }}
-                                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                                          >
-                                            <Archive size={12} strokeWidth={1.75} />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title="删除"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              onDeleteSession(s);
-                                            }}
-                                            className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
-                                          >
-                                            <Trash2 size={12} strokeWidth={1.75} />
+                                            <MoreHorizontal size={14} strokeWidth={1.85} />
                                           </button>
                                         </div>
                                       </div>
@@ -787,81 +928,6 @@ export function Sidebar({
                         })}
                 </div>
               )}
-
-              {/* Archived Sessions Collapsible Section (for current device) */}
-              {currentDeviceWorkspace.archived.length > 0 && (
-                <div className="border-t border-[var(--border-subtle)]/70 pt-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setArchivedExpanded((v) => !v)}
-                    className="flex w-full items-center gap-1.5 rounded-[10px] px-2 py-1.5 text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)]/60 hover:text-[var(--text-primary)]"
-                  >
-                    {archivedExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <Archive size={12.5} strokeWidth={1.75} className="shrink-0" />
-                    <span className="truncate">已归档会话</span>
-                    <span className="ml-auto rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10.5px]">
-                      {currentDeviceWorkspace.archived.length}
-                    </span>
-                  </button>
-
-                  {archivedExpanded && (
-                    <div className="mt-1 space-y-0.5 pl-1.5">
-                      {currentDeviceWorkspace.archived.map((s) => {
-                        const isActive = s.id === activeSessionId;
-                        return (
-                          <div
-                            key={s.id}
-                            onClick={() => {
-                              onSelectSession(s.id);
-                              onClose();
-                            }}
-                            className={cn(
-                              "group relative flex cursor-pointer items-center gap-2 rounded-[12px] px-2.5 py-2 opacity-80 transition-all hover:opacity-100",
-                              isActive
-                                ? "bg-[var(--bg-surface)] opacity-100 shadow-xs ring-1 ring-[var(--border-subtle)]"
-                                : "hover:bg-[var(--bg-surface-hover)]/75"
-                            )}
-                          >
-                            <Archive size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-[12.5px] text-[var(--text-secondary)]">
-                                {s.title}
-                              </div>
-                              <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
-                                {formatShortDate(s.updatedAt)}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                              <button
-                                type="button"
-                                title="恢复取消归档"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onArchiveSession(s, false);
-                                }}
-                                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-emerald-600 dark:hover:text-emerald-400"
-                              >
-                                <ArchiveRestore size={12.5} strokeWidth={1.8} />
-                              </button>
-                              <button
-                                type="button"
-                                title="彻底删除"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onDeleteSession(s);
-                                }}
-                                className="flex h-6 w-6 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
-                              >
-                                <Trash2 size={12} strokeWidth={1.75} />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           ) : (
             /* Assistants Tab: Flat list for the currently selected device */
@@ -872,7 +938,21 @@ export function Sidebar({
                 </div>
               ) : (
                 bots.map((bot) => {
+                  const botSessions = sessions.filter(
+                    (s) =>
+                      !s.archived &&
+                      s.kind === "assistant" &&
+                      s.botId === bot.id &&
+                      (s.nodeId || null) === currentDevice.nodeId
+                  );
                   const count = countAssistantSessions(bot.id, currentDevice.nodeId);
+                  const isBotRunning = botSessions.some((s) => runningSessionIds.has(s.id));
+                  const botErrorCount = botSessions.filter(
+                    (s) => !runningSessionIds.has(s.id) && completedBadges[s.id] === "error"
+                  ).length;
+                  const botDoneCount = botSessions.filter(
+                    (s) => !runningSessionIds.has(s.id) && completedBadges[s.id] === "done"
+                  ).length;
                   const isActive =
                     activeSession?.kind === "assistant" &&
                     activeSession.botId === bot.id &&
@@ -891,20 +971,44 @@ export function Sidebar({
                           : "hover:bg-[var(--bg-surface-hover)]/75"
                       )}
                     >
-                      <AvatarOrb botId={bot.id} size="sm" breathing={isActive} />
+                      <AvatarOrb botId={bot.id} size="sm" breathing={isActive || isBotRunning} />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
                             {bot.name}
                           </span>
-                          {count > 0 && (
-                            <span className="rounded-full bg-[var(--bg-surface-hover)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
-                              {count}
-                            </span>
-                          )}
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isBotRunning ? (
+                              <span
+                                title="助理正在处理任务…"
+                                className="flex h-4 w-4 items-center justify-center text-violet-500 dark:text-violet-400"
+                              >
+                                <Loader2 size={13} strokeWidth={2.2} className="animate-spin" />
+                              </span>
+                            ) : botErrorCount > 0 ? (
+                              <span
+                                title="助理任务执行出错，点击查看"
+                                className="flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white shadow-xs"
+                              >
+                                {botErrorCount > 1 ? botErrorCount : <AlertCircle size={11} strokeWidth={2.4} />}
+                              </span>
+                            ) : botDoneCount > 0 ? (
+                              <span
+                                title="助理任务已完成，点击查看"
+                                className="flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[10px] font-semibold text-white shadow-xs"
+                              >
+                                {botDoneCount > 1 ? botDoneCount : <Check size={11} strokeWidth={2.8} />}
+                              </span>
+                            ) : null}
+                            {count > 0 && (
+                              <span className="rounded-full bg-[var(--bg-surface-hover)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                                {count}
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
-                          {bot.role || "私人助理"}
+                          {isBotRunning ? "正在执行任务…" : bot.role || "私人助理"}
                         </div>
                       </div>
                     </div>
@@ -913,7 +1017,7 @@ export function Sidebar({
               )}
             </div>
           )}
-        </div>
+        </OverlayScrollArea>
 
         {/* Bottom Dock: Memory Network + Layer 1 Status Pill + Account */}
         <div className="space-y-2 border-t border-[var(--border-subtle)] p-3">
@@ -1085,6 +1189,105 @@ export function Sidebar({
           </div>
         )}
       </aside>
+
+      {sessionMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50"
+            onClick={() => setSessionMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setSessionMenu(null);
+            }}
+          >
+            <div
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                left: sessionMenu.x,
+                ...(sessionMenu.openUpward
+                  ? { bottom: sessionMenu.y }
+                  : { top: sessionMenu.y }),
+                boxShadow: "var(--shadow-popover)",
+              }}
+              className={cn(
+                "fixed w-[180px] rounded-[16px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/96 p-1.5 text-[12.5px] text-[var(--text-primary)] backdrop-blur-2xl animate-popover-in",
+                sessionMenu.openUpward ? "origin-bottom-right" : "origin-top-right"
+              )}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = sessionMenu.session;
+                  setSessionMenu(null);
+                  onRenameSession(target);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Pencil size={13.5} strokeWidth={1.75} className="shrink-0 text-[var(--text-secondary)]" />
+                <span>重命名</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = sessionMenu.session;
+                  setSessionMenu(null);
+                  onOpenMoveSession(target);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <FolderInput size={13.5} strokeWidth={1.75} className="shrink-0 text-[var(--text-secondary)]" />
+                <span>移动到设备/项目</span>
+              </button>
+              {onHandoffSession && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = sessionMenu.session;
+                    setSessionMenu(null);
+                    onHandoffSession(target);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <Forward size={13.5} strokeWidth={1.85} className="shrink-0 text-violet-600 dark:text-violet-400" />
+                  <span>压缩并发给助理</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = sessionMenu.session;
+                  setSessionMenu(null);
+                  onArchiveSession(target, true);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <Archive size={13.5} strokeWidth={1.75} className="shrink-0 text-[var(--text-secondary)]" />
+                <span>归档会话</span>
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = sessionMenu.session;
+                  setSessionMenu(null);
+                  onDeleteSession(target);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400"
+              >
+                <Trash2 size={13.5} strokeWidth={1.75} className="shrink-0" />
+                <span>删除</span>
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 }

@@ -3,7 +3,6 @@ import { io, type Socket } from "socket.io-client";
 import {
   Archive,
   AtSign,
-  Blocks,
   Copy,
   ExternalLink,
   Eye,
@@ -11,11 +10,11 @@ import {
   Forward,
   Globe,
   Menu,
-  Network,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Plus,
-  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -60,7 +59,6 @@ import type {
   ModelProviderInfo,
   NodeAccountsState,
   PendingPairing,
-  PluginHeaderAction,
   PluginInfo,
   PluginRightPanelTab,
   ProjectInfo,
@@ -84,6 +82,7 @@ const THEME_KEY = "talktalk_theme_v1";
 const SIDEBAR_COLLAPSED_KEY = "talktalk_sidebar_collapsed_v1";
 const SIDEBAR_WIDTH_KEY = "talktalk_sidebar_width_v1";
 const RIGHT_PANEL_WIDTH_KEY = "talktalk_right_panel_width_v1";
+const COMPLETED_BADGES_KEY = "talktalk_completed_badges_v1";
 const DRAFT_SESSION_PREFIX = "__draft__";
 
 function isDraftSession(sess?: SessionInfo | null): boolean {
@@ -232,7 +231,6 @@ export default function App() {
 
   const activeRightPanel = rightPanelsBySession[activeWorkspaceKey] || DEFAULT_RIGHT_PANEL_STATE;
   const rightPanelOpen = activeRightPanel.open;
-  const rightPanelMode = activeRightPanel.mode;
   const [linkContextMenu, setLinkContextMenu] = useState<{
     x: number;
     y: number;
@@ -243,6 +241,23 @@ export default function App() {
   const [inputText, setInputText] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageItem[]>>({});
+  const [completedBadges, setCompletedBadges] = useState<Record<string, "done" | "error">>(() => {
+    try {
+      const raw = localStorage.getItem(COMPLETED_BADGES_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const clean: Record<string, "done" | "error"> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v === "done" || v === "error") clean[k] = v;
+        }
+        return clean;
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return {};
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Dialog states (replacing native prompt / confirm)
@@ -253,7 +268,6 @@ export default function App() {
   const [handoffSelectMode, setHandoffSelectMode] = useState(false);
   const [selectedHandoffMsgIds, setSelectedHandoffMsgIds] = useState<string[]>([]);
   const [handoffTargetMessageIds, setHandoffTargetMessageIds] = useState<string[] | null>(null);
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   // Add project & Move session dialogs
   const [addProjectNodeId, setAddProjectNodeId] = useState<string | null>(null);
@@ -270,6 +284,8 @@ export default function App() {
   tokenRef.current = token;
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const mainViewRef = useRef(mainView);
+  mainViewRef.current = mainView;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const botsRef = useRef(bots);
@@ -377,6 +393,46 @@ export default function App() {
       .catch(() => {});
   }, [prefs.preventSleep, prefs.keepInTray, prefs.remoteControlEnabled]);
 
+  // Sync UI zoom (Electron native webContents zoom when available, CSS zoom fallback otherwise)
+  useEffect(() => {
+    const pct = Math.max(70, Math.min(160, Math.round(prefs.uiZoom || 100)));
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        setZoom?: (percent: number) => Promise<unknown>;
+      };
+    }).talktalkDesktop;
+    if (desktopApi?.setZoom) {
+      document.documentElement.style.zoom = "";
+      desktopApi.setZoom(pct).catch(() => {});
+    } else {
+      document.documentElement.style.zoom = pct === 100 ? "" : `${pct}%`;
+    }
+  }, [prefs.uiZoom]);
+
+  // Support Ctrl/Cmd + wheel (and trackpad pinch) zoom across desktop & web
+  useEffect(() => {
+    let lastWheelAt = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 90) return;
+      if (Math.abs(e.deltaY) < 2) return;
+      lastWheelAt = now;
+      const step = e.deltaY < 0 ? 10 : -10;
+      setPrefs((prev) => {
+        const current = Math.round(prev.uiZoom || 100);
+        const nextVal = Math.max(70, Math.min(160, current + step));
+        if (nextVal === current) return prev;
+        const next = { ...prev, uiZoom: nextVal };
+        savePreferences(next);
+        return next;
+      });
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, []);
+
   // Persist desktop sidebar collapsed state + Cmd/Ctrl+B shortcut
   useEffect(() => {
     localStorage.setItem(SIDEBAR_COLLAPSED_KEY, desktopSidebarCollapsed ? "1" : "0");
@@ -388,12 +444,44 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "b") {
         e.preventDefault();
         setDesktopSidebarCollapsed((v) => !v);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      } else if (e.key === ",") {
         e.preventDefault();
         setSettingsOpen((v) => !v);
+      } else {
+        const hasNativeZoom = Boolean(
+          (window as unknown as { talktalkDesktop?: { setZoom?: unknown } }).talktalkDesktop
+            ?.setZoom
+        );
+        if (hasNativeZoom) return;
+        const adjustZoom = (deltaOrReset: number | "reset") => {
+          setPrefs((prev) => {
+            const current = Math.round(prev.uiZoom || 100);
+            const nextVal =
+              deltaOrReset === "reset"
+                ? 100
+                : Math.max(70, Math.min(160, current + deltaOrReset));
+            if (nextVal === current) return prev;
+            const next = { ...prev, uiZoom: nextVal };
+            savePreferences(next);
+            return next;
+          });
+        };
+        if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          adjustZoom(10);
+        } else if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          adjustZoom(-10);
+        } else if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          adjustZoom("reset");
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -407,6 +495,21 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
   }, []);
+
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        onZoomChanged?: (handler: (percent: number) => void) => () => void;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.onZoomChanged) return;
+    const unsubscribe = desktopApi.onZoomChanged((percent) => {
+      const clamped = Math.max(70, Math.min(160, Math.round(Number(percent) || 100)));
+      updatePrefs({ uiZoom: clamped });
+      pushToast(`界面缩放：${clamped}%`, "info");
+    });
+    return unsubscribe;
+  }, [updatePrefs, pushToast]);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.connected) {
@@ -476,6 +579,14 @@ export default function App() {
     () =>
       sessions
         .filter((s) => s.kind === "workspace" && !s.archived)
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+    [sessions]
+  );
+
+  const archivedSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => Boolean(s.archived))
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
     [sessions]
   );
@@ -552,16 +663,6 @@ export default function App() {
       return owners.some((p) => activeIds.has(p.id));
     });
   }, [cloudSkills, plugins, activePlugins]);
-
-  const activePluginHeaderActions = useMemo<PluginHeaderAction[]>(() => {
-    const out: PluginHeaderAction[] = [];
-    for (const p of activePlugins) {
-      for (const act of p.ui?.headerActions || []) {
-        out.push(act);
-      }
-    }
-    return out;
-  }, [activePlugins]);
 
   const activePluginRightPanelTabs = useMemo<PluginRightPanelTab[]>(() => {
     const out: PluginRightPanelTab[] = [];
@@ -712,6 +813,40 @@ export default function App() {
     }
     return null;
   }, [activeMessages]);
+
+  const runningSessionIds = useMemo(() => {
+    const running = new Set<string>();
+    for (const [sid, list] of Object.entries(history)) {
+      if (Array.isArray(list) && list.some((m) => Boolean(m.streaming))) {
+        running.add(sid);
+      }
+    }
+    return running;
+  }, [history]);
+
+  const clearCompletedBadge = useCallback((sid?: string | null) => {
+    if (!sid) return;
+    setCompletedBadges((prev) => {
+      if (!prev[sid]) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMPLETED_BADGES_KEY, JSON.stringify(completedBadges));
+    } catch {
+      // ignore quota errors
+    }
+  }, [completedBadges]);
+
+  useEffect(() => {
+    if (mainView === "chat" && !draftSession && activeSessionId) {
+      clearCompletedBadge(activeSessionId);
+    }
+  }, [mainView, draftSession, activeSessionId, clearCompletedBadge]);
 
   const selectSession = useCallback(
     (sess: SessionInfo, syncTab = true) => {
@@ -1085,6 +1220,7 @@ export default function App() {
             return nextMap;
           });
           rightPanelRefs.current.delete(deletedId);
+          clearCompletedBadge(deletedId);
           setSessions((prev) => prev.filter((s) => s.id !== deletedId));
           setActiveSessionId((prev) => (prev === deletedId ? "" : prev));
           return;
@@ -1118,6 +1254,9 @@ export default function App() {
         if (msg.type === "message_new" && msg.message) {
           const m: ChatMessage = msg.message;
           const sid = m.sessionId || m.roomId || "";
+          if (sid && m.streaming) {
+            clearCompletedBadge(sid);
+          }
           setHistory((prev) => ({
             ...prev,
             [sid]: [...(prev[sid] || []), m],
@@ -1228,6 +1367,18 @@ export default function App() {
           const bot = botId ? botsRef.current.find((b) => b.id === botId) || null : null;
           const senderName = bot?.name || (sess?.kind === "workspace" ? sess.title || "工作台" : "TalkTalk");
           const isOtherSession = Boolean(sid && sid !== activeSessionIdRef.current);
+          const isViewingThisSession = Boolean(
+            sid &&
+              sid === activeSessionIdRef.current &&
+              mainViewRef.current === "chat" &&
+              !draftSessionRef.current
+          );
+          if (sid && !isViewingThisSession) {
+            setCompletedBadges((prev) => ({
+              ...prev,
+              [sid]: msg.error ? "error" : "done",
+            }));
+          }
           notifyDesktop({
             title: msg.error ? `${senderName} · 执行出错` : `${senderName} · 回复完成`,
             body: summarizeForNotify(msg.text),
@@ -1239,6 +1390,7 @@ export default function App() {
 
         if (msg.type === "session_reset" || msg.type === "room_reset") {
           const sid = msg.sessionId || msg.roomId || "";
+          clearCompletedBadge(sid);
           setHistory((prev) => ({ ...prev, [sid]: [] }));
         }
       });
@@ -1247,7 +1399,7 @@ export default function App() {
         setConnected(false);
       });
     },
-    [pushToast, selectSession, notifyDesktop, summarizeForNotify]
+    [pushToast, selectSession, notifyDesktop, summarizeForNotify, clearCompletedBadge]
   );
 
   // Clicking a Mac/Windows native notification jumps straight to that session or devices modal
@@ -1824,6 +1976,8 @@ export default function App() {
         onSelectDevice={handleSwitchDevice}
         activeSessionId={draftSession ? "" : activeSessionId}
         activeSession={activeSession}
+        runningSessionIds={runningSessionIds}
+        completedBadges={completedBadges}
         nodes={nodes}
         devices={devices}
         pendingPairings={pendingPairings}
@@ -1882,6 +2036,7 @@ export default function App() {
         onHandoffSession={(s) => setHandoffSourceSession(s)}
         onArchiveSession={(s, archived) => {
           if (connected) {
+            if (archived) clearCompletedBadge(s.id);
             sendWs({ type: "archive_session", sessionId: s.id, archived });
             if (archived && activeSessionId === s.id) {
               const fallback = sessions.find(
@@ -1952,9 +2107,9 @@ export default function App() {
           style={{ background: getAmbientHalo(haloBotId) }}
         />
 
-        {/* Top-Center Floating Muse Hero Avatar for Edith — GPU Spring Scale */}
+        {/* Top-Center Floating Muse Hero Avatar for Edith — Desktop Only (prevents covering title on mobile) */}
         {haloBotId === "edith" && (
-          <div className="pointer-events-none absolute top-2 left-1/2 z-30 -translate-x-1/2 md:top-2.5">
+          <div className="pointer-events-none absolute top-2 left-1/2 z-30 hidden -translate-x-1/2 md:top-2.5 md:block">
             <div
               style={{
                 transformOrigin: "top center",
@@ -1997,7 +2152,7 @@ export default function App() {
 
         {/* Glass Top Header */}
         <header
-          className="relative z-20 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3 backdrop-blur-md md:px-6"
+          className="relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 backdrop-blur-md md:gap-3 md:px-6 md:py-3"
           style={{ backgroundColor: "var(--glass-bg)" }}
         >
           <div className="flex min-w-0 items-center gap-3">
@@ -2028,12 +2183,14 @@ export default function App() {
               </button>
             )}
 
-            {haloBotId !== "edith" && (
-              <AvatarOrb
-                botId={haloBotId}
-                size="md"
-                breathing={Boolean(activeTaskId)}
-              />
+            {activeBot && (
+              <div className={activeBot.id === "edith" ? "md:hidden" : ""}>
+                <AvatarOrb
+                  botId={activeBot.id}
+                  size="md"
+                  breathing={Boolean(activeTaskId)}
+                />
+              </div>
             )}
 
             <div className="min-w-0">
@@ -2075,46 +2232,10 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* Plugin Slot 2: header.actions (hidden in compact Knowledge Work layout) */}
-            {prefs.layoutMode === "engineering" && activePluginHeaderActions.map((act) => {
-              const kind = act.actionType || act.action;
-              const isOpenThisPanel =
-                kind === "open_panel" &&
-                Boolean(act.panelId) &&
-                rightPanelOpen &&
-                rightPanelMode === act.panelId;
-              return (
-                <button
-                  key={act.id}
-                  type="button"
-                  title={act.title || act.label}
-                  onClick={() => {
-                    if (kind === "open_panel" && act.panelId) {
-                      if (rightPanelOpen && rightPanelMode === act.panelId) {
-                        updateActiveRightPanel({ open: false });
-                      } else {
-                        updateActiveRightPanel({ mode: act.panelId, open: true });
-                      }
-                    } else if (kind === "insert_prompt" && act.promptTemplate) {
-                      setInputText(act.promptTemplate);
-                    }
-                  }}
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
-                    isOpenThisPanel
-                      ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                  )}
-                >
-                  <Blocks size={13} strokeWidth={1.8} />
-                  <span className="hidden sm:inline">{act.label}</span>
-                </button>
-              );
-            })}
             <button
               type="button"
               onClick={() => {
-                if (rightPanelOpen && rightPanelMode === "browser") {
+                if (rightPanelOpen) {
                   updateActiveRightPanel({ open: false });
                 } else {
                   updateActiveRightPanel((prev) => ({
@@ -2123,57 +2244,26 @@ export default function App() {
                       !prev.browserUrl && prefs.browserDefaultHome.trim()
                         ? prefs.browserDefaultHome.trim()
                         : prev.browserUrl,
-                    mode: "browser",
+                    mode: !prev.docTarget && prev.mode === "doc" ? "browser" : prev.mode,
                     open: true,
                   }));
                 }
               }}
-              title="打开/收起右侧内置浏览器"
+              title={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
+              aria-label={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
-                rightPanelOpen && rightPanelMode === "browser"
-                  ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors",
+                rightPanelOpen
+                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               )}
             >
-              <Globe size={13.5} strokeWidth={1.75} />
-              <span className="hidden sm:inline">浏览器</span>
+              {rightPanelOpen ? (
+                <PanelRightClose size={17} strokeWidth={1.8} />
+              ) : (
+                <PanelRightOpen size={17} strokeWidth={1.8} />
+              )}
             </button>
-            <button
-              type="button"
-              onClick={() => setMainView("memory")}
-              title="打开记忆网络星图"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-            >
-              <Network size={13.5} strokeWidth={1.75} />
-              <span className="hidden sm:inline">记忆网络</span>
-            </button>
-            {activeSession && !isActiveDraft && activeSession.kind === "workspace" && (
-              <button
-                type="button"
-                onClick={() => {
-                  setHandoffTargetMessageIds(null);
-                  setHandoffSourceSession(activeSession);
-                }}
-                disabled={activeMessages.filter((m) => m.role === "user" || m.role === "assistant").length === 0}
-                title="压缩当前会话并发送给指定助理继续聊"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Forward size={13.5} strokeWidth={1.85} />
-                <span className="hidden sm:inline">发给助理</span>
-              </button>
-            )}
-            {activeSession && !isActiveDraft && (
-              <button
-                type="button"
-                onClick={() => setResetConfirmOpen(true)}
-                title="清空当前对话记录"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <RotateCcw size={13} strokeWidth={1.75} />
-                <span className="hidden sm:inline">清空</span>
-              </button>
-            )}
           </div>
         </header>
 
@@ -2624,6 +2714,19 @@ export default function App() {
           pushToast("已发送系统测试通知", "success");
         }}
         onToast={pushToast}
+        archivedSessions={archivedSessions}
+        activeSessionId={draftSession ? null : activeSessionId}
+        onSelectSession={(id) => {
+          setMainView("chat");
+          const s = sessions.find((x) => x.id === id);
+          if (s) selectSession(s, true);
+        }}
+        onRestoreSession={(s) => {
+          if (!connected) return;
+          sendWs({ type: "archive_session", sessionId: s.id, archived: false });
+          pushToast(`已恢复会话「${s.title || "未命名会话"}」`, "success");
+        }}
+        onDeleteSession={(s) => setDeleteTarget(s)}
       />
 
       {/* Session Handoff to Assistant Dialog */}
@@ -2762,37 +2865,6 @@ export default function App() {
           >
             <Trash2 size={13.5} strokeWidth={1.85} />
             <span>确认删除</span>
-          </button>
-        </div>
-      </Dialog>
-
-      {/* Reset Current Session Dialog */}
-      <Dialog
-        open={resetConfirmOpen}
-        onClose={() => setResetConfirmOpen(false)}
-        title="清空当前对话记录"
-        description={`将清空「${activeSession?.title || ""}」的历史消息并重置上下文，保留当前会话本身。`}
-        maxWidthClass="max-w-sm"
-      >
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setResetConfirmOpen(false)}
-            className="rounded-[12px] px-3.5 py-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (activeSession && connected) {
-                sendWs({ type: "reset_session", sessionId: activeSession.id });
-              }
-              setResetConfirmOpen(false);
-            }}
-            className="rounded-[12px] bg-[var(--bg-bubble-user)] px-4 py-2 text-[13px] font-medium text-[var(--text-bubble-user)] hover:opacity-90"
-          >
-            确认清空
           </button>
         </div>
       </Dialog>

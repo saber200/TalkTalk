@@ -31,6 +31,7 @@ export interface TalkTalkPreferences {
   contrast: ContrastMode;
   fontFamily: FontChoice;
   fontSize: number; // 13 | 14 | 15 | 16
+  uiZoom: number; // 70 - 160 (%)
   themePreset: ThemeColorPreset;
   customBg: string;
   customFg: string;
@@ -66,6 +67,7 @@ export const DEFAULT_PREFERENCES: TalkTalkPreferences = {
   contrast: "default",
   fontFamily: "system",
   fontSize: 14,
+  uiZoom: 100,
   themePreset: "default",
   customBg: "",
   customFg: "",

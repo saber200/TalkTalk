@@ -623,7 +623,7 @@ export function Composer({
   };
 
   return (
-    <div className="shrink-0 px-3 pt-1 pb-3 md:px-6 md:pb-5">
+    <div className="shrink-0 px-2.5 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5">
       <div className="relative mx-auto max-w-[780px]">
         {/* Queued Messages Strip (Workspace mode: interrupt & send immediately, or wait in order) */}
         {queuedMessages.length > 0 && (

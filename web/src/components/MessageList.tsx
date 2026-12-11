@@ -451,12 +451,14 @@ export const MessageList = memo(
     return (
       <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-10">
         <div className="flex max-w-[540px] flex-col items-center text-center animate-fade-up">
-          <AvatarOrb
-            botId={activeBot?.id || "workspace"}
-            size="xl"
-            breathing
-            className="mb-5"
-          />
+          {activeBot && (
+            <AvatarOrb
+              botId={activeBot.id}
+              size="xl"
+              breathing
+              className="mb-5"
+            />
+          )}
           <h2 className="text-[21px] font-semibold tracking-tight text-[var(--text-primary)]">
             {isAssistant
               ? `和 ${activeBot?.name || "助理"} 聊聊`
@@ -651,12 +653,14 @@ export const MessageList = memo(
                   )}
                 </div>
               )}
-              <AvatarOrb
-                botId={displayBotId}
-                size="sm"
-                breathing={Boolean(msg.streaming)}
-                className="mt-0.5"
-              />
+              {displayBotId !== "workspace" && (
+                <AvatarOrb
+                  botId={displayBotId}
+                  size="sm"
+                  breathing={Boolean(msg.streaming)}
+                  className="mt-0.5"
+                />
+              )}
 
               <div className="min-w-0 flex-1">
                 {/* Header meta */}
