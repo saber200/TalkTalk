@@ -161,10 +161,53 @@ export function Sidebar({
   const startXRef = useRef(0);
   const startWidthRef = useRef(desktopWidth);
 
-  // Mobile swipe-to-open / swipe-to-close gesture state (tracks finger in real time)
-  const [mobileDragX, setMobileDragX] = useState<number | null>(null);
+  // Apple-grade 120Hz zero-rerender swipe drawer (direct GPU DOM transform + velocity + rubber-band)
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  const isSwipingRef = useRef(false);
+
+  // Sync open/close state smoothly via GPU transform when not actively dragging
+  useEffect(() => {
+    if (typeof window === "undefined" || window.innerWidth >= 768) return;
+    if (isSwipingRef.current) return;
+    const drawer = drawerRef.current;
+    const backdrop = backdropRef.current;
+    if (drawer) {
+      drawer.style.transition =
+        "transform 340ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 340ms ease";
+      drawer.style.transform = open ? "translate3d(0px, 0, 0)" : "translate3d(-100%, 0, 0)";
+      drawer.style.boxShadow = open ? "12px 0 36px rgba(0,0,0,0.22)" : "none";
+    }
+    if (backdrop) {
+      backdrop.style.transition = "opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)";
+      backdrop.style.opacity = open ? "1" : "0";
+      backdrop.style.pointerEvents = open ? "auto" : "none";
+    }
+  }, [open]);
+
+  // Clear inline mobile transforms if resizing into desktop breakpoint
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth >= 768) {
+        const drawer = drawerRef.current;
+        const backdrop = backdropRef.current;
+        if (drawer) {
+          drawer.style.transform = "";
+          drawer.style.transition = "";
+          drawer.style.boxShadow = "";
+        }
+        if (backdrop) {
+          backdrop.style.opacity = "";
+          backdrop.style.transition = "";
+          backdrop.style.pointerEvents = "";
+        }
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     const DRAWER_W = 280;
@@ -173,8 +216,9 @@ export function Sidebar({
     let locked: "horizontal" | "vertical" | null = null;
     let startX = 0;
     let startY = 0;
-    let startTs = 0;
-    let lastX = 0;
+    let curOffset = -DRAWER_W;
+    let rafId = 0;
+    const samples: Array<{ x: number; t: number }> = [];
 
     const isInsideHorizontalScroller = (target: EventTarget | null): boolean => {
       let el = target instanceof HTMLElement ? target : null;
@@ -195,27 +239,46 @@ export function Sidebar({
       return false;
     };
 
+    const paintFrame = (offsetPx: number) => {
+      const drawer = drawerRef.current;
+      const backdrop = backdropRef.current;
+      const progress = Math.max(0, Math.min(1, (DRAWER_W + offsetPx) / DRAWER_W));
+      if (drawer) {
+        drawer.style.transition = "none";
+        drawer.style.transform = `translate3d(${offsetPx.toFixed(1)}px, 0, 0)`;
+        drawer.style.boxShadow =
+          progress > 0.02
+            ? `12px 0 36px rgba(0,0,0,${(0.22 * progress).toFixed(3)})`
+            : "none";
+      }
+      if (backdrop) {
+        backdrop.style.transition = "none";
+        backdrop.style.opacity = progress.toFixed(3);
+        backdrop.style.pointerEvents = progress > 0.02 ? "auto" : "none";
+      }
+    };
+
     const onTouchStart = (e: TouchEvent) => {
       if (window.innerWidth >= 768 || e.touches.length !== 1) return;
-      // Don't hijack swipes when a modal dialog is open
       if (document.querySelector('[role="dialog"]')) return;
       const touch = e.touches[0];
       const isOpen = openRef.current;
 
       if (!isOpen) {
-        // Avoid iOS system back-edge (<14px) and horizontal code/table scrollers
         if (touch.clientX < 14 || isInsideHorizontalScroller(e.target)) return;
         mode = "open";
+        curOffset = -DRAWER_W;
       } else {
         mode = "close";
+        curOffset = 0;
       }
 
       tracking = true;
       locked = null;
       startX = touch.clientX;
       startY = touch.clientY;
-      lastX = touch.clientX;
-      startTs = Date.now();
+      samples.length = 0;
+      samples.push({ x: touch.clientX, t: performance.now() });
     };
 
     const onTouchMove = (e: TouchEvent) => {
@@ -223,13 +286,19 @@ export function Sidebar({
       const touch = e.touches[0];
       const dx = touch.clientX - startX;
       const dy = touch.clientY - startY;
-      lastX = touch.clientX;
+      const now = performance.now();
+
+      samples.push({ x: touch.clientX, t: now });
+      while (samples.length > 2 && now - samples[0].t > 90) {
+        samples.shift();
+      }
 
       if (!locked) {
-        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-        if (Math.abs(dx) > Math.abs(dy) * 1.45) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.35) {
           if ((mode === "open" && dx > 0) || (mode === "close" && dx < 0)) {
             locked = "horizontal";
+            isSwipingRef.current = true;
           } else {
             tracking = false;
             return;
@@ -242,46 +311,82 @@ export function Sidebar({
       }
 
       if (locked === "horizontal") {
+        // Prevent vertical page bounce while actively dragging drawer horizontally
+        if (e.cancelable) e.preventDefault();
         if (mode === "open") {
-          const offset = Math.min(0, Math.max(-DRAWER_W, -DRAWER_W + dx));
-          setMobileDragX(offset);
+          const raw = -DRAWER_W + dx;
+          // Gentle Apple-like rubber-band resistance past 0
+          curOffset = raw <= 0 ? Math.max(-DRAWER_W, raw) : Math.min(14, raw * 0.14);
         } else {
-          const offset = Math.min(0, Math.max(-DRAWER_W, dx));
-          setMobileDragX(offset);
+          curOffset = Math.min(0, Math.max(-DRAWER_W, dx));
+        }
+        if (!rafId) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            paintFrame(curOffset);
+          });
         }
       }
     };
 
     const finishGesture = () => {
       if (!tracking) return;
-      const dx = lastX - startX;
-      const elapsed = Math.max(1, Date.now() - startTs);
-      const velocity = Math.abs(dx) / elapsed;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       const wasHorizontal = locked === "horizontal";
       const curMode = mode;
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const dt = first && last ? Math.max(1, last.t - first.t) : 1;
+      const vx = first && last ? (last.x - first.x) / dt : 0; // px/ms
 
       tracking = false;
       mode = null;
       locked = null;
-      setMobileDragX(null);
+      isSwipingRef.current = false;
 
       if (!wasHorizontal || !curMode) return;
+
+      let targetOpen = openRef.current;
       if (curMode === "open") {
-        if (dx > 84 || (dx > 36 && velocity > 0.32)) {
-          onOpen();
-        }
-      } else if (curMode === "close") {
-        if (dx < -72 || (dx < -32 && velocity > 0.32)) {
-          onClose();
-        }
+        const openedPx = DRAWER_W + curOffset;
+        targetOpen = openedPx > DRAWER_W * 0.34 || vx > 0.28;
+      } else {
+        const closedPx = -curOffset;
+        targetOpen = !(closedPx > DRAWER_W * 0.28 || vx < -0.28);
+      }
+
+      // Compute velocity-responsive iOS spring settle duration (220ms - 360ms)
+      const speedBoost = Math.min(1, Math.abs(vx) / 1.4);
+      const durationMs = Math.round(350 - speedBoost * 120);
+      const drawer = drawerRef.current;
+      const backdrop = backdropRef.current;
+
+      if (drawer) {
+        drawer.style.transition = `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow ${durationMs}ms ease`;
+        drawer.style.transform = targetOpen ? "translate3d(0px, 0, 0)" : "translate3d(-100%, 0, 0)";
+        drawer.style.boxShadow = targetOpen ? "12px 0 36px rgba(0,0,0,0.22)" : "none";
+      }
+      if (backdrop) {
+        backdrop.style.transition = `opacity ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        backdrop.style.opacity = targetOpen ? "1" : "0";
+        backdrop.style.pointerEvents = targetOpen ? "auto" : "none";
+      }
+
+      if (targetOpen !== openRef.current) {
+        if (targetOpen) onOpen();
+        else onClose();
       }
     };
 
     window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
     window.addEventListener("touchend", finishGesture, { passive: true });
     window.addEventListener("touchcancel", finishGesture, { passive: true });
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("touchend", finishGesture);
@@ -505,33 +610,29 @@ export function Sidebar({
 
   const defaultNewNodeId = currentDevice?.nodeId || null;
 
-  const mobileProgress =
-    mobileDragX !== null ? Math.max(0, Math.min(1, (280 + mobileDragX) / 280)) : open ? 1 : 0;
-
   return (
     <>
-      {(open || mobileDragX !== null) && (
-        <div
-          style={{
-            opacity: mobileProgress,
-            transition: mobileDragX === null ? "opacity 220ms ease" : "none",
-          }}
-          className="fixed inset-0 z-30 bg-black/28 backdrop-blur-[2px] md:hidden"
-          onClick={onClose}
-        />
-      )}
+      <div
+        ref={backdropRef}
+        style={{
+          opacity: open ? 1 : 0,
+          pointerEvents: open ? "auto" : "none",
+          willChange: "opacity",
+        }}
+        className="fixed inset-0 z-30 bg-black/32 md:hidden"
+        onClick={onClose}
+      />
 
       <aside
+        ref={drawerRef}
         style={{
           ["--sidebar-w" as string]: `${desktopCollapsed ? 0 : desktopWidth}px`,
-          ...(mobileDragX !== null
-            ? { transform: `translate3d(${mobileDragX}px, 0, 0)` }
-            : {}),
+          willChange: "transform",
         }}
         className={cn(
           "fixed inset-y-0 left-0 z-40 flex w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:relative md:w-[var(--sidebar-w)] md:translate-x-0",
-          !resizing && mobileDragX === null && "transition-all duration-250 ease-out",
-          mobileDragX === null && (open ? "translate-x-0" : "-translate-x-full"),
+          !resizing && "md:transition-all md:duration-250 md:ease-out",
+          open ? "translate-x-0" : "-translate-x-full",
           desktopCollapsed && "md:overflow-hidden md:border-r-0 md:opacity-0"
         )}
       >
