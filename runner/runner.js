@@ -1218,7 +1218,6 @@ async function addNativeAgyAccountSlot(label = "") {
         dup.quotas = probed.quotas;
         dup.signedIn = true;
         dup.updatedAt = Date.now();
-        store.activeSlotId = dup.id;
         saveAgySlotsStore(store);
         await syncAccountsToRelay({ forceRefresh: false });
         resolve({
@@ -1240,7 +1239,7 @@ async function addNativeAgyAccountSlot(label = "") {
         quotas: probed.quotas,
         updatedAt: Date.now(),
       });
-      store.activeSlotId = slotId;
+      // Do NOT auto-switch activeSlotId on add to avoid unnecessary account hopping
       saveAgySlotsStore(store);
       await syncAccountsToRelay({ forceRefresh: false });
       resolve({ ok: true, email: probed.email, slotId });
@@ -2505,7 +2504,11 @@ function runSilentAntigravityUpdate() {
           requestId: msg.requestId || null,
           action: "add",
           ok: res.ok,
-          message: res.ok ? `${NODE_NAME} 已添加并切换到官方账号 (${res.email || "新槽位"})` : res.error,
+          message: res.ok
+            ? res.duplicate
+              ? `${NODE_NAME} 账号 (${res.email || "该账号"}) 已在槽位中，当前使用账号保持不变`
+              : `${NODE_NAME} 已添加备用账号 (${res.email || "新槽位"})，当前使用账号保持不变`
+            : res.error,
         });
       });
       return;
