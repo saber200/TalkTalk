@@ -318,7 +318,7 @@ function buildPrompt({
 
   if (!hasExistingConversation) {
     const browserCtlPath = path.resolve(__dirname, "..", "desktop", "browser-ctl.mjs");
-    const browserHint = `\n[内置侧栏浏览器控制] 当老板让你打开/查看/操作 TalkTalk 右侧内置浏览器时，可直接执行：node "${browserCtlPath}" <open <url> | frames | snapshot [--frame <n>] | click <ref|text> [--frame <n>] | type <ref> <text> [--submit] | scroll [down|up|left|right|top|bottom] [px] [--frame <n>] | eval <js> [--frame <n>] | resize <width> | screenshot>（支持自动穿透跨域 iframe 与内部表格容器四向滚动；操作提交/外发/支付前必须先请老板确认，遇验证码/登录停下请老板手动完成）。`;
+    const browserHint = `\n[内置侧栏浏览器控制] 当老板让你打开/查看/操作 TalkTalk 右侧内置浏览器时，可直接执行：node "${browserCtlPath}" <open <url> | newtab <url> | tabs | switchtab <id|index> | closetab [id|index] | control-status | frames | snapshot [--frame <n>] | click <ref|text> [--frame <n>] | type <ref> <text> [--submit] | scroll [down|up|left|right|top|bottom] [px] [--frame <n>] | eval <js> [--frame <n>] | resize <width> | screenshot>（支持多标签不覆盖旧页、跨域 iframe 全帧穿透与四向内部滚动；若返回 controlOwner:"user" 说明老板已手动接管浏览器，必须立即停止操作等待老板点「交回给智能体」唤醒后再继续；操作提交/外发/支付前必须先请老板确认，遇验证码/登录停下请老板手动完成）。`;
     if (!isWorkspace && bot) {
       if (bot.systemPrompt) parts.push(`[角色设定]\n${bot.systemPrompt}`);
       const skillBlock = readBotSkill(bot);

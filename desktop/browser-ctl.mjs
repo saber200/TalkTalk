@@ -32,8 +32,13 @@ for (let i = 1; i < rawArgs.length; i++) {
 }
 
 if (!action || action === "-h" || action === "--help") {
-  console.log(`TalkTalk Side Browser CLI (支持穿透跨域 iframe 与内部容器四向滚动):
-  open <url>                              打开指定网址到右侧内置浏览器
+  console.log(`TalkTalk Side Browser CLI (多标签 + 跨域 iframe 穿透 + 人机控制权交接):
+  open <url>                              智能打开网址（不覆盖已有不同页面）
+  newtab <url>                            强制新建标签页打开指定网址
+  tabs                                    列出所有已打开的浏览器标签页
+  switchtab <id|index>                    切换到指定标签页（按 id 或 0 开始序号）
+  closetab [id|index]                     关闭指定标签页（默认关闭当前页）
+  control-status                          查询当前浏览器控制权归属（agent / user）
   frames                                  列出当前页主帧与所有子 iframe
   snapshot [--frame <n>]                  穿透全部 iframe 读取正文与带 ref 的可交互元素
   click <ref|text> [--frame <n>]          点击 ref（如 e5 或 f1_e8）或包含文字的元素
@@ -50,8 +55,10 @@ if (frameIndex !== undefined && Number.isInteger(frameIndex)) {
   params.frameIndex = frameIndex;
 }
 
-if (action === "open") {
+if (action === "open" || action === "newtab") {
   params.url = rest[0] || "";
+} else if (action === "switchtab" || action === "closetab") {
+  params.target = rest[0] || "";
 } else if (action === "click") {
   const target = rest.join(" ").trim();
   if (/^(f\d+_)?e\d+$/i.test(target)) params.ref = target;

@@ -2341,6 +2341,18 @@ export default function App() {
             setInputText(promptText);
             pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
           }}
+          onReturnBrowserControl={({ url, title, tabCount }) => {
+            pushToast("已将浏览器控制权交回给智能体", "success");
+            if (activeSession && connected) {
+              const pageDesc = title && url ? `「${title}」(${url})` : url || "当前页面";
+              dispatchChatMessage(
+                activeSession,
+                `[浏览器控制权已交回] 我已在右侧浏览器完成操作，现将浏览器控制权交回给你（当前标签页：${pageDesc}，共 ${tabCount} 个标签页），请继续刚才的任务。`,
+                [],
+                false
+              );
+            }
+          }}
         />
       )}
 

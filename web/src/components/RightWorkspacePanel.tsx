@@ -22,7 +22,10 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  Hand,
   Loader2,
+  Play,
+  Plus,
   RefreshCw,
   Sparkles,
   X,
@@ -69,6 +72,26 @@ interface LoadedDoc {
   cachedAt?: number;
 }
 
+export interface BrowserTabItem {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export type BrowserControlState = "idle" | "agent" | "user_takeover";
+
+function shortTabTitle(url: string, title?: string): string {
+  const cleanTitle = String(title || "").trim();
+  if (cleanTitle && cleanTitle !== "about:blank") return cleanTitle;
+  if (!url) return "新标签页";
+  try {
+    const u = new URL(url);
+    return u.hostname.replace(/^www\./, "") || url;
+  } catch {
+    return url.slice(0, 24);
+  }
+}
+
 interface RightWorkspacePanelProps {
   open: boolean;
   mode: RightPanelMode;
@@ -87,6 +110,7 @@ interface RightWorkspacePanelProps {
   onOpenFileNative: (filePath: string, nodeId?: string) => void;
   onQuoteToInput: (text: string) => void;
   onSendPageToAssistant: (promptText: string) => void;
+  onReturnBrowserControl?: (info: { url: string; title: string; tabCount: number }) => void;
 }
 
 function normalizeBrowserUrl(input: string): string {
@@ -127,6 +151,7 @@ export const RightWorkspacePanel = forwardRef<
     onOpenFileNative,
     onQuoteToInput,
     onSendPageToAssistant,
+    onReturnBrowserControl,
   },
   ref
 ) {
@@ -141,25 +166,127 @@ export const RightWorkspacePanel = forwardRef<
   const [rawMode, setRawMode] = useState(false);
   const [copiedDoc, setCopiedDoc] = useState(false);
 
-  // Browser states
-  const [addressInput, setAddressInput] = useState(browserUrl);
+  // Multi-tab Browser states & Human/Agent Control Handoff state
+  const [tabs, setTabs] = useState<BrowserTabItem[]>(() => [
+    {
+      id: "tab-1",
+      url: browserUrl || "",
+      title: shortTabTitle(browserUrl || ""),
+    },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>("tab-1");
+  const tabsRef = useRef<BrowserTabItem[]>(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+
+  const [controlState, setControlState] = useState<BrowserControlState>("idle");
+  const controlStateRef = useRef<BrowserControlState>(controlState);
+  controlStateRef.current = controlState;
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0] || null;
+  const activeTabUrl = activeTab?.url || "";
+
+  const [addressInput, setAddressInput] = useState(activeTabUrl);
   const [webviewLoading, setWebviewLoading] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [capturingPage, setCapturingPage] = useState(false);
-  const webviewRef = useRef<ElectronWebviewEl | null>(null);
+  const webviewMapRef = useRef<Map<string, ElectronWebviewEl>>(new Map());
+  const lastSyncedExternalUrlRef = useRef<string>(browserUrl || "");
+
+  const getActiveWebview = (): ElectronWebviewEl | null => {
+    const id = activeTabIdRef.current;
+    return webviewMapRef.current.get(id) || null;
+  };
+
+  const openUrlInTab = (targetUrl: string, { forceNewTab = false } = {}): BrowserTabItem => {
+    const cleanUrl = normalizeBrowserUrl(targetUrl);
+    const curTabs = tabsRef.current;
+    const curActive = curTabs.find((t) => t.id === activeTabIdRef.current) || curTabs[0];
+
+    // Reuse existing tab if exact URL is already open and not forcing a duplicate
+    if (!forceNewTab) {
+      const existing = curTabs.find((t) => t.url === cleanUrl);
+      if (existing) {
+        setActiveTabId(existing.id);
+        activeTabIdRef.current = existing.id;
+        setAddressInput(cleanUrl);
+        return existing;
+      }
+      // If active tab is blank, load into it directly
+      if (curActive && !curActive.url) {
+        const updated: BrowserTabItem = {
+          ...curActive,
+          url: cleanUrl,
+          title: shortTabTitle(cleanUrl),
+        };
+        const nextTabs = curTabs.map((t) => (t.id === curActive.id ? updated : t));
+        setTabs(nextTabs);
+        tabsRef.current = nextTabs;
+        setAddressInput(cleanUrl);
+        return updated;
+      }
+    }
+
+    // Open in a new tab so existing tabs stay intact!
+    const newTab: BrowserTabItem = {
+      id: `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      url: cleanUrl,
+      title: shortTabTitle(cleanUrl),
+    };
+    const nextTabs = [...curTabs, newTab];
+    setTabs(nextTabs);
+    tabsRef.current = nextTabs;
+    setActiveTabId(newTab.id);
+    activeTabIdRef.current = newTab.id;
+    setAddressInput(cleanUrl);
+    return newTab;
+  };
+
+  const handleCreateBlankTab = () => {
+    const newTab: BrowserTabItem = {
+      id: `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      url: "",
+      title: "新标签页",
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+    setAddressInput("");
+  };
+
+  const handleCloseTab = (tabId: string) => {
+    const curTabs = tabsRef.current;
+    if (curTabs.length <= 1) {
+      // Reset the last remaining tab to blank instead of removing all tabs
+      const blank: BrowserTabItem = { id: curTabs[0].id, url: "", title: "新标签页" };
+      setTabs([blank]);
+      setAddressInput("");
+      onNavigateBrowser("");
+      return;
+    }
+    const idx = curTabs.findIndex((t) => t.id === tabId);
+    const nextTabs = curTabs.filter((t) => t.id !== tabId);
+    webviewMapRef.current.delete(tabId);
+    setTabs(nextTabs);
+    if (activeTabIdRef.current === tabId) {
+      const fallback = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
+      setActiveTabId(fallback.id);
+      setAddressInput(fallback.url);
+    }
+  };
 
   const waitForWebviewReady = async (timeoutMs = 8000): Promise<ElectronWebviewEl | null> => {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-      const wv = webviewRef.current;
+      const wv = getActiveWebview();
       if (wv && typeof wv.executeJavaScript === "function") {
         return wv;
       }
       await new Promise((r) => setTimeout(r, 120));
     }
-    return webviewRef.current;
+    return getActiveWebview();
   };
 
   useImperativeHandle(
@@ -169,11 +296,81 @@ export const RightWorkspacePanel = forwardRef<
         if (!isElectronEnv) {
           return { ok: false, error: "当前为普通网页版，仅 TalkTalk 桌面端支持内置浏览器控制" };
         }
-        if (action === "open") {
+        if (action === "control-status") {
+          return {
+            ok: true,
+            controlOwner: controlStateRef.current === "user_takeover" ? "user" : "agent",
+            controlState: controlStateRef.current,
+            activeTabId: activeTabIdRef.current,
+            tabCount: tabsRef.current.length,
+          };
+        }
+
+        // Hard guard: if user has taken over control, block all agent browser commands immediately
+        if (controlStateRef.current === "user_takeover") {
+          return {
+            ok: false,
+            controlOwner: "user",
+            error: "老板已接管浏览器控制权，智能体操作已暂停，请等待老板点击「交回给智能体」后再继续。",
+          };
+        }
+
+        // Mark browser as actively controlled by agent so user sees the Takeover/Stop button
+        if (controlStateRef.current !== "agent") {
+          controlStateRef.current = "agent";
+          setControlState("agent");
+        }
+
+        if (action === "tabs") {
+          return {
+            ok: true,
+            activeTabId: activeTabIdRef.current,
+            tabs: tabsRef.current.map((t, index) => ({
+              index,
+              id: t.id,
+              title: t.title,
+              url: t.url,
+              active: t.id === activeTabIdRef.current,
+            })),
+          };
+        }
+
+        if (action === "switchtab") {
+          const target = String(params.target ?? params.id ?? params.index ?? "").trim();
+          const curTabs = tabsRef.current;
+          let found = curTabs.find((t) => t.id === target);
+          if (!found && /^\d+$/.test(target)) {
+            found = curTabs[Number(target)];
+          }
+          if (!found) {
+            return { ok: false, error: `未找到标签页: ${target}` };
+          }
+          setActiveTabId(found.id);
+          activeTabIdRef.current = found.id;
+          setAddressInput(found.url);
+          return { ok: true, activeTabId: found.id, url: found.url, title: found.title };
+        }
+
+        if (action === "closetab") {
+          const target = String(params.target ?? params.id ?? params.index ?? "").trim();
+          const curTabs = tabsRef.current;
+          let found = target ? curTabs.find((t) => t.id === target) : curTabs.find((t) => t.id === activeTabIdRef.current);
+          if (!found && /^\d+$/.test(target)) {
+            found = curTabs[Number(target)];
+          }
+          if (!found) return { ok: false, error: `未找到要关闭的标签页: ${target}` };
+          handleCloseTab(found.id);
+          return { ok: true, closedTabId: found.id, remaining: Math.max(1, curTabs.length - 1) };
+        }
+
+        if (action === "open" || action === "newtab") {
           const targetUrl = normalizeBrowserUrl(String(params.url || ""));
           if (!targetUrl) return { ok: false, error: "缺少有效网址 url" };
+          const tab = openUrlInTab(targetUrl, {
+            forceNewTab: action === "newtab" || Boolean(params.newTab),
+          });
+          lastSyncedExternalUrlRef.current = targetUrl;
           onNavigateBrowser(targetUrl);
-          setAddressInput(targetUrl);
           // Wait briefly for webview mount + initial page load
           const wv = await waitForWebviewReady(8000);
           if (!wv) return { ok: false, error: "右侧浏览器视图未就绪" };
@@ -186,7 +383,14 @@ export const RightWorkspacePanel = forwardRef<
             const timer = setTimeout(done, 4500);
             wv.addEventListener("did-stop-loading", done);
           });
-          return { ok: true, url: wv.getURL?.() || targetUrl, title: wv.getTitle?.() || "" };
+          const loadedTitle = wv.getTitle?.() || tab.title;
+          const loadedUrl = wv.getURL?.() || targetUrl;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tab.id ? { ...t, url: loadedUrl, title: shortTabTitle(loadedUrl, loadedTitle) } : t
+            )
+          );
+          return { ok: true, tabId: tab.id, url: loadedUrl, title: loadedTitle, tabCount: tabsRef.current.length };
         }
 
         if (action === "resize") {
@@ -415,18 +619,18 @@ export const RightWorkspacePanel = forwardRef<
   );
 
   const handleSendCurrentPageToAssistant = async () => {
-    const currentUrl = browserUrl || normalizeBrowserUrl(addressInput);
+    const currentUrl = activeTabUrl || normalizeBrowserUrl(addressInput);
     if (!currentUrl) return;
     setCapturingPage(true);
     try {
-      const wv = webviewRef.current;
+      const wv = getActiveWebview();
       if (isElectronEnv && wv?.executeJavaScript) {
         const snap = await wv.executeJavaScript<{
           ok?: boolean;
           title?: string;
           url?: string;
           text?: string;
-        }>(SNAPSHOT_SCRIPT);
+        }>(SNAPSHOT_SCRIPT.replace(/__TT_FRAME_IDX__/g, "0"));
         if (snap?.ok) {
           const excerpt = (snap.text || "").slice(0, 2200);
           onSendPageToAssistant(
@@ -443,9 +647,25 @@ export const RightWorkspacePanel = forwardRef<
     }
   };
 
+  // Sync externally triggered browserUrl (e.g. clicking a link in chat) into tabs without clobbering existing tabs
   useEffect(() => {
-    setAddressInput(browserUrl);
+    if (!browserUrl || browserUrl === lastSyncedExternalUrlRef.current) return;
+    lastSyncedExternalUrlRef.current = browserUrl;
+    openUrlInTab(browserUrl, { forceNewTab: false });
   }, [browserUrl]);
+
+  // Keep address bar synced when switching tabs
+  useEffect(() => {
+    setAddressInput(activeTabUrl);
+    const wv = getActiveWebview();
+    try {
+      setCanGoBack(Boolean(wv?.canGoBack?.()));
+      setCanGoForward(Boolean(wv?.canGoForward?.()));
+    } catch {
+      setCanGoBack(false);
+      setCanGoForward(false);
+    }
+  }, [activeTabId, activeTabUrl]);
 
   // Resize handle drag
   useEffect(() => {
@@ -513,19 +733,11 @@ export const RightWorkspacePanel = forwardRef<
     fetchDoc(false);
   }, [docTarget?.nodeId, docTarget?.filePath]);
 
-  // Attach Electron <webview> navigation listeners
+  // Attach Electron <webview> navigation & title listeners to currently active tab
   useEffect(() => {
-    if (!open || mode !== "browser" || !isElectronEnv) return;
-    const wv = webviewRef.current as
-      | (HTMLElement & {
-          canGoBack?: () => boolean;
-          canGoForward?: () => boolean;
-          getURL?: () => string;
-          goBack?: () => void;
-          goForward?: () => void;
-          reload?: () => void;
-        })
-      | null;
+    if (!open || mode !== "browser" || !isElectronEnv || !activeTabUrl) return;
+    const currentId = activeTabId;
+    const wv = webviewMapRef.current.get(currentId);
     if (!wv) return;
 
     const syncNav = () => {
@@ -533,7 +745,21 @@ export const RightWorkspacePanel = forwardRef<
         setCanGoBack(Boolean(wv.canGoBack?.()));
         setCanGoForward(Boolean(wv.canGoForward?.()));
         const u = wv.getURL?.();
+        const t = wv.getTitle?.();
         if (u) setAddressInput(u);
+        if (u || t) {
+          setTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === currentId
+                ? {
+                    ...tab,
+                    url: u || tab.url,
+                    title: shortTabTitle(u || tab.url, t || tab.title),
+                  }
+                : tab
+            )
+          );
+        }
       } catch {}
     };
     const onStart = () => setWebviewLoading(true);
@@ -541,18 +767,27 @@ export const RightWorkspacePanel = forwardRef<
       setWebviewLoading(false);
       syncNav();
     };
+    const onTitleUpdated = (e: Event & { title?: string }) => {
+      const nextTitle = String(e.title || "").trim();
+      if (!nextTitle) return;
+      setTabs((prev) =>
+        prev.map((tab) => (tab.id === currentId ? { ...tab, title: nextTitle } : tab))
+      );
+    };
 
     wv.addEventListener("did-start-loading", onStart);
     wv.addEventListener("did-stop-loading", onStop);
     wv.addEventListener("did-navigate", syncNav);
     wv.addEventListener("did-navigate-in-page", syncNav);
+    wv.addEventListener("page-title-updated", onTitleUpdated as EventListener);
     return () => {
       wv.removeEventListener("did-start-loading", onStart);
       wv.removeEventListener("did-stop-loading", onStop);
       wv.removeEventListener("did-navigate", syncNav);
       wv.removeEventListener("did-navigate-in-page", syncNav);
+      wv.removeEventListener("page-title-updated", onTitleUpdated as EventListener);
     };
-  }, [open, mode, browserUrl]);
+  }, [open, mode, activeTabId, activeTabUrl]);
 
   if (!open) return null;
 
@@ -585,18 +820,28 @@ export const RightWorkspacePanel = forwardRef<
     const next = normalizeBrowserUrl(addressInput);
     if (!next) return;
     setAddressInput(next);
+    lastSyncedExternalUrlRef.current = next;
     onNavigateBrowser(next);
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTabId ? { ...t, url: next, title: shortTabTitle(next) } : t
+      )
+    );
+    const wv = getActiveWebview();
+    if (isElectronEnv && wv?.loadURL) {
+      wv.loadURL(next).catch(() => {});
+    }
   };
 
   const handleWebviewBack = () => {
-    const wv = webviewRef.current as (HTMLElement & { goBack?: () => void }) | null;
+    const wv = getActiveWebview();
     try {
       wv?.goBack?.();
     } catch {}
   };
 
   const handleWebviewForward = () => {
-    const wv = webviewRef.current as (HTMLElement & { goForward?: () => void }) | null;
+    const wv = getActiveWebview();
     try {
       wv?.goForward?.();
     } catch {}
@@ -604,13 +849,28 @@ export const RightWorkspacePanel = forwardRef<
 
   const handleBrowserReload = () => {
     if (isElectronEnv) {
-      const wv = webviewRef.current as (HTMLElement & { reload?: () => void }) | null;
+      const wv = getActiveWebview();
       try {
         wv?.reload?.();
       } catch {}
     } else {
       setIframeKey((k) => k + 1);
     }
+  };
+
+  const handleUserTakeover = () => {
+    controlStateRef.current = "user_takeover";
+    setControlState("user_takeover");
+  };
+
+  const handleReturnToAgent = () => {
+    controlStateRef.current = "agent";
+    setControlState("agent");
+    onReturnBrowserControl?.({
+      url: activeTabUrl,
+      title: activeTab?.title || shortTabTitle(activeTabUrl),
+      tabCount: tabs.length,
+    });
   };
 
   return (
@@ -835,8 +1095,100 @@ export const RightWorkspacePanel = forwardRef<
           )}
         </div>
       ) : mode === "browser" ? (
-        /* Mode 2: Embedded Side Browser */
+        /* Mode 2: Multi-Tab Embedded Side Browser + Human/Agent Control Handoff */
         <div className="flex min-h-0 flex-1 flex-col">
+          {/* Human / Agent Control Handoff Banner */}
+          {controlState !== "idle" && (
+            <div
+              className={cn(
+                "flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[12px] transition-colors",
+                controlState === "agent"
+                  ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-200"
+                  : "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:text-amber-200"
+              )}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className={cn(
+                    "h-2 w-2 shrink-0 rounded-full",
+                    controlState === "agent"
+                      ? "animate-pulse bg-violet-500"
+                      : "bg-amber-500"
+                  )}
+                />
+                <span className="truncate font-medium">
+                  {controlState === "agent"
+                    ? "智能体正在操控浏览器"
+                    : "你已接管浏览器 · 智能体已暂停操作"}
+                </span>
+              </div>
+
+              {controlState === "agent" ? (
+                <button
+                  type="button"
+                  onClick={handleUserTakeover}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-red-600 px-2.5 text-[11.5px] font-medium text-white shadow-2xs transition-opacity hover:opacity-90"
+                >
+                  <Hand size={11.5} strokeWidth={2.1} />
+                  <span>接管 / 停止操控</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleReturnToAgent}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-emerald-600 px-2.5 text-[11.5px] font-medium text-white shadow-2xs transition-opacity hover:opacity-90"
+                >
+                  <Play size={11} strokeWidth={2.2} />
+                  <span>交回给智能体</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Browser Multi-Tab Strip */}
+          <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/70 px-2 py-1.5">
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+              {tabs.map((tab) => {
+                const isAct = tab.id === activeTabId;
+                return (
+                  <div
+                    key={tab.id}
+                    onClick={() => setActiveTabId(tab.id)}
+                    title={tab.url || "新标签页"}
+                    className={cn(
+                      "group flex h-7 max-w-[168px] min-w-[78px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] border px-2 text-[11.5px] transition-all",
+                      isAct
+                        ? "border-[var(--border-strong)] bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-2xs"
+                        : "border-transparent bg-transparent text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)]/80 hover:text-[var(--text-secondary)]"
+                    )}
+                  >
+                    <Globe size={11} strokeWidth={1.8} className="shrink-0 opacity-65" />
+                    <span className="min-w-0 flex-1 truncate">{tab.title || "新标签页"}</span>
+                    <button
+                      type="button"
+                      title="关闭标签页"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseTab(tab.id);
+                      }}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-opacity hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
+                    >
+                      <X size={10.5} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={handleCreateBlankTab}
+              title="新建标签页"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Plus size={14} strokeWidth={2} />
+            </button>
+          </div>
+
           {/* Browser Navigation & Address Bar */}
           <form
             onSubmit={handleAddressSubmit}
@@ -867,7 +1219,7 @@ export const RightWorkspacePanel = forwardRef<
             <button
               type="button"
               onClick={handleBrowserReload}
-              disabled={!browserUrl}
+              disabled={!activeTabUrl}
               title="刷新页面"
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-30"
             >
@@ -885,7 +1237,7 @@ export const RightWorkspacePanel = forwardRef<
             <button
               type="button"
               onClick={handleSendCurrentPageToAssistant}
-              disabled={capturingPage || (!browserUrl && !addressInput.trim())}
+              disabled={capturingPage || (!activeTabUrl && !addressInput.trim())}
               title="将当前网页标题、链接与正文摘录填给助理看"
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-[var(--bg-bubble-user)] px-2.5 text-[11.5px] font-medium text-[var(--text-bubble-user)] transition-opacity hover:opacity-90 disabled:opacity-35"
             >
@@ -900,10 +1252,10 @@ export const RightWorkspacePanel = forwardRef<
             <button
               type="button"
               onClick={() => {
-                const u = browserUrl || normalizeBrowserUrl(addressInput);
+                const u = activeTabUrl || normalizeBrowserUrl(addressInput);
                 if (u) onOpenExternalUrl(u);
               }}
-              disabled={!browserUrl && !addressInput.trim()}
+              disabled={!activeTabUrl && !addressInput.trim()}
               title="在系统默认浏览器中打开"
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-35"
             >
@@ -911,50 +1263,61 @@ export const RightWorkspacePanel = forwardRef<
             </button>
           </form>
 
-          {/* Browser Viewport */}
+          {/* Multi-Tab Persistent Browser Viewport */}
           <div className="relative min-h-0 flex-1 bg-white dark:bg-[#0f1014]">
-            {!browserUrl ? (
+            {!activeTabUrl && (
               <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-6 text-center text-[var(--text-muted)]">
                 <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--border-subtle)]">
                   <Globe size={20} strokeWidth={1.6} />
                 </div>
                 <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  内置侧栏浏览器（持久化登录态）
+                  多标签内置侧栏浏览器（持久化登录态）
                 </p>
-                <p className="max-w-[270px] text-[12px] leading-relaxed">
-                  登录一次永久记住，不再重复登录；点击上方「发给助理」或直接口头让助理帮你浏览、读页与操作。
+                <p className="max-w-[280px] text-[12px] leading-relaxed">
+                  支持多标签并行查看、登录一次永久记住；智能体操作时可随时点上方「接管 / 停止操控」，操作完点「交回」自动续接。
                 </p>
-              </div>
-            ) : isElectronEnv ? (
-              // Electron native <webview> with persistent login partition
-              <webview
-                ref={webviewRef}
-                src={browserUrl}
-                partition="persist:talktalk-browser"
-                allowpopups={true}
-                className="h-full w-full"
-              />
-            ) : (
-              <div className="flex h-full flex-col">
-                <iframe
-                  key={`${browserUrl}-${iframeKey}`}
-                  src={browserUrl}
-                  title="内置浏览器"
-                  className="h-full w-full flex-1 border-0 bg-white"
-                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                />
-                <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
-                  <span>网页版若遇网站拒绝嵌入，可点右侧在系统浏览器打开</span>
-                  <button
-                    type="button"
-                    onClick={() => onOpenExternalUrl(browserUrl)}
-                    className="font-medium text-[var(--text-primary)] underline underline-offset-2"
-                  >
-                    新标签打开
-                  </button>
-                </div>
               </div>
             )}
+
+            {isElectronEnv
+              ? tabs.map((tab) => {
+                  if (!tab.url) return null;
+                  const isAct = tab.id === activeTabId;
+                  return (
+                    <webview
+                      key={tab.id}
+                      ref={(el: ElectronWebviewEl | null) => {
+                        if (el) webviewMapRef.current.set(tab.id, el);
+                        else webviewMapRef.current.delete(tab.id);
+                      }}
+                      src={tab.url}
+                      partition="persist:talktalk-browser"
+                      allowpopups={true}
+                      className={cn("h-full w-full", !isAct && "hidden")}
+                    />
+                  );
+                })
+              : activeTabUrl && (
+                  <div className="flex h-full flex-col">
+                    <iframe
+                      key={`${activeTabId}-${activeTabUrl}-${iframeKey}`}
+                      src={activeTabUrl}
+                      title={activeTab?.title || "内置浏览器"}
+                      className="h-full w-full flex-1 border-0 bg-white"
+                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                    />
+                    <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span>网页版若遇网站拒绝嵌入，可点右侧在系统浏览器打开</span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenExternalUrl(activeTabUrl)}
+                        className="font-medium text-[var(--text-primary)] underline underline-offset-2"
+                      >
+                        新标签打开
+                      </button>
+                    </div>
+                  </div>
+                )}
           </div>
         </div>
       ) : (
