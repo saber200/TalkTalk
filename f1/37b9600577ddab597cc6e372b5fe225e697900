@@ -1,0 +1,22 @@
+relay/public/assets/index-B8S6oqLH.js
+  h_6b6f2372d0e692 41,48,519,4700,4727,4751,5867-5868,5920,5923,6058,6060,6063-6064
+relay/public/assets/index-D-fIruGC.css
+  h_6b6f2372d0e692 1
+relay/public/index.html
+  h_6b6f2372d0e692 14-15
+web/src/components/RightWorkspacePanel.tsx
+  h_6b6f2372d0e692 7,809-832
+web/src/components/Sidebar.tsx
+  h_6b6f2372d0e692 1,991
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "f137b9600577ddab597cc6e372b5fe225e697900",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
