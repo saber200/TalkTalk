@@ -1,0 +1,20 @@
+relay/public/assets/index-CtK7oYP1.js
+  h_6b6f2372d0e692 519
+relay/public/index.html
+  h_6b6f2372d0e692 14
+relay/stt-worker.py
+  h_6b6f2372d0e692 5-6,10-38,48-52,54,57,69
+web/src/components/Composer.tsx
+  h_6b6f2372d0e692 336
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "11379be529cab9c67d33818a26f3ae0ee9141a1c",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
