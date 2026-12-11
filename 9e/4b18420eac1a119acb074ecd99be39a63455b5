@@ -1,0 +1,16 @@
+relay/server.js
+  h_6b6f2372d0e692 1767
+runner/runner.js
+  h_6b6f2372d0e692 633,635-637,685,690,704,719-720
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "9e4b18420eac1a119acb074ecd99be39a63455b5",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
