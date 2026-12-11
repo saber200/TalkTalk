@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -988,7 +988,7 @@ export function Sidebar({
             aria-orientation="vertical"
             aria-label="拖动调整侧边栏宽度"
             title="拖动调整宽度（双击恢复默认）"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
             onMouseDown={(e) => {
               e.preventDefault();
               startXRef.current = e.clientX;

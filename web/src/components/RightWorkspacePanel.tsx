@@ -4,6 +4,7 @@ import {
   useImperativeHandle,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
 } from "react";
 import {
@@ -447,26 +448,6 @@ export const RightWorkspacePanel = forwardRef<
             : undefined,
       }}
     >
-      {/* Left Resize Drag Handle (Desktop) */}
-      <div
-        onMouseDown={(e) => {
-          startXRef.current = e.clientX;
-          startWidthRef.current = width;
-          setResizing(true);
-        }}
-        title="拖拽调整右侧栏宽度"
-        className="group absolute inset-y-0 -left-1 z-20 hidden w-2.5 cursor-col-resize items-center justify-center md:flex"
-      >
-        <div
-          className={cn(
-            "h-14 w-[3px] rounded-full transition-colors",
-            resizing
-              ? "bg-violet-500/80"
-              : "bg-transparent group-hover:bg-[var(--border-strong)]"
-          )}
-        />
-      </div>
-
       {/* Top Panel Header: Mode Switcher + Plugin Tabs + Close */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/70 px-3 py-2.5 backdrop-blur-md">
         <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto rounded-[12px] bg-[var(--bg-surface-hover)] p-0.5 text-[12px]">
@@ -825,6 +806,30 @@ export const RightWorkspacePanel = forwardRef<
           );
         })()
       )}
+
+      {/* Left Resize Drag Handle (Desktop, placed last to avoid aside > div:first-child drag CSS) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+        onMouseDown={(e) => {
+          e.preventDefault();
+          startXRef.current = e.clientX;
+          startWidthRef.current = width;
+          setResizing(true);
+        }}
+        title="拖拽调整右侧栏宽度"
+        className="group/rresize absolute top-0 bottom-0 -left-[7px] z-40 hidden w-[14px] cursor-col-resize items-center justify-center md:flex"
+      >
+        <span
+          className={cn(
+            "h-full w-[2.5px] transition-colors",
+            resizing
+              ? "bg-violet-500/85"
+              : "bg-transparent group-hover/rresize:bg-[var(--border-strong)]"
+          )}
+        />
+      </div>
     </aside>
   );
 });
