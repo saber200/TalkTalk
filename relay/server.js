@@ -1764,7 +1764,7 @@ const pendingCompressRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
 
-function requestRunnerCompress(runner, payload, timeoutMs = 48_000) {
+function requestRunnerCompress(runner, payload, timeoutMs = 68_000) {
   return new Promise((resolve, reject) => {
     const reqId = crypto.randomUUID();
     const timer = setTimeout(() => {

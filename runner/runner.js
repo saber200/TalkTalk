@@ -630,11 +630,11 @@ function buildAntigravityCompressPrompt({ sourceTitle, sourceProject, messages, 
     return `[#${idx + 1} ${speaker}]\n${text}${attPart}`;
   });
 
-  // Cap raw input around 48k chars to keep latency crisp while preserving recent turns
+  // Cap raw input around 24k chars to keep CLI args safe and latency crisp
   let transcript = transcriptLines.join("\n\n");
-  if (transcript.length > 48000) {
-    const head = transcript.slice(0, 12000);
-    const tail = transcript.slice(-34000);
+  if (transcript.length > 24000) {
+    const head = transcript.slice(0, 6000);
+    const tail = transcript.slice(-17000);
     transcript = `${head}\n\n...（中段较早记录已省略，保留首尾高信号上下文）...\n\n${tail}`;
   }
 
@@ -676,18 +676,18 @@ function handleCompressContext(msg) {
   });
 
   const args = [
-    "-p",
     "--output-format",
     "text",
     "--disable-slash-commands",
     "--effort",
     "low",
     "--print-timeout",
-    "45s",
+    "65s",
   ];
   if (msg.model && typeof msg.model === "string" && msg.model.trim()) {
     args.push("--model", msg.model.trim());
   }
+  args.push(`-p=${prompt}`);
 
   let finished = false;
   const reply = (payload) => {
@@ -701,7 +701,7 @@ function handleCompressContext(msg) {
     child = spawn(AGY_BIN, args, {
       cwd: os.tmpdir(),
       env: buildAgyEnvForSlot(getActiveAgySlotId()),
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: false,
     });
@@ -716,8 +716,8 @@ function handleCompressContext(msg) {
     try {
       child.kill("SIGTERM");
     } catch {}
-    reply({ ok: false, error: "AI 压缩超时（45s）" });
-  }, 45_000);
+    reply({ ok: false, error: "AI 压缩超时（65s）" });
+  }, 65_000);
 
   child.stdout.on("data", (c) => {
     outBuf += c.toString("utf8");
@@ -742,14 +742,6 @@ function handleCompressContext(msg) {
       reply({ ok: false, error: errText.slice(0, 200), durationSec });
     }
   });
-
-  try {
-    child.stdin.write(prompt);
-    child.stdin.end();
-  } catch (err) {
-    clearTimeout(guardTimer);
-    reply({ ok: false, error: `写入压缩输入失败: ${err.message}` });
-  }
 }
 
 function parseSkillFrontmatter(filePath, fallbackName) {
