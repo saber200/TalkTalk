@@ -1954,6 +1954,7 @@ export default function App() {
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar
         open={sidebarOpen}
+        onOpen={() => setSidebarOpen(true)}
         onClose={() => setSidebarOpen(false)}
         desktopCollapsed={desktopSidebarCollapsed}
         onToggleDesktopCollapse={() => setDesktopSidebarCollapsed((v) => !v)}

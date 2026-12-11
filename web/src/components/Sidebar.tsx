@@ -59,6 +59,7 @@ export interface DeviceGroupOption {
 
 interface SidebarProps {
   open: boolean;
+  onOpen: () => void;
   onClose: () => void;
   desktopCollapsed: boolean;
   onToggleDesktopCollapse: () => void;
@@ -110,6 +111,7 @@ const DEFAULT_PROJECT_KEY = "__default__";
 
 export function Sidebar({
   open,
+  onOpen,
   onClose,
   desktopCollapsed,
   onToggleDesktopCollapse,
@@ -158,6 +160,134 @@ export function Sidebar({
   const [resizing, setResizing] = useState(false);
   const startXRef = useRef(0);
   const startWidthRef = useRef(desktopWidth);
+
+  // Mobile swipe-to-open / swipe-to-close gesture state (tracks finger in real time)
+  const [mobileDragX, setMobileDragX] = useState<number | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    const DRAWER_W = 280;
+    let tracking = false;
+    let mode: "open" | "close" | null = null;
+    let locked: "horizontal" | "vertical" | null = null;
+    let startX = 0;
+    let startY = 0;
+    let startTs = 0;
+    let lastX = 0;
+
+    const isInsideHorizontalScroller = (target: EventTarget | null): boolean => {
+      let el = target instanceof HTMLElement ? target : null;
+      while (el && el !== document.body) {
+        const tag = el.tagName;
+        if (tag === "PRE" || tag === "TABLE" || tag === "INPUT" || tag === "TEXTAREA") {
+          return true;
+        }
+        const st = window.getComputedStyle(el);
+        if (
+          (st.overflowX === "auto" || st.overflowX === "scroll") &&
+          el.scrollWidth > el.clientWidth + 6
+        ) {
+          return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (window.innerWidth >= 768 || e.touches.length !== 1) return;
+      // Don't hijack swipes when a modal dialog is open
+      if (document.querySelector('[role="dialog"]')) return;
+      const touch = e.touches[0];
+      const isOpen = openRef.current;
+
+      if (!isOpen) {
+        // Avoid iOS system back-edge (<14px) and horizontal code/table scrollers
+        if (touch.clientX < 14 || isInsideHorizontalScroller(e.target)) return;
+        mode = "open";
+      } else {
+        mode = "close";
+      }
+
+      tracking = true;
+      locked = null;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      lastX = touch.clientX;
+      startTs = Date.now();
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!tracking || !mode || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      lastX = touch.clientX;
+
+      if (!locked) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.45) {
+          if ((mode === "open" && dx > 0) || (mode === "close" && dx < 0)) {
+            locked = "horizontal";
+          } else {
+            tracking = false;
+            return;
+          }
+        } else {
+          locked = "vertical";
+          tracking = false;
+          return;
+        }
+      }
+
+      if (locked === "horizontal") {
+        if (mode === "open") {
+          const offset = Math.min(0, Math.max(-DRAWER_W, -DRAWER_W + dx));
+          setMobileDragX(offset);
+        } else {
+          const offset = Math.min(0, Math.max(-DRAWER_W, dx));
+          setMobileDragX(offset);
+        }
+      }
+    };
+
+    const finishGesture = () => {
+      if (!tracking) return;
+      const dx = lastX - startX;
+      const elapsed = Math.max(1, Date.now() - startTs);
+      const velocity = Math.abs(dx) / elapsed;
+      const wasHorizontal = locked === "horizontal";
+      const curMode = mode;
+
+      tracking = false;
+      mode = null;
+      locked = null;
+      setMobileDragX(null);
+
+      if (!wasHorizontal || !curMode) return;
+      if (curMode === "open") {
+        if (dx > 84 || (dx > 36 && velocity > 0.32)) {
+          onOpen();
+        }
+      } else if (curMode === "close") {
+        if (dx < -72 || (dx < -32 && velocity > 0.32)) {
+          onClose();
+        }
+      }
+    };
+
+    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchend", finishGesture, { passive: true });
+    window.addEventListener("touchcancel", finishGesture, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", onTouchStart);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("touchend", finishGesture);
+      window.removeEventListener("touchcancel", finishGesture);
+    };
+  }, [onOpen, onClose]);
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [sessionMenu, setSessionMenu] = useState<{
@@ -375,11 +505,18 @@ export function Sidebar({
 
   const defaultNewNodeId = currentDevice?.nodeId || null;
 
+  const mobileProgress =
+    mobileDragX !== null ? Math.max(0, Math.min(1, (280 + mobileDragX) / 280)) : open ? 1 : 0;
+
   return (
     <>
-      {open && (
+      {(open || mobileDragX !== null) && (
         <div
-          className="fixed inset-0 z-30 bg-black/25 backdrop-blur-[2px] md:hidden"
+          style={{
+            opacity: mobileProgress,
+            transition: mobileDragX === null ? "opacity 220ms ease" : "none",
+          }}
+          className="fixed inset-0 z-30 bg-black/28 backdrop-blur-[2px] md:hidden"
           onClick={onClose}
         />
       )}
@@ -387,11 +524,14 @@ export function Sidebar({
       <aside
         style={{
           ["--sidebar-w" as string]: `${desktopCollapsed ? 0 : desktopWidth}px`,
+          ...(mobileDragX !== null
+            ? { transform: `translate3d(${mobileDragX}px, 0, 0)` }
+            : {}),
         }}
         className={cn(
           "fixed inset-y-0 left-0 z-40 flex w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:relative md:w-[var(--sidebar-w)] md:translate-x-0",
-          !resizing && "transition-all duration-250 ease-out",
-          open ? "translate-x-0" : "-translate-x-full",
+          !resizing && mobileDragX === null && "transition-all duration-250 ease-out",
+          mobileDragX === null && (open ? "translate-x-0" : "-translate-x-full"),
           desktopCollapsed && "md:overflow-hidden md:border-r-0 md:opacity-0"
         )}
       >
