@@ -311,7 +311,6 @@ export function Composer({
     try {
       const wavBlob = await handle.stop();
       if (wavBlob.size < 2000) {
-        onToast("录音时间太短啦，请再说一次", "info");
         setVoiceState("idle");
         return;
       }
@@ -334,9 +333,7 @@ export function Composer({
         throw new Error(json?.error || `识别失败 (${resp.status})`);
       }
       const text = String(json?.text || "").trim();
-      if (!text) {
-        onToast("没听清说话内容，请靠近麦克风重试", "info");
-      } else {
+      if (text) {
         const nextVal = value.trim() ? `${value.trimEnd()} ${text}` : text;
         onChange(nextVal);
         requestAnimationFrame(() => {
