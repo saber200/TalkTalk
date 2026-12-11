@@ -1220,6 +1220,9 @@ function createSessionObj({
   projectPath = null,
   title = "新对话",
   customTitle = false,
+  archived = false,
+  ideConvId = null,
+  ideSyncedCount = 0,
   createdAt = Date.now(),
   updatedAt = Date.now(),
 }) {
@@ -1227,7 +1230,7 @@ function createSessionObj({
   const cleanNodeId = nodeId ? String(nodeId).trim().slice(0, 64) : null;
   const cleanProject = kind === "workspace" && project ? String(project).trim().slice(0, 64) : null;
   const cleanProjectPath = kind === "workspace" && projectPath ? String(projectPath).trim().slice(0, 512) : null;
-  return {
+  const obj = {
     id: id || `${prefix}_${crypto.randomBytes(5).toString("hex")}`,
     kind: kind === "assistant" ? "assistant" : "workspace",
     botId: kind === "assistant" ? botId : null,
@@ -1237,9 +1240,15 @@ function createSessionObj({
     projectPath: cleanProjectPath,
     title: String(title || "新对话").trim().slice(0, 48) || "新对话",
     customTitle: Boolean(customTitle),
+    archived: Boolean(archived),
     createdAt,
     updatedAt,
   };
+  if (ideConvId) {
+    obj.ideConvId = String(ideConvId);
+    obj.ideSyncedCount = Number(ideSyncedCount) || 0;
+  }
+  return obj;
 }
 
 // ---- Per-Device Projects Store (scanned by Runner + manually added) ----
