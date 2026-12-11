@@ -289,14 +289,6 @@ export function Sidebar({
   const busyCount = nodes.filter((n) => n.busy).length;
 
   const defaultNewNodeId = currentDevice?.nodeId || null;
-  const defaultNewProject =
-    activeSession?.kind === "workspace" && activeSession.nodeId === defaultNewNodeId
-      ? activeSession.project || null
-      : null;
-  const defaultNewProjectPath =
-    activeSession?.kind === "workspace" && activeSession.nodeId === defaultNewNodeId
-      ? activeSession.projectPath || null
-      : null;
 
   return (
     <>
@@ -318,33 +310,6 @@ export function Sidebar({
           desktopCollapsed && "md:overflow-hidden md:border-r-0 md:opacity-0"
         )}
       >
-        {/* Desktop drag-to-resize handle */}
-        {!desktopCollapsed && (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="拖动调整侧边栏宽度"
-            title="拖动调整宽度（双击恢复默认）"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              startXRef.current = e.clientX;
-              startWidthRef.current = desktopWidth;
-              setResizing(true);
-            }}
-            onDoubleClick={() => onChangeDesktopWidth(280)}
-            className="group/resize absolute inset-y-0 -right-1 z-30 hidden w-2.5 cursor-col-resize items-center justify-center md:flex"
-          >
-            <span
-              className={cn(
-                "h-full w-[2px] rounded-full transition-colors",
-                resizing
-                  ? "bg-violet-500/60"
-                  : "bg-transparent group-hover/resize:bg-[var(--border-strong)]"
-              )}
-            />
-          </div>
-        )}
-
         {/* Top Brand + Workspace Device Switcher (Notion/Linear style) */}
         <div className="flex items-center justify-between gap-1.5 px-3 pt-4 pb-3">
           <Popover
@@ -529,13 +494,8 @@ export function Sidebar({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() =>
-                    onCreateWorkspaceSession(
-                      defaultNewNodeId,
-                      defaultNewProject,
-                      defaultNewProjectPath
-                    )
-                  }
+                  onClick={() => onCreateWorkspaceSession(defaultNewNodeId, null, null)}
+                  title="新建无项目会话（默认工作区）"
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:shadow-xs active:scale-[0.99]"
                 >
                   <Plus size={15} strokeWidth={2} />
@@ -1020,6 +980,34 @@ export function Sidebar({
             </div>
           </div>
         </div>
+
+        {/* Desktop drag-to-resize handle (placed last so it never matches aside > div:first-child drag CSS) */}
+        {!desktopCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整侧边栏宽度"
+            title="拖动调整宽度（双击恢复默认）"
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              startXRef.current = e.clientX;
+              startWidthRef.current = desktopWidth;
+              setResizing(true);
+            }}
+            onDoubleClick={() => onChangeDesktopWidth(280)}
+            className="group/resize absolute top-0 bottom-0 -right-[7px] z-40 hidden w-[14px] cursor-col-resize items-center justify-center md:flex"
+          >
+            <span
+              className={cn(
+                "h-full w-[2.5px] transition-colors",
+                resizing
+                  ? "bg-violet-500/85"
+                  : "bg-transparent group-hover/resize:bg-[var(--border-strong)]"
+              )}
+            />
+          </div>
+        )}
       </aside>
     </>
   );
