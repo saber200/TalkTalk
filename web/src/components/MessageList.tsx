@@ -210,11 +210,19 @@ function HandoffContextCard({
           <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
             {handoff.sourceSessionTitle}
           </span>
-          {handoff.savedPercent > 0 && (
-            <span className="inline-flex items-center rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-              压缩省 {handoff.savedPercent}%
+          {handoff.compressionMode === "verbatim" ? (
+            <span className="inline-flex items-center rounded-full bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+              原文直传
             </span>
-          )}
+          ) : handoff.savedPercent > 0 ? (
+            <span className="inline-flex items-center rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              {handoff.compressionMode === "llm" ? "AI 压缩" : "压缩"}省 {handoff.savedPercent}%
+            </span>
+          ) : handoff.compressionMode === "llm" ? (
+            <span className="inline-flex items-center rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              AI 结构化压缩
+            </span>
+          ) : null}
           <span className="ml-auto font-mono text-[11px] text-[var(--text-muted)]">
             #{handoff.id}
           </span>

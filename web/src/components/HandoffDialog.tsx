@@ -271,7 +271,7 @@ export function HandoffDialog({
         <div className="flex items-start gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
           <Sparkles size={13.5} strokeWidth={1.8} className="mt-0.5 shrink-0 text-violet-500" />
           <span>
-            发送前会自动压缩长对话并折叠冗长代码块，防爆上下文省 token；生成可追溯移交卡片后，
+            600 字以内将原文无损直传；较长对话由本机 AI 生成 Antigravity 风格结构化交接单（围绕你的附言重点保真），生成可追溯卡片后，
             {selectedBot?.name || "助理"}会自动确认接手。
           </span>
         </div>

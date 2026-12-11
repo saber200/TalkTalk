@@ -214,6 +214,7 @@ export interface MessageHandoffCard {
   originalChars: number;
   compressedChars: number;
   savedPercent: number;
+  compressionMode?: "llm" | "verbatim" | "fallback";
   note?: string;
   summary: string;
   createdAt: number;

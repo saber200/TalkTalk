@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { io as socketIO } from "socket.io-client";
 
@@ -618,6 +618,140 @@ function syncProjectsToRelay() {
   sendJson({ type: "sync_projects", projects });
 }
 
+function buildAntigravityCompressPrompt({ sourceTitle, sourceProject, messages, note }) {
+  const transcriptLines = (Array.isArray(messages) ? messages : []).map((m, idx) => {
+    const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
+    const text = String(m.text || "").trim();
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    const attPart =
+      atts.length > 0
+        ? ` [附带 ${atts.length} 张图片: ${atts.map((a) => a.filename || "image").join(", ")}]`
+        : "";
+    return `[#${idx + 1} ${speaker}]\n${text}${attPart}`;
+  });
+
+  // Cap raw input around 48k chars to keep latency crisp while preserving recent turns
+  let transcript = transcriptLines.join("\n\n");
+  if (transcript.length > 48000) {
+    const head = transcript.slice(0, 12000);
+    const tail = transcript.slice(-34000);
+    transcript = `${head}\n\n...（中段较早记录已省略，保留首尾高信号上下文）...\n\n${tail}`;
+  }
+
+  const focusBlock = note
+    ? `\n【高优保真焦点（老板特别附言）】\n${note}\n你必须确保与上述焦点直接相关的所有细节、决定、数字、路径和约束被完整保留，不可遗漏。\n`
+    : "";
+
+  return [
+    "你是 TalkTalk 的专业上下文压缩引擎。你的任务是将下面的对话记录蒸馏为一份 Antigravity 风格的高密度结构化交接单，交给另一位 AI 助理无缝接力。",
+    "",
+    "严格规则：",
+    "1. 严禁调用任何工具、严禁读写文件、严禁输出任何寒暄或解释性废话，直接输出交接单正文。",
+    "2. 必须使用简洁的中文 Markdown，按以下 6 个固定小节组织（如果某小节确实无内容，写「无」或省略，绝不编造）：",
+    "   - **1. 任务目标**：当前要解决的核心问题或需求是什么",
+    "   - **2. 已完成进展**：已经拍板、落地、改完或验证通过的事项（含关键提交/结果）",
+    "   - **3. 关键事实与上下文**：涉及的重要路径、文件名、接口、配置、数据、图片内容等具体事实",
+    "   - **4. 踩坑与已修问题**：遇到过的报错、根因与已确认的规避方式（防止接手方重复踩雷）",
+    "   - **5. 老板红线与偏好约束**：老板明确提出的要求、否决的方案或边界条件",
+    "   - **6. 下一步待办**：按优先级列出尚未完成或接下来要推进的动作",
+    "3. 信息密度优先：保留具体文件名、参数、数字、报错原文和因果逻辑，删除客套话、重复试错过程和冗长代码全文。",
+    "4. 总字数控制在 600–1600 中文字之间，确保接手方看一眼就能精准继续干活。",
+    focusBlock,
+    `【来源信息】会话：${sourceTitle || "未命名会话"}${sourceProject ? ` · 项目：${sourceProject}` : ""} · 共 ${Array.isArray(messages) ? messages.length : 0} 条有效消息`,
+    "",
+    "【原始对话记录】",
+    transcript,
+  ].join("\n");
+}
+
+function handleCompressContext(msg) {
+  const reqId = msg.reqId;
+  if (!reqId) return;
+  const startTs = Date.now();
+  const prompt = buildAntigravityCompressPrompt({
+    sourceTitle: msg.sourceTitle,
+    sourceProject: msg.sourceProject,
+    messages: msg.messages,
+    note: msg.note,
+  });
+
+  const args = [
+    "-p",
+    "--output-format",
+    "text",
+    "--disable-slash-commands",
+    "--effort",
+    "low",
+    "--print-timeout",
+    "45s",
+  ];
+  if (msg.model && typeof msg.model === "string" && msg.model.trim()) {
+    args.push("--model", msg.model.trim());
+  }
+
+  let finished = false;
+  const reply = (payload) => {
+    if (finished) return;
+    finished = true;
+    sendJson({ type: "compress_context_result", reqId, ...payload });
+  };
+
+  let child;
+  try {
+    child = spawn(AGY_BIN, args, {
+      cwd: os.tmpdir(),
+      env: buildAgyEnvForSlot(getActiveAgySlotId()),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    });
+  } catch (err) {
+    reply({ ok: false, error: `启动压缩引擎失败: ${err.message}` });
+    return;
+  }
+
+  let outBuf = "";
+  let errBuf = "";
+  const guardTimer = setTimeout(() => {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+    reply({ ok: false, error: "AI 压缩超时（45s）" });
+  }, 45_000);
+
+  child.stdout.on("data", (c) => {
+    outBuf += c.toString("utf8");
+  });
+  child.stderr.on("data", (c) => {
+    errBuf += c.toString("utf8");
+  });
+  child.on("error", (err) => {
+    clearTimeout(guardTimer);
+    reply({ ok: false, error: `AI 压缩进程异常: ${err.message}` });
+  });
+  child.on("close", (code) => {
+    clearTimeout(guardTimer);
+    const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+    const cleaned = outBuf.trim();
+    if (code === 0 && cleaned.length >= 20) {
+      console.log(`[runner] LLM context compression succeeded in ${durationSec}s (${cleaned.length} chars)`);
+      reply({ ok: true, summary: cleaned, durationSec });
+    } else {
+      const errText = errBuf.trim() || `agy exited with code ${code}`;
+      console.warn(`[runner] LLM context compression failed (${durationSec}s): ${errText.slice(0, 160)}`);
+      reply({ ok: false, error: errText.slice(0, 200), durationSec });
+    }
+  });
+
+  try {
+    child.stdin.write(prompt);
+    child.stdin.end();
+  } catch (err) {
+    clearTimeout(guardTimer);
+    reply({ ok: false, error: `写入压缩输入失败: ${err.message}` });
+  }
+}
+
 function parseSkillFrontmatter(filePath, fallbackName) {
   try {
     const raw = fs.readFileSync(filePath, "utf8").slice(0, 4096);
@@ -985,6 +1119,30 @@ function safeLinkEntry(src, dest, { mergeDirIntoSrc = false } = {}) {
   }
 }
 
+const initializedSlotKeychains = new Set();
+
+function ensureSlotMacKeychain(slotHome) {
+  if (process.platform !== "darwin") return;
+  if (!slotHome || path.resolve(slotHome) === path.resolve(REAL_HOME_DIR)) return;
+  const keychainsDir = path.join(slotHome, "Library", "Keychains");
+  const keychainPath = path.join(keychainsDir, "login.keychain-db");
+  if (initializedSlotKeychains.has(keychainPath) && fs.existsSync(keychainPath)) return;
+
+  const env = { ...process.env, HOME: slotHome };
+  const opts = { env, stdio: "ignore", timeout: 5000 };
+  try {
+    fs.mkdirSync(keychainsDir, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(keychainPath)) {
+      execFileSync("/usr/bin/security", ["create-keychain", "-p", "", keychainPath], opts);
+      execFileSync("/usr/bin/security", ["set-keychain-settings", keychainPath], opts);
+    }
+    execFileSync("/usr/bin/security", ["unlock-keychain", "-p", "", keychainPath], opts);
+    initializedSlotKeychains.add(keychainPath);
+  } catch (err) {
+    console.warn(`[runner] failed to prepare isolated macOS keychain for ${slotHome}:`, err.message);
+  }
+}
+
 function getSlotHomeDir(slotId) {
   if (!slotId || slotId === "agy:default") return REAL_HOME_DIR;
   const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -1013,6 +1171,7 @@ function getSlotHomeDir(slotId) {
     });
   }
 
+  ensureSlotMacKeychain(slotHome);
   return slotHome;
 }
 
@@ -2366,6 +2525,7 @@ function runSilentAntigravityUpdate() {
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
+    sendJson({ type: "runner_capabilities", capabilities: { llmCompress: true } });
     reportAntigravityEngineStatus(false);
 
     clearTimers();
@@ -2450,6 +2610,11 @@ function runSilentAntigravityUpdate() {
 
     if (msg.type === "file_action") {
       handleFileAction(msg);
+      return;
+    }
+
+    if (msg.type === "compress_context") {
+      handleCompressContext(msg);
       return;
     }
 
