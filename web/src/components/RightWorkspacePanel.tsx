@@ -94,6 +94,8 @@ function shortTabTitle(url: string, title?: string): string {
 
 interface RightWorkspacePanelProps {
   open: boolean;
+  /** Whether this session's panel is currently visible in the foreground (defaults to open). */
+  visible?: boolean;
   mode: RightPanelMode;
   onChangeMode: (mode: RightPanelMode) => void;
   width: number;
@@ -135,6 +137,7 @@ export const RightWorkspacePanel = forwardRef<
 >(function RightWorkspacePanel(
   {
     open,
+    visible,
     mode,
     onChangeMode,
     width,
@@ -733,9 +736,9 @@ export const RightWorkspacePanel = forwardRef<
     fetchDoc(false);
   }, [docTarget?.nodeId, docTarget?.filePath]);
 
-  // Attach Electron <webview> navigation & title listeners to currently active tab
+  // Attach Electron <webview> navigation & title listeners to currently active tab (stays active even in background)
   useEffect(() => {
-    if (!open || mode !== "browser" || !isElectronEnv || !activeTabUrl) return;
+    if (!isElectronEnv || !activeTabUrl) return;
     const currentId = activeTabId;
     const wv = webviewMapRef.current.get(currentId);
     if (!wv) return;
@@ -787,9 +790,12 @@ export const RightWorkspacePanel = forwardRef<
       wv.removeEventListener("did-navigate-in-page", syncNav);
       wv.removeEventListener("page-title-updated", onTitleUpdated as EventListener);
     };
-  }, [open, mode, activeTabId, activeTabUrl]);
+  }, [activeTabId, activeTabUrl]);
 
-  if (!open) return null;
+  const isVisible = visible ?? open;
+  const hasLiveBrowser = tabs.some((t) => Boolean(t.url)) || controlState !== "idle";
+
+  if (!isVisible && !hasLiveBrowser) return null;
 
   const isMarkdown = !doc?.ext || doc.ext === "md" || doc.ext === "markdown";
 
@@ -875,15 +881,19 @@ export const RightWorkspacePanel = forwardRef<
 
   return (
     <aside
+      aria-hidden={!isVisible}
       className={cn(
-        "fixed inset-y-0 right-0 z-30 flex w-full flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl md:relative md:inset-auto md:z-10 md:shrink-0 md:shadow-none animate-view-in",
+        isVisible
+          ? "fixed inset-y-0 right-0 z-30 flex w-full flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl md:relative md:inset-auto md:z-10 md:shrink-0 md:shadow-none animate-view-in"
+          : "pointer-events-none fixed top-0 right-0 -z-10 flex h-screen flex-col overflow-hidden opacity-0",
         resizing && "select-none"
       )}
       style={{
-        width:
-          typeof window !== "undefined" && window.innerWidth >= 768
+        width: isVisible
+          ? typeof window !== "undefined" && window.innerWidth >= 768
             ? `min(${width}px, 78vw)`
-            : undefined,
+            : undefined
+          : `${Math.max(360, width)}px`,
       }}
     >
       {/* Top Panel Header: Mode Switcher + Plugin Tabs + Close */}
@@ -944,7 +954,7 @@ export const RightWorkspacePanel = forwardRef<
       </div>
 
       {/* Mode 1: Document / Code Preview */}
-      {mode === "doc" ? (
+      {mode === "doc" && (
         <div className="flex min-h-0 flex-1 flex-col">
           {docTarget ? (
             <>
@@ -1094,9 +1104,19 @@ export const RightWorkspacePanel = forwardRef<
             </div>
           )}
         </div>
-      ) : mode === "browser" ? (
-        /* Mode 2: Multi-Tab Embedded Side Browser + Human/Agent Control Handoff */
-        <div className="flex min-h-0 flex-1 flex-col">
+      )}
+
+      {/* Mode 2: Multi-Tab Embedded Side Browser + Human/Agent Control Handoff (kept alive when switching tabs/sessions) */}
+      {(mode === "browser" || hasLiveBrowser) && (
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            mode !== "browser" &&
+              "pointer-events-none fixed top-0 right-0 -z-10 h-screen overflow-hidden opacity-0"
+          )}
+          style={mode !== "browser" ? { width: `${Math.max(360, width)}px` } : undefined}
+          aria-hidden={mode !== "browser"}
+        >
           {/* Human / Agent Control Handoff Banner */}
           {controlState !== "idle" && (
             <div
@@ -1320,8 +1340,10 @@ export const RightWorkspacePanel = forwardRef<
                 )}
           </div>
         </div>
-      ) : (
-        /* Mode 3+: Sandboxed Plugin Extension Tab */
+      )}
+
+      {/* Mode 3+: Sandboxed Plugin Extension Tab */}
+      {mode !== "doc" && mode !== "browser" && (
         (() => {
           const activeTab = pluginTabs.find((t) => t.id === mode);
           if (!activeTab) {

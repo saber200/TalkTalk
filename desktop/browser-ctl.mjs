@@ -22,10 +22,13 @@ const rawArgs = process.argv.slice(2);
 const action = rawArgs[0];
 const rest = [];
 let frameIndex;
+let sessionId = String(process.env.TALKTALK_SESSION_ID || "").trim();
 
 for (let i = 1; i < rawArgs.length; i++) {
   if (rawArgs[i] === "--frame" && i + 1 < rawArgs.length) {
     frameIndex = Number(rawArgs[++i]);
+  } else if (rawArgs[i] === "--session" && i + 1 < rawArgs.length) {
+    sessionId = String(rawArgs[++i] || "").trim();
   } else {
     rest.push(rawArgs[i]);
   }
@@ -80,7 +83,7 @@ try {
   const res = await fetch(`${BASE_URL}/cmd`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action, params }),
+    body: JSON.stringify({ action, params, sessionId }),
     signal: AbortSignal.timeout(22_000),
   });
   const data = await res.json();

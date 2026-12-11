@@ -174,16 +174,65 @@ export default function App() {
   const [mainView, setMainView] = useState<MainViewMode>("chat");
   const [edithHeroCompact, setEdithHeroCompact] = useState(false);
 
-  // Right split workspace panel (Doc Preview + Embedded Browser)
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
-  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>("doc");
+  // Right split workspace panel (Doc Preview + Embedded Browser + Plugin Tabs), isolated per session
+  type SessionRightPanelState = {
+    open: boolean;
+    mode: RightPanelMode;
+    docTarget: DocViewerTarget | null;
+    browserUrl: string;
+  };
+  const DEFAULT_RIGHT_PANEL_STATE: SessionRightPanelState = {
+    open: false,
+    mode: "doc",
+    docTarget: null,
+    browserUrl: "",
+  };
+  const [rightPanelsBySession, setRightPanelsBySession] = useState<
+    Record<string, SessionRightPanelState>
+  >({});
   const [rightPanelWidth, setRightPanelWidth] = useState(() => {
     const saved = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 340 && saved <= 920 ? saved : 520;
   });
-  const [rightDocTarget, setRightDocTarget] = useState<DocViewerTarget | null>(null);
-  const [rightBrowserUrl, setRightBrowserUrl] = useState("");
-  const rightPanelRef = useRef<RightWorkspacePanelHandle | null>(null);
+  const rightPanelRefs = useRef<Map<string, RightWorkspacePanelHandle>>(new Map());
+  const draftSessionRef = useRef(draftSession);
+  draftSessionRef.current = draftSession;
+  const activeWorkspaceKey = draftSession?.id || activeSessionId || "__global__";
+  const activeWorkspaceKeyRef = useRef(activeWorkspaceKey);
+  activeWorkspaceKeyRef.current = activeWorkspaceKey;
+
+  const updateSessionRightPanel = useCallback(
+    (
+      sid: string,
+      updater:
+        | Partial<SessionRightPanelState>
+        | ((prev: SessionRightPanelState) => SessionRightPanelState)
+    ) => {
+      const key = String(sid || "").trim() || "__global__";
+      setRightPanelsBySession((prevMap) => {
+        const current = prevMap[key] || DEFAULT_RIGHT_PANEL_STATE;
+        const next =
+          typeof updater === "function" ? updater(current) : { ...current, ...updater };
+        return { ...prevMap, [key]: next };
+      });
+    },
+    []
+  );
+
+  const updateActiveRightPanel = useCallback(
+    (
+      updater:
+        | Partial<SessionRightPanelState>
+        | ((prev: SessionRightPanelState) => SessionRightPanelState)
+    ) => {
+      updateSessionRightPanel(activeWorkspaceKeyRef.current, updater);
+    },
+    [updateSessionRightPanel]
+  );
+
+  const activeRightPanel = rightPanelsBySession[activeWorkspaceKey] || DEFAULT_RIGHT_PANEL_STATE;
+  const rightPanelOpen = activeRightPanel.open;
+  const rightPanelMode = activeRightPanel.mode;
   const [linkContextMenu, setLinkContextMenu] = useState<{
     x: number;
     y: number;
@@ -992,6 +1041,15 @@ export default function App() {
 
         if (msg.type === "session_created" && msg.session) {
           const created: SessionInfo = msg.session;
+          const prevDraftId = draftSessionRef.current?.id;
+          if (prevDraftId && prevDraftId !== created.id) {
+            setRightPanelsBySession((prevMap) => {
+              if (!prevMap[prevDraftId]) return prevMap;
+              const nextMap = { ...prevMap, [created.id]: prevMap[prevDraftId] };
+              delete nextMap[prevDraftId];
+              return nextMap;
+            });
+          }
           setSessions((prev) =>
             prev.some((s) => s.id === created.id) ? prev : [created, ...prev]
           );
@@ -1020,6 +1078,13 @@ export default function App() {
             delete next[deletedId];
             return next;
           });
+          setRightPanelsBySession((prevMap) => {
+            if (!prevMap[deletedId]) return prevMap;
+            const nextMap = { ...prevMap };
+            delete nextMap[deletedId];
+            return nextMap;
+          });
+          rightPanelRefs.current.delete(deletedId);
           setSessions((prev) => prev.filter((s) => s.id !== deletedId));
           setActiveSessionId((prev) => (prev === deletedId ? "" : prev));
           return;
@@ -1477,19 +1542,24 @@ export default function App() {
     }));
   };
 
-  // Listen for desktop browser control bridge commands (127.0.0.1:3108 -> IPC -> RightWorkspacePanel)
+  // Listen for desktop browser control bridge commands (127.0.0.1:3108 -> IPC -> per-session RightWorkspacePanel)
   useEffect(() => {
     const desktopApi = (window as unknown as {
       talktalkDesktop?: {
         onBrowserCommand?: (
-          handler: (payload: { reqId: string; action: string; params?: Record<string, unknown> }) => void
+          handler: (payload: {
+            reqId: string;
+            sessionId?: string;
+            action: string;
+            params?: Record<string, unknown>;
+          }) => void
         ) => () => void;
         sendBrowserResult?: (payload: Record<string, unknown>) => void;
       };
     }).talktalkDesktop;
     if (!desktopApi?.onBrowserCommand || !desktopApi?.sendBrowserResult) return;
 
-    const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, action, params }) => {
+    const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, sessionId, action, params }) => {
       try {
         if (!prefsRef.current.allowAgentBrowserControl) {
           desktopApi.sendBrowserResult?.({
@@ -1499,19 +1569,26 @@ export default function App() {
           });
           return;
         }
-        setMainView("chat");
-        setRightPanelMode("browser");
-        setRightPanelOpen(true);
-        // Wait briefly for RightWorkspacePanel ref to mount if it was closed
+        const targetSid = String(sessionId || "").trim() || activeWorkspaceKeyRef.current || "__global__";
+        if (targetSid === activeWorkspaceKeyRef.current) {
+          setMainView("chat");
+        }
+        updateSessionRightPanel(targetSid, (prev) => ({
+          ...prev,
+          open: true,
+          mode: "browser",
+        }));
+        // Wait briefly for target session's RightWorkspacePanel ref to mount
         const deadline = Date.now() + 3000;
-        while (!rightPanelRef.current && Date.now() < deadline) {
+        while (!rightPanelRefs.current.get(targetSid) && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 60));
         }
-        if (!rightPanelRef.current) {
-          desktopApi.sendBrowserResult?.({ reqId, ok: false, error: "右侧浏览器面板未挂载" });
+        const targetPanel = rightPanelRefs.current.get(targetSid);
+        if (!targetPanel) {
+          desktopApi.sendBrowserResult?.({ reqId, ok: false, error: "目标会话的右侧浏览器面板未挂载" });
           return;
         }
-        const result = await rightPanelRef.current.executeBrowserCommand(action, params || {});
+        const result = await targetPanel.executeBrowserCommand(action, params || {});
         desktopApi.sendBrowserResult?.({ reqId, ...result });
       } catch (err) {
         desktopApi.sendBrowserResult?.({
@@ -1522,7 +1599,7 @@ export default function App() {
       }
     });
     return unsubscribe;
-  }, []);
+  }, [updateSessionRightPanel]);
 
   // Close link context menu on outside click / Escape
   useEffect(() => {
@@ -1553,12 +1630,14 @@ export default function App() {
   };
 
   const handleOpenLocalDocPanel = (target: DocViewerTarget) => {
-    setRightDocTarget({
-      ...target,
-      nodeId: target.nodeId || effectiveDeviceId || "",
+    updateActiveRightPanel({
+      docTarget: {
+        ...target,
+        nodeId: target.nodeId || effectiveDeviceId || "",
+      },
+      mode: "doc",
+      open: true,
     });
-    setRightPanelMode("doc");
-    setRightPanelOpen(true);
   };
 
   const handleOpenWebInSideBrowser = (url: string) => {
@@ -1566,9 +1645,11 @@ export default function App() {
       handleOpenExternalUrl(url);
       return;
     }
-    setRightBrowserUrl(url);
-    setRightPanelMode("browser");
-    setRightPanelOpen(true);
+    updateActiveRightPanel({
+      browserUrl: url,
+      mode: "browser",
+      open: true,
+    });
   };
 
   const handleOpenExternalUrl = (url: string) => {
@@ -2010,10 +2091,9 @@ export default function App() {
                   onClick={() => {
                     if (kind === "open_panel" && act.panelId) {
                       if (rightPanelOpen && rightPanelMode === act.panelId) {
-                        setRightPanelOpen(false);
+                        updateActiveRightPanel({ open: false });
                       } else {
-                        setRightPanelMode(act.panelId);
-                        setRightPanelOpen(true);
+                        updateActiveRightPanel({ mode: act.panelId, open: true });
                       }
                     } else if (kind === "insert_prompt" && act.promptTemplate) {
                       setInputText(act.promptTemplate);
@@ -2035,13 +2115,17 @@ export default function App() {
               type="button"
               onClick={() => {
                 if (rightPanelOpen && rightPanelMode === "browser") {
-                  setRightPanelOpen(false);
+                  updateActiveRightPanel({ open: false });
                 } else {
-                  if (!rightBrowserUrl && prefs.browserDefaultHome.trim()) {
-                    setRightBrowserUrl(prefs.browserDefaultHome.trim());
-                  }
-                  setRightPanelMode("browser");
-                  setRightPanelOpen(true);
+                  updateActiveRightPanel((prev) => ({
+                    ...prev,
+                    browserUrl:
+                      !prev.browserUrl && prefs.browserDefaultHome.trim()
+                        ? prefs.browserDefaultHome.trim()
+                        : prev.browserUrl,
+                    mode: "browser",
+                    open: true,
+                  }));
                 }
               }}
               title="打开/收起右侧内置浏览器"
@@ -2308,53 +2392,67 @@ export default function App() {
       </main>
       )}
 
-      {/* Right Split Workspace Panel: File Preview + Embedded Browser */}
-      {mainView === "chat" && (
-        <RightWorkspacePanel
-          ref={rightPanelRef}
-          open={rightPanelOpen}
-          mode={rightPanelMode}
-          onChangeMode={setRightPanelMode}
-          width={rightPanelWidth}
-          onChangeWidth={(w) => {
-            setRightPanelWidth(w);
-            localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w));
-          }}
-          docTarget={rightDocTarget}
-          browserUrl={rightBrowserUrl}
-          onNavigateBrowser={setRightBrowserUrl}
-          token={token}
-          pluginTabs={activePluginRightPanelTabs}
-          onClose={() => setRightPanelOpen(false)}
-          onOpenLocalDoc={(href, label, nodeId) =>
-            handleOpenLocalDocPanel({
-              nodeId: nodeId || effectiveDeviceId || "",
-              filePath: href,
-              label,
-            })
-          }
-          onOpenExternalUrl={handleOpenExternalUrl}
-          onRevealFile={(filePath, nodeId) => handleDeviceFileAction("reveal", filePath, nodeId)}
-          onOpenFileNative={(filePath, nodeId) => handleDeviceFileAction("open", filePath, nodeId)}
-          onQuoteToInput={handleQuoteToInput}
-          onSendPageToAssistant={(promptText) => {
-            setInputText(promptText);
-            pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
-          }}
-          onReturnBrowserControl={({ url, title, tabCount }) => {
-            pushToast("已将浏览器控制权交回给智能体", "success");
-            if (activeSession && connected) {
-              const pageDesc = title && url ? `「${title}」(${url})` : url || "当前页面";
-              dispatchChatMessage(
-                activeSession,
-                `[浏览器控制权已交回] 我已在右侧浏览器完成操作，现将浏览器控制权交回给你（当前标签页：${pageDesc}，共 ${tabCount} 个标签页），请继续刚才的任务。`,
-                [],
-                false
-              );
+      {/* Right Split Workspace Panel Pool: per-session isolated & background keep-alive */}
+      {Object.entries(rightPanelsBySession).map(([sid, panelState]) => {
+        const isCurrentPanel = sid === activeWorkspaceKey;
+        const isPanelVisible = mainView === "chat" && isCurrentPanel && panelState.open;
+        return (
+          <RightWorkspacePanel
+            key={sid}
+            ref={(handle) => {
+              if (handle) rightPanelRefs.current.set(sid, handle);
+              else rightPanelRefs.current.delete(sid);
+            }}
+            open={panelState.open}
+            visible={isPanelVisible}
+            mode={panelState.mode}
+            onChangeMode={(nextMode) => updateSessionRightPanel(sid, { mode: nextMode })}
+            width={rightPanelWidth}
+            onChangeWidth={(w) => {
+              setRightPanelWidth(w);
+              localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w));
+            }}
+            docTarget={panelState.docTarget}
+            browserUrl={panelState.browserUrl}
+            onNavigateBrowser={(url) => updateSessionRightPanel(sid, { browserUrl: url })}
+            token={token}
+            pluginTabs={isCurrentPanel ? activePluginRightPanelTabs : []}
+            onClose={() => updateSessionRightPanel(sid, { open: false })}
+            onOpenLocalDoc={(href, label, nodeId) =>
+              updateSessionRightPanel(sid, {
+                docTarget: {
+                  nodeId: nodeId || effectiveDeviceId || "",
+                  filePath: href,
+                  label,
+                },
+                mode: "doc",
+                open: true,
+              })
             }
-          }}
-        />
-      )}
+            onOpenExternalUrl={handleOpenExternalUrl}
+            onRevealFile={(filePath, nodeId) => handleDeviceFileAction("reveal", filePath, nodeId)}
+            onOpenFileNative={(filePath, nodeId) => handleDeviceFileAction("open", filePath, nodeId)}
+            onQuoteToInput={handleQuoteToInput}
+            onSendPageToAssistant={(promptText) => {
+              setInputText(promptText);
+              pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
+            }}
+            onReturnBrowserControl={({ url, title, tabCount }) => {
+              pushToast("已将浏览器控制权交回给智能体", "success");
+              const targetSess = sessionsRef.current.find((s) => s.id === sid) || activeSession;
+              if (targetSess && connected) {
+                const pageDesc = title && url ? `「${title}」(${url})` : url || "当前页面";
+                dispatchChatMessage(
+                  targetSess,
+                  `[浏览器控制权已交回] 我已在右侧浏览器完成操作，现将浏览器控制权交回给你（当前标签页：${pageDesc}，共 ${tabCount} 个标签页），请继续刚才的任务。`,
+                  [],
+                  false
+                );
+              }
+            }}
+          />
+        );
+      })}
 
       {/* Right-Click Context Menu for Files & Web Links */}
       {linkContextMenu && (

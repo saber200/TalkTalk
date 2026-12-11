@@ -683,6 +683,7 @@ function startBrowserBridgeServer() {
         });
         mainWindow.webContents.send("browser-cmd", {
           reqId,
+          sessionId: String(parsed.sessionId || "").trim(),
           action: String(parsed.action || ""),
           params: parsed.params || {},
         });
