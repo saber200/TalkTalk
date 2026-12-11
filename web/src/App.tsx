@@ -2569,24 +2569,60 @@ export default function App() {
           }}
           className="space-y-3"
         >
-          <input
-            type="text"
-            value={addProjectName}
-            onChange={(e) => setAddProjectName(e.target.value)}
-            maxLength={64}
-            autoFocus
-            required
-            placeholder="项目名称（例如 TalkTalk、幕间）"
-            className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
-          />
-          <input
-            type="text"
-            value={addProjectPath}
-            onChange={(e) => setAddProjectPath(e.target.value)}
-            maxLength={512}
-            placeholder="可选：项目目录路径（如 ~/Desktop/TalkTalk）"
-            className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
-          />
+          <div className="space-y-2">
+            {Boolean(
+              (window as unknown as { talktalkDesktop?: { pickDirectory?: unknown } })
+                .talktalkDesktop?.pickDirectory
+            ) && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const desktopApi = (
+                    window as unknown as {
+                      talktalkDesktop?: {
+                        pickDirectory?: () => Promise<{
+                          canceled?: boolean;
+                          path?: string;
+                          name?: string;
+                          error?: string;
+                        }>;
+                      };
+                    }
+                  ).talktalkDesktop;
+                  const res = await desktopApi?.pickDirectory?.();
+                  if (!res || res.canceled) return;
+                  if (res.path) {
+                    setAddProjectPath(res.path);
+                    if (!addProjectName.trim() && res.name) {
+                      setAddProjectName(res.name);
+                    }
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <FolderOpen size={15} strokeWidth={1.85} />
+                <span>{addProjectPath ? "重新选择本地文件夹" : "选择本地文件夹…"}</span>
+              </button>
+            )}
+            <input
+              type="text"
+              value={addProjectName}
+              onChange={(e) => setAddProjectName(e.target.value)}
+              maxLength={64}
+              autoFocus
+              required
+              placeholder="项目名称（选完文件夹自动填入，可自定义）"
+              className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
+            />
+            <input
+              type="text"
+              value={addProjectPath}
+              onChange={(e) => setAddProjectPath(e.target.value)}
+              maxLength={512}
+              placeholder="可选：项目目录路径（点击上方按钮选择）"
+              className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13px] text-[var(--text-secondary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
+            />
+          </div>
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"

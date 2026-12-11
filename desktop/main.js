@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, Notification, powerSaveBlocker, session, Tray, nativeImage, shell, webContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, session, Tray, nativeImage, shell, webContents } from "electron";
 
 const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
@@ -421,6 +421,27 @@ function refreshTrayMenu() {
 }
 
 // ---- Native Desktop Notifications & App Preferences IPC (macOS & Windows) ----
+ipcMain.handle("talktalk:pick-directory", async () => {
+  try {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(win, {
+      title: "选择项目本地文件夹",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    const dirPath = res.filePaths[0];
+    return {
+      canceled: false,
+      path: dirPath,
+      name: path.basename(dirPath),
+    };
+  } catch (err) {
+    return { canceled: true, error: err?.message || "打开文件夹选择器失败" };
+  }
+});
+
 ipcMain.handle("talktalk:update-app-prefs", (_event, prefs = {}) => {
   try {
     if (typeof prefs.preventSleep === "boolean") {

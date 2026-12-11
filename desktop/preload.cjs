@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld("talktalkDesktop", {
   showNotification: (payload) => ipcRenderer.invoke("talktalk:notify", payload),
   clearUnreadBadge: () => ipcRenderer.send("talktalk:clear-badge"),
   updateAppPrefs: (prefs) => ipcRenderer.invoke("talktalk:update-app-prefs", prefs),
+  pickDirectory: () => ipcRenderer.invoke("talktalk:pick-directory"),
   onNotificationClick: (handler) => {
     const listener = (_event, payload) => handler(payload);
     ipcRenderer.on("talktalk:focus-session", listener);
