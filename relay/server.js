@@ -1429,16 +1429,40 @@ function clipText(text, maxLen) {
   return s.slice(0, Math.max(0, maxLen - 1)).trimEnd() + "…";
 }
 
+function formatMessageForHandoff(m) {
+  const cleaned = sanitizeTextForHandoff(m?.text);
+  const atts = Array.isArray(m?.attachments) ? m.attachments : [];
+  if (atts.length === 0) return cleaned;
+  const names = atts.map((a) => a?.filename || "image").join(", ");
+  const imgTag = `[附带 ${atts.length} 张图片: ${names}]`;
+  return cleaned ? `${cleaned} ${imgTag}` : imgTag;
+}
+
 function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
   const valid = (Array.isArray(rawMessages) ? rawMessages : []).filter(
     (m) =>
       m &&
       (m.role === "user" || m.role === "assistant") &&
       !m.streaming &&
-      String(m.text || "").trim().length > 0
+      (String(m.text || "").trim().length > 0 ||
+        (Array.isArray(m.attachments) && m.attachments.length > 0))
   );
 
-  const originalChars = valid.reduce((sum, m) => sum + String(m.text || "").length, 0);
+  // Collect up to 4 most recent image attachments so the target assistant can inspect them directly
+  const collectedAttachments = [];
+  const seenAttIds = new Set();
+  for (let i = valid.length - 1; i >= 0 && collectedAttachments.length < 4; i--) {
+    const atts = Array.isArray(valid[i].attachments) ? valid[i].attachments : [];
+    for (let j = atts.length - 1; j >= 0 && collectedAttachments.length < 4; j--) {
+      const att = atts[j];
+      const key = att?.id || att?.url;
+      if (!key || seenAttIds.has(key)) continue;
+      seenAttIds.add(key);
+      collectedAttachments.unshift(att);
+    }
+  }
+
+  const originalChars = valid.reduce((sum, m) => sum + formatMessageForHandoff(m).length, 0);
   const seqFrom = valid.length > 0 ? valid[0].seq || 1 : 0;
   const seqTo = valid.length > 0 ? valid[valid.length - 1].seq || valid.length : 0;
 
@@ -1450,6 +1474,7 @@ function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
       originalChars: 0,
       compressedChars: 0,
       savedPercent: 0,
+      attachments: [],
       seqRange: { from: 0, to: 0 },
     };
   }
@@ -1466,7 +1491,7 @@ function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
   let keyPointsBudget = 560;
   for (const m of middleMsgs) {
     if (keyPoints.length >= 6 || keyPointsBudget <= 60) break;
-    const cleaned = sanitizeTextForHandoff(m.text);
+    const cleaned = formatMessageForHandoff(m);
     const lines = cleaned
       .split("\n")
       .map((l) => l.replace(/^[-*•\d.)\s#]+/, "").trim())
@@ -1490,7 +1515,7 @@ function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
   sections.push(`【交接概况】${sourceMetaParts.join(" · ")}`);
 
   if (!recentIds.has(firstUser.id)) {
-    const firstClean = sanitizeTextForHandoff(firstUser.text);
+    const firstClean = formatMessageForHandoff(firstUser);
     sections.push(`【起因背景】\n老板：${clipText(firstClean, 220)}`);
   }
 
@@ -1500,7 +1525,7 @@ function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
 
   const recentLines = recentMsgs.map((m) => {
     const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
-    const cleaned = sanitizeTextForHandoff(m.text);
+    const cleaned = formatMessageForHandoff(m);
     const maxPerMsg = m.role === "user" ? 220 : 280;
     return `- **${speaker}**：${clipText(cleaned, maxPerMsg)}`;
   });
@@ -1528,6 +1553,7 @@ function compressSessionForHandoff(sourceSession, rawMessages, note = "") {
     originalChars,
     compressedChars,
     savedPercent,
+    attachments: collectedAttachments,
     seqRange: { from: seqFrom, to: seqTo },
   };
 }
@@ -3067,7 +3093,7 @@ function handleClientEvent(ws, user, msg) {
     if (targetSessionMode === "existing") {
       if (msg.targetSessionId) {
         const explicit = findSession(msg.targetSessionId);
-        if (explicit && explicit.kind === "assistant" && explicit.botId === targetBot.id) {
+        if (explicit && explicit.kind === "assistant" && explicit.botId === targetBot.id && !explicit.archived) {
           targetSess = explicit;
         }
       }
@@ -3118,6 +3144,7 @@ function handleClientEvent(ws, user, msg) {
       roomId: targetSess.id,
       role: "user",
       text: `[会话移交 #${handoffId}] 来自「${sourceSess.title || "未命名会话"}」\n\n${compressed.summary}`,
+      attachments: compressed.attachments.length > 0 ? compressed.attachments : undefined,
       handoff: handoffCardData,
       createdAt: now,
     });
@@ -3173,6 +3200,7 @@ function handleClientEvent(ws, user, msg) {
       userText: handoffPrompt,
       userSeq: cardMsg.seq,
       senderLabel: "老板",
+      attachments: compressed.attachments,
       interrupt: true,
     });
 

@@ -578,7 +578,11 @@ export function Sidebar({
 
   const countAssistantSessions = (botId: string, nodeId: string | null) =>
     sessions.filter(
-      (s) => s.kind === "assistant" && s.botId === botId && (s.nodeId || null) === nodeId
+      (s) =>
+        s.kind === "assistant" &&
+        s.botId === botId &&
+        !s.archived &&
+        (s.nodeId || null) === nodeId
     ).length;
 
   const tabIndicators = useMemo(() => {

@@ -541,7 +541,8 @@ export const MessageList = memo(
               );
             }
             const imgs = Array.isArray(msg.attachments) ? msg.attachments : [];
-            const selectable = Boolean(String(msg.text || "").trim().length > 0 && onEnterSelectMode);
+            const hasContent = String(msg.text || "").trim().length > 0 || imgs.length > 0;
+            const selectable = Boolean(hasContent && onEnterSelectMode);
             const isSelected = selectedSet.has(msg.id);
             const pressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", selectable);
             return (
@@ -578,7 +579,10 @@ export const MessageList = memo(
                 )}
                 <div className="flex min-w-0 flex-1 flex-col items-end">
                 {imgs.length > 0 && (
-                  <div className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-2 md:max-w-[72%]">
+                  <div
+                    {...pressHandlers}
+                    className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-2 md:max-w-[72%]"
+                  >
                     {imgs.map((att) => {
                       const imgSrc = `${apiUrl(att.url)}?token=${encodeURIComponent(token)}`;
                       return (
@@ -625,8 +629,11 @@ export const MessageList = memo(
           // Assistant / Workspace reply
           const displayBotId = msg.botId || "workspace";
           const displayName = msg.botName || "工作台";
+          const aiImgs = Array.isArray(msg.attachments) ? msg.attachments : [];
           const aiSelectable = Boolean(
-            !msg.streaming && String(msg.text || "").trim().length > 0 && onEnterSelectMode
+            !msg.streaming &&
+              (String(msg.text || "").trim().length > 0 || aiImgs.length > 0) &&
+              onEnterSelectMode
           );
           const aiSelected = selectedSet.has(msg.id);
           const aiPressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", aiSelectable);

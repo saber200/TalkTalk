@@ -2746,12 +2746,14 @@ export default function App() {
                   (m) =>
                     (m.role === "user" || m.role === "assistant") &&
                     !m.streaming &&
-                    String(m.text || "").trim().length > 0
+                    (String(m.text || "").trim().length > 0 ||
+                      (Array.isArray(m.attachments) && m.attachments.length > 0))
                 ).length
               : 0
         }
         bots={bots}
         sessions={sessions}
+        currentNodeId={selectedNodeId}
         onConfirm={(payload) => {
           if (!connected) {
             pushToast("当前未连接到中继服务，请稍后重试", "error");
