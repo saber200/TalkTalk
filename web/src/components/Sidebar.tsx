@@ -627,12 +627,12 @@ export function Sidebar({
         ref={drawerRef}
         style={{
           ["--sidebar-w" as string]: `${desktopCollapsed ? 0 : desktopWidth}px`,
+          transform: open ? "translate3d(0px, 0, 0)" : "translate3d(-100%, 0, 0)",
           willChange: "transform",
         }}
         className={cn(
-          "fixed inset-y-0 left-0 z-40 flex w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:relative md:w-[var(--sidebar-w)] md:translate-x-0",
+          "tt-sidebar-drawer fixed inset-y-0 left-0 z-40 flex w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] md:relative md:w-[var(--sidebar-w)]",
           !resizing && "md:transition-all md:duration-250 md:ease-out",
-          open ? "translate-x-0" : "-translate-x-full",
           desktopCollapsed && "md:overflow-hidden md:border-r-0 md:opacity-0"
         )}
       >

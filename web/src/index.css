@@ -82,6 +82,14 @@ body,
   }
 }
 
+/* Desktop always shows sidebar at natural position regardless of mobile swipe transform */
+@media (min-width: 768px) {
+  .tt-sidebar-drawer {
+    transform: none !important;
+    box-shadow: none !important;
+  }
+}
+
 /* Custom ultra-clean scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
