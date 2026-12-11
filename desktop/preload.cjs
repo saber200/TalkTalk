@@ -11,4 +11,11 @@ contextBridge.exposeInMainWorld("talktalkDesktop", {
     ipcRenderer.send("browser-cmd-result", payload);
   },
   captureWebview: (webContentsId) => ipcRenderer.invoke("browser-capture-webview", webContentsId),
+  showNotification: (payload) => ipcRenderer.invoke("talktalk:notify", payload),
+  clearUnreadBadge: () => ipcRenderer.send("talktalk:clear-badge"),
+  onNotificationClick: (handler) => {
+    const listener = (_event, payload) => handler(payload);
+    ipcRenderer.on("talktalk:focus-session", listener);
+    return () => ipcRenderer.removeListener("talktalk:focus-session", listener);
+  },
 });

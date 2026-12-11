@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, session, Tray, nativeImage, shell, webContents } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, Notification, session, Tray, nativeImage, shell, webContents } from "electron";
 
 const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
@@ -98,6 +98,26 @@ let isQuitting = false;
 let runnerState = "stopped"; // "running" | "starting" | "paused" | "stopped"
 
 app.setName("TalkTalk");
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.talktalk.desktop");
+}
+
+let unreadNotificationCount = 0;
+const activeNotifications = new Set();
+
+function clearUnreadBadge() {
+  unreadNotificationCount = 0;
+  if (process.platform === "darwin" && app.dock) {
+    try {
+      app.dock.setBadge("");
+    } catch {}
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.flashFrame(false);
+    } catch {}
+  }
+}
 
 // Single instance lock so double-clicking desktop icon won't spawn duplicate runners
 const gotLock = app.requestSingleInstanceLock();
@@ -274,6 +294,11 @@ function createWindow() {
     return { action: "deny" };
   });
 
+  // Clear unread badge / taskbar flash whenever user returns to TalkTalk
+  mainWindow.on("focus", () => {
+    clearUnreadBadge();
+  });
+
   // Hide to tray when closing window so built-in runner stays online silently
   mainWindow.on("close", (e) => {
     if (!isQuitting) {
@@ -369,6 +394,77 @@ function refreshTrayMenu() {
   tray.setToolTip(`TalkTalk (${statusLabel})`);
   tray.setContextMenu(menu);
 }
+
+// ---- Native Desktop Notifications (macOS & Windows) ----
+ipcMain.on("talktalk:clear-badge", () => {
+  clearUnreadBadge();
+});
+
+ipcMain.handle("talktalk:notify", (_event, payload = {}) => {
+  try {
+    if (!Notification.isSupported()) {
+      return { ok: false, error: "系统不支持原生通知" };
+    }
+    const isWindowFocused = Boolean(
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()
+    );
+    const force = Boolean(payload.force);
+    if (!force && isWindowFocused) {
+      return { ok: true, skipped: true };
+    }
+
+    const title = String(payload.title || "TalkTalk").slice(0, 80);
+    const body = String(payload.body || "").slice(0, 180);
+    const iconPath = fs.existsSync(MAC_DOCK_ICON_PATH) ? MAC_DOCK_ICON_PATH : ICON_PATH;
+    const notifIcon =
+      process.platform !== "darwin" && fs.existsSync(iconPath)
+        ? nativeImage.createFromPath(iconPath)
+        : undefined;
+
+    const notif = new Notification({
+      title,
+      body,
+      ...(notifIcon ? { icon: notifIcon } : {}),
+      silent: Boolean(payload.silent),
+    });
+
+    activeNotifications.add(notif);
+    const cleanup = () => activeNotifications.delete(notif);
+    notif.on("close", cleanup);
+    notif.on("failed", cleanup);
+    notif.on("click", () => {
+      cleanup();
+      createWindow();
+      clearUnreadBadge();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("talktalk:focus-session", {
+          sessionId: payload.sessionId || "",
+          openDevices: Boolean(payload.openDevices),
+        });
+      }
+    });
+
+    notif.show();
+
+    if (!isWindowFocused) {
+      unreadNotificationCount += 1;
+      if (process.platform === "darwin" && app.dock) {
+        try {
+          app.dock.setBadge(String(unreadNotificationCount));
+          app.dock.bounce("informational");
+        } catch {}
+      } else if (process.platform === "win32" && mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          mainWindow.flashFrame(true);
+        } catch {}
+      }
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "通知发送失败" };
+  }
+});
 
 // ---- Localhost-only Browser Control Bridge (127.0.0.1:3108) ----
 const pendingBrowserCmds = new Map();

@@ -150,7 +150,6 @@ export function Sidebar({
   const startWidthRef = useRef(desktopWidth);
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [expandedIdleProjects, setExpandedIdleProjects] = useState<Record<string, boolean>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
 
   const archivedSessions = useMemo(
@@ -217,7 +216,6 @@ export function Sidebar({
           path?: string;
           sessions: SessionInfo[];
         }>,
-        idleProjects: [] as Array<{ key: string; name: string; path?: string }>,
         archived: [] as SessionInfo[],
       };
     }
@@ -271,14 +269,6 @@ export function Sidebar({
       });
     }
 
-    const idleProjects = registeredProjects
-      .filter((p) => !byProject.has(p.name))
-      .map((p) => ({
-        key: `${currentDevice.nodeId}::idle::${p.name}`,
-        name: p.name,
-        path: p.path,
-      }));
-
     const archived = archivedSessions.filter(
       (s) => (s.nodeId || fallbackNodeId) === currentDevice.nodeId
     );
@@ -286,7 +276,6 @@ export function Sidebar({
     return {
       nodeId: currentDevice.nodeId,
       activeProjects,
-      idleProjects,
       archived,
     };
   }, [currentDevice, deviceGroups, workspaceSessions, archivedSessions, projectsByNode]);
@@ -601,8 +590,7 @@ export function Sidebar({
                 </div>
               ) : (
                 <div className="space-y-1">
-                  {currentDeviceWorkspace.activeProjects.length === 0 &&
-                    currentDeviceWorkspace.idleProjects.length === 0 && (
+                  {currentDeviceWorkspace.activeProjects.length === 0 && (
                       <div className="px-2.5 py-4 text-center text-[12px] text-[var(--text-muted)]">
                         当前设备暂无会话，点上方「新建会话」开始
                       </div>
@@ -761,54 +749,6 @@ export function Sidebar({
                             </div>
                           );
                         })}
-
-                        {/* Scanned / registered projects without sessions yet */}
-                        {currentDeviceWorkspace.idleProjects.length > 0 && (
-                          <div className="pt-0.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedIdleProjects((prev) => ({
-                                  ...prev,
-                                  [currentDevice.nodeId]: !prev[currentDevice.nodeId],
-                                }))
-                              }
-                              className="flex w-full items-center gap-1.5 rounded-[10px] px-2 py-1 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)]/50 hover:text-[var(--text-secondary)]"
-                            >
-                              {expandedIdleProjects[currentDevice.nodeId] ? (
-                                <ChevronDown size={12} />
-                              ) : (
-                                <ChevronRight size={12} />
-                              )}
-                              <span>本机项目 ({currentDeviceWorkspace.idleProjects.length})</span>
-                            </button>
-
-                            {expandedIdleProjects[currentDevice.nodeId] && (
-                              <div className="mt-0.5 space-y-0.5 pl-2">
-                                {currentDeviceWorkspace.idleProjects.map((p) => (
-                                  <button
-                                    key={p.key}
-                                    type="button"
-                                    onClick={() => {
-                                      onCreateWorkspaceSession(currentDevice.nodeId, p.name, p.path || null);
-                                      onClose();
-                                    }}
-                                    title={p.path ? `${p.path} · 点击新建会话` : "点击新建会话"}
-                                    className="group/idle flex w-full items-center gap-1.5 rounded-[10px] px-2 py-1.5 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)]/70 hover:text-[var(--text-primary)]"
-                                  >
-                                    <Folder size={12.5} strokeWidth={1.7} className="shrink-0" />
-                                    <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                                    <Plus
-                                      size={12}
-                                      strokeWidth={2}
-                                      className="shrink-0 opacity-0 transition-opacity group-hover/idle:opacity-100"
-                                    />
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        )}
                 </div>
               )}
 

@@ -21,7 +21,7 @@ import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import type { DocViewerTarget } from "@/components/DocViewerDialog";
 import { MarkdownContent, type LinkContextInfo } from "@/components/MarkdownContent";
 import { MediaAttachments } from "@/components/MediaAttachments";
-import { apiUrl, cn, formatTime } from "@/lib/utils";
+import { apiUrl, cn, copyTextToClipboard, formatTime } from "@/lib/utils";
 import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
 
 interface MessageListProps {
@@ -160,12 +160,10 @@ function CopyMsgButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
     }
   };
 
@@ -998,11 +996,7 @@ export const MessageList = memo(
               <button
                 type="button"
                 onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(bubbleMenu.text);
-                  } catch {
-                    // ignore clipboard errors
-                  }
+                  await copyTextToClipboard(bubbleMenu.text);
                   setBubbleMenu(null);
                 }}
                 className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"

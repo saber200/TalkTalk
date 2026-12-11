@@ -37,7 +37,6 @@ import type {
   CloudSkillInfo,
   DeviceInfo,
   ModelInfo,
-  PluginComposerTool,
   QueuedMessageItem,
   RunnerNode,
   SessionInfo,
@@ -126,7 +125,6 @@ interface ComposerProps {
   onStop: () => void;
   token: string;
   cloudSkills: CloudSkillInfo[];
-  pluginTools?: PluginComposerTool[];
   attachments: ChatAttachment[];
   onAddAttachment: (att: ChatAttachment) => void;
   onRemoveAttachment: (id: string) => void;
@@ -230,7 +228,6 @@ export function Composer({
   onStop,
   token,
   cloudSkills,
-  pluginTools = [],
   attachments,
   onAddAttachment,
   onRemoveAttachment,
@@ -854,32 +851,6 @@ export function Composer({
               <ImagePlus size={14.5} strokeWidth={1.8} />
             </button>
 
-            {/* Plugin Slot: composer.tools */}
-            {pluginTools.map((tool) => (
-              <button
-                key={tool.id}
-                type="button"
-                disabled={!connected || !session}
-                title={tool.description || tool.label}
-                onClick={() => {
-                  const nextVal = value.trim()
-                    ? `${tool.promptTemplate}${value}`
-                    : tool.promptTemplate;
-                  onChange(nextVal);
-                  requestAnimationFrame(() => {
-                    const el = textareaRef.current;
-                    if (el) {
-                      el.focus();
-                      el.setSelectionRange(nextVal.length, nextVal.length);
-                    }
-                  });
-                }}
-                className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-              >
-                <Sparkles size={11.5} strokeWidth={1.85} className="opacity-75" />
-                <span>{tool.label}</span>
-              </button>
-            ))}
             {/* Workspace Mode: Invoke Assistant Ability Selector */}
             {session?.kind === "workspace" && (
               <div className="inline-flex items-center">

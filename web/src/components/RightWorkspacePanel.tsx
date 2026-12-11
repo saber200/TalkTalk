@@ -34,7 +34,7 @@ import {
   buildScrollScript,
   buildTypeScript,
 } from "@/lib/browserAgentScripts";
-import { apiUrl, cn } from "@/lib/utils";
+import { apiUrl, cn, copyTextToClipboard } from "@/lib/utils";
 import type { PluginRightPanelTab } from "@/types";
 
 export type RightPanelMode = "doc" | "browser" | string;
@@ -381,11 +381,11 @@ export const RightWorkspacePanel = forwardRef<
 
   const handleCopyDoc = async () => {
     if (!doc?.content) return;
-    try {
-      await navigator.clipboard.writeText(doc.content);
+    const ok = await copyTextToClipboard(doc.content);
+    if (ok) {
       setCopiedDoc(true);
       setTimeout(() => setCopiedDoc(false), 1800);
-    } catch {}
+    }
   };
 
   const handleDownloadDoc = () => {

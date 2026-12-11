@@ -37,7 +37,7 @@ import {
 } from "@/components/RightWorkspacePanel";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
-import { apiUrl, cleanNodeName, cn } from "@/lib/utils";
+import { apiUrl, cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
 import type {
   BotInfo,
   ChatAttachment,
@@ -50,7 +50,6 @@ import type {
   ModelProviderInfo,
   NodeAccountsState,
   PendingPairing,
-  PluginComposerTool,
   PluginHeaderAction,
   PluginInfo,
   PluginRightPanelTab,
@@ -187,6 +186,68 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const knownPairingIdsRef = useRef<Set<string>>(new Set());
+
+  const summarizeForNotify = useCallback((raw?: string | null) => {
+    const clean = String(raw || "")
+      .replace(/```[\s\S]*?```/g, "[代码块]")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_~#>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) return "任务已处理完毕，点击查看详情";
+    return clean.length > 96 ? `${clean.slice(0, 96)}…` : clean;
+  }, []);
+
+  const notifyDesktop = useCallback(
+    (payload: {
+      title: string;
+      body: string;
+      sessionId?: string;
+      force?: boolean;
+      openDevices?: boolean;
+      silent?: boolean;
+    }) => {
+      const desktopApi = (window as unknown as {
+        talktalkDesktop?: {
+          showNotification?: (p: {
+            title: string;
+            body: string;
+            sessionId?: string;
+            force?: boolean;
+            openDevices?: boolean;
+            silent?: boolean;
+          }) => Promise<unknown>;
+        };
+      }).talktalkDesktop;
+
+      if (desktopApi?.showNotification) {
+        desktopApi.showNotification(payload).catch(() => {});
+        return;
+      }
+
+      // Fallback for HTTPS/localhost browser tabs
+      try {
+        if (
+          typeof Notification !== "undefined" &&
+          Notification.permission === "granted" &&
+          (payload.force || document.hidden)
+        ) {
+          new Notification(payload.title, { body: payload.body });
+        }
+      } catch {
+        // ignore browser notification errors
+      }
+    },
+    []
+  );
 
   // Theme sync
   useEffect(() => {
@@ -374,16 +435,6 @@ export default function App() {
     for (const p of activePlugins) {
       for (const act of p.ui?.headerActions || []) {
         out.push(act);
-      }
-    }
-    return out;
-  }, [activePlugins]);
-
-  const activePluginComposerTools = useMemo<PluginComposerTool[]>(() => {
-    const out: PluginComposerTool[] = [];
-    for (const p of activePlugins) {
-      for (const tool of p.ui?.composerTools || []) {
-        out.push(tool);
       }
     }
     return out;
@@ -619,7 +670,11 @@ export default function App() {
           setEngineStatusByNode(msg.engineStatusByNode || {});
           setNodes(msg.nodes || []);
           setDevices(msg.devices || []);
-          setPendingPairings(msg.pendingPairings || []);
+          const initPairings: PendingPairing[] = Array.isArray(msg.pendingPairings)
+            ? msg.pendingPairings
+            : [];
+          knownPairingIdsRef.current = new Set(initPairings.map((p) => p.pairId));
+          setPendingPairings(initPairings);
           setHistory(msg.history || {});
           return;
         }
@@ -664,16 +719,14 @@ export default function App() {
         }
 
         if (msg.type === "reminder_fired" && msg.reminder) {
-          pushToast(`⏰ 定时提醒：${msg.reminder.content || msg.reminder.title || "到点啦"}`, "info");
-          try {
-            if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-              new Notification("TalkTalk 定时提醒", {
-                body: msg.reminder.content || msg.reminder.title || "到点啦",
-              });
-            }
-          } catch {
-            // ignore notification errors
-          }
+          const content = msg.reminder.content || msg.reminder.title || "到点啦";
+          pushToast(`定时提醒：${content}`, "info");
+          notifyDesktop({
+            title: "TalkTalk · 定时提醒",
+            body: summarizeForNotify(content),
+            sessionId: msg.reminder.sessionId || "",
+            force: true,
+          });
           return;
         }
 
@@ -760,7 +813,21 @@ export default function App() {
 
         if (msg.type === "devices_update") {
           setDevices(msg.devices || []);
-          setPendingPairings(msg.pendingPairings || []);
+          const nextPairings: PendingPairing[] = Array.isArray(msg.pendingPairings)
+            ? msg.pendingPairings
+            : [];
+          for (const p of nextPairings) {
+            if (!knownPairingIdsRef.current.has(p.pairId)) {
+              notifyDesktop({
+                title: "新设备请求接入 TalkTalk",
+                body: `设备「${cleanNodeName(p.nodeName)}」正在等待审批`,
+                force: true,
+                openDevices: true,
+              });
+            }
+          }
+          knownPairingIdsRef.current = new Set(nextPairings.map((p) => p.pairId));
+          setPendingPairings(nextPairings);
           return;
         }
 
@@ -869,6 +936,20 @@ export default function App() {
               ),
             };
           });
+
+          // Trigger native Mac/Windows desktop notification when task finishes
+          // (Skipped automatically if TalkTalk window is focused on this exact session)
+          const sess = sessionsRef.current.find((s) => s.id === sid) || null;
+          const botId = sess?.kind === "assistant" ? sess.botId : sess?.invokeBotId;
+          const bot = botId ? botsRef.current.find((b) => b.id === botId) || null : null;
+          const senderName = bot?.name || (sess?.kind === "workspace" ? sess.title || "工作台" : "TalkTalk");
+          const isOtherSession = Boolean(sid && sid !== activeSessionIdRef.current);
+          notifyDesktop({
+            title: msg.error ? `${senderName} · 执行出错` : `${senderName} · 回复完成`,
+            body: summarizeForNotify(msg.text),
+            sessionId: sid,
+            force: isOtherSession,
+          });
           return;
         }
 
@@ -882,8 +963,33 @@ export default function App() {
         setConnected(false);
       });
     },
-    [pushToast, selectSession]
+    [pushToast, selectSession, notifyDesktop, summarizeForNotify]
   );
+
+  // Clicking a Mac/Windows native notification jumps straight to that session or devices modal
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        onNotificationClick?: (
+          cb: (payload: { sessionId?: string; openDevices?: boolean }) => void
+        ) => () => void;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.onNotificationClick) return;
+    return desktopApi.onNotificationClick((payload) => {
+      if (payload?.openDevices) {
+        setDevicesOpen(true);
+        return;
+      }
+      if (payload?.sessionId) {
+        const target = sessionsRef.current.find((s) => s.id === payload.sessionId);
+        if (target) {
+          setMainView("chat");
+          selectSession(target, true);
+        }
+      }
+    });
+  }, [selectSession]);
 
   // Initial auth bootstrap
   useEffect(() => {
@@ -1848,7 +1954,6 @@ export default function App() {
             }}
             token={token}
             cloudSkills={filteredCloudSkills}
-            pluginTools={activePluginComposerTools}
             attachments={pendingAttachments}
             onAddAttachment={(att) =>
               setPendingAttachments((prev) => (prev.length < 4 ? [...prev, att] : prev))
@@ -1991,7 +2096,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const clean = cleanFilePathForDisplay(linkContextMenu.info.href);
-                  navigator.clipboard.writeText(clean).catch(() => {});
+                  void copyTextToClipboard(clean);
                   pushToast("已复制文件路径", "info");
                   setLinkContextMenu(null);
                 }}
@@ -2028,7 +2133,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(linkContextMenu.info.href).catch(() => {});
+                  void copyTextToClipboard(linkContextMenu.info.href);
                   pushToast("已复制链接地址", "info");
                   setLinkContextMenu(null);
                 }}
@@ -2256,11 +2361,19 @@ export default function App() {
             e.preventDefault();
             const name = addProjectName.trim();
             if (!addProjectNodeId || !name || !connected) return;
+            const projPath = addProjectPath.trim();
             sendWs({
               type: "add_project",
               nodeId: addProjectNodeId,
               name,
-              path: addProjectPath.trim(),
+              path: projPath,
+            });
+            sendWs({
+              type: "create_session",
+              kind: "workspace",
+              nodeId: addProjectNodeId,
+              project: name,
+              projectPath: projPath || null,
             });
             setAddProjectNodeId(null);
           }}
