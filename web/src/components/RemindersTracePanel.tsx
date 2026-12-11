@@ -8,14 +8,17 @@ import {
   Plus,
   Repeat,
   RotateCcw,
+  Sparkles,
   Trash2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { ReminderItem, SessionInfo } from "@/types";
+import type { ProactiveBrainState, ReminderItem, SessionInfo } from "@/types";
 
 interface RemindersTracePanelProps {
   reminders: ReminderItem[];
+  proactive: ProactiveBrainState | null;
   sessions: SessionInfo[];
   activeSession: SessionInfo | null;
   searchQuery: string;
@@ -31,6 +34,11 @@ interface RemindersTracePanelProps {
   onReopen: (reminderId: string, triggerAt?: number) => void;
   onCancel: (reminderId: string) => void;
   onDelete: (reminderId: string) => void;
+  onToggleProactive: (enabled: boolean) => void;
+  onRunProactiveSweep: () => void;
+  onCompleteOpenLoop: (loopId: string) => void;
+  onDismissOpenLoop: (loopId: string) => void;
+  onDeleteOpenLoop: (loopId: string) => void;
   onJumpToSession: (sessionId: string) => void;
 }
 
@@ -73,6 +81,7 @@ const STATUS_META: Record<
 
 export function RemindersTracePanel({
   reminders,
+  proactive,
   sessions,
   activeSession,
   searchQuery,
@@ -81,6 +90,11 @@ export function RemindersTracePanel({
   onReopen,
   onCancel,
   onDelete,
+  onToggleProactive,
+  onRunProactiveSweep,
+  onCompleteOpenLoop,
+  onDismissOpenLoop,
+  onDeleteOpenLoop,
   onJumpToSession,
 }: RemindersTracePanelProps) {
   const [statusFilter, setStatusFilter] = useState<ReminderStatusFilter>("all");
@@ -142,6 +156,126 @@ export function RemindersTracePanel({
   return (
     <div className="h-full overflow-y-auto px-4 py-5 md:px-8">
       <div className="mx-auto flex w-full max-w-[900px] flex-col gap-5">
+        {/* Muse Proactive Brain · Open Loops Control Panel */}
+        <div className="rounded-[20px] border border-violet-500/25 bg-gradient-to-br from-violet-500/[0.08] to-indigo-500/[0.04] p-4 backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <Sparkles size={15} className="text-violet-300" />
+                <span className="text-[14px] font-semibold text-white">
+                  Muse 主动大脑 · 未闭环状态表（Open Loops）
+                </span>
+                <span
+                  className={cn(
+                    "rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                    proactive?.enabled !== false
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : "bg-white/10 text-zinc-400"
+                  )}
+                >
+                  {proactive?.enabled !== false ? "每 30 分钟作息护栏巡检中" : "已暂停"}
+                </span>
+              </div>
+              <div className="text-[12px] text-zinc-400">
+                自动从助理对话感知未闭环事项，经 DeepSeek 门控高分放行后（≥8/10）才带着干货主动找你，队列空零消耗。
+                {proactive?.lastSweepResult ? ` · 最近巡检：${proactive.lastSweepResult}` : ""}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onRunProactiveSweep}
+                className="inline-flex h-8 items-center gap-1 rounded-full border border-violet-400/35 bg-violet-500/18 px-3 text-[12px] font-medium text-violet-100 transition-colors hover:bg-violet-500/30"
+              >
+                <Zap size={12.5} />
+                <span>立即巡检</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleProactive(!(proactive?.enabled !== false))}
+                className="inline-flex h-8 items-center rounded-full border border-white/15 bg-white/8 px-3 text-[12px] text-zinc-200 transition-colors hover:bg-white/15"
+              >
+                {proactive?.enabled !== false ? "暂停" : "开启"}
+              </button>
+            </div>
+          </div>
+
+          {proactive && proactive.loops.length > 0 ? (
+            <div className="mt-3.5 grid gap-2 sm:grid-cols-2">
+              {proactive.loops.slice(0, 8).map((loop) => (
+                <div
+                  key={loop.id}
+                  className={cn(
+                    "flex flex-col justify-between gap-2 rounded-[14px] border p-3 text-[12px]",
+                    loop.status === "open"
+                      ? "border-white/12 bg-[#0b1126]/80"
+                      : "border-white/6 bg-white/[0.02] opacity-65"
+                  )}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={cn(
+                          "font-medium text-white",
+                          loop.status === "done" && "line-through text-zinc-400"
+                        )}
+                      >
+                        {loop.title}
+                      </span>
+                      <span className="shrink-0 rounded-full bg-violet-500/15 px-2 py-0.5 text-[10.5px] text-violet-300">
+                        {loop.timeWindow} · {loop.urgency}/10
+                      </span>
+                    </div>
+                    <p className="line-clamp-2 text-[11.5px] text-zinc-400">{loop.summary}</p>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-zinc-500">
+                    <span>
+                      {loop.status === "open"
+                        ? `待跟进${loop.pingCount ? ` · 已触达 ${loop.pingCount} 次` : ""}`
+                        : loop.status === "done"
+                          ? "已闭环"
+                          : "已忽略"}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {loop.status === "open" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onCompleteOpenLoop(loop.id)}
+                            className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300 hover:bg-emerald-500/25"
+                          >
+                            已完成
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDismissOpenLoop(loop.id)}
+                            className="rounded-full bg-white/8 px-2 py-0.5 text-zinc-300 hover:bg-white/15"
+                          >
+                            忽略
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteOpenLoop(loop.id)}
+                        title="删除"
+                        className="rounded-full p-1 text-zinc-500 hover:text-red-400"
+                      >
+                        <Trash2 size={11.5} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-3 rounded-[12px] border border-dashed border-white/10 py-3 text-center text-[12px] text-zinc-500">
+              聊完天有未闭环事项时会自动浮现在这里，无需手动设闹钟
+            </div>
+          )}
+        </div>
+
         {/* Top Filter Bar + New Button */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">

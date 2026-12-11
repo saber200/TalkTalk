@@ -295,6 +295,40 @@ export interface ReminderCardMeta {
   firedAt: number;
 }
 
+export interface ProactiveCardMeta {
+  loopId: string;
+  title: string;
+  timeWindow: string;
+  score: number;
+}
+
+export interface OpenLoopItem {
+  id: string;
+  title: string;
+  summary: string;
+  timeWindow: string;
+  urgency: number;
+  suggestedPingHint?: string;
+  sourceSessionId?: string;
+  botId?: string;
+  sourceText?: string;
+  status: "open" | "done" | "dismissed";
+  pingCount?: number;
+  lastPingAt?: number | null;
+  cooldownUntil?: number | null;
+  createdAt: number;
+  updatedAt?: number;
+  completedAt?: number | null;
+}
+
+export interface ProactiveBrainState {
+  enabled: boolean;
+  activeHours: { start: number; end: number };
+  lastSweepAt?: number | null;
+  lastSweepResult?: string;
+  loops: OpenLoopItem[];
+}
+
 export interface ReminderHistoryEntry {
   action: "created" | "fired" | "completed" | "reopened" | "cancelled" | string;
   at: number;
@@ -338,6 +372,7 @@ export interface ChatMessage {
   autoReminder?: AutoReminderBadge;
   suggestedReminder?: SuggestedReminderBadge;
   reminderCard?: ReminderCardMeta;
+  proactiveCard?: ProactiveCardMeta;
   text: string;
   thinking?: string;
   attachments?: ChatAttachment[];

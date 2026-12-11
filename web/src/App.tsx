@@ -54,6 +54,7 @@ import type {
   PluginHeaderAction,
   PluginInfo,
   PluginRightPanelTab,
+  ProactiveBrainState,
   ProjectInfo,
   QueuedMessageItem,
   ReminderItem,
@@ -92,6 +93,7 @@ export default function App() {
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [proactive, setProactive] = useState<ProactiveBrainState | null>(null);
   const [providers, setProviders] = useState<ModelProviderInfo[]>([]);
   const [engineStatusByNode, setEngineStatusByNode] = useState<
     Record<string, Record<string, CliEngineStatus>>
@@ -285,6 +287,20 @@ export default function App() {
   const handleReopenReminder = useCallback(
     (reminderId: string, triggerAt?: number) => {
       sendWs({ type: "reopen_reminder", reminderId, triggerAt });
+    },
+    [sendWs]
+  );
+
+  const handleCompleteOpenLoop = useCallback(
+    (loopId: string) => {
+      sendWs({ type: "complete_open_loop", loopId });
+    },
+    [sendWs]
+  );
+
+  const handleDismissOpenLoop = useCallback(
+    (loopId: string) => {
+      sendWs({ type: "dismiss_open_loop", loopId });
     },
     [sendWs]
   );
@@ -613,6 +629,7 @@ export default function App() {
           setCloudSkills(Array.isArray(msg.cloudSkills) ? msg.cloudSkills : []);
           setPlugins(Array.isArray(msg.plugins) ? msg.plugins : []);
           setReminders(Array.isArray(msg.reminders) ? msg.reminders : []);
+          setProactive(msg.proactive || null);
           setAccountsByNode(msg.accountsByNode || {});
           setModels(msg.models || []);
           setProviders(Array.isArray(msg.providers) ? msg.providers : []);
@@ -636,6 +653,11 @@ export default function App() {
 
         if (msg.type === "reminders_update") {
           setReminders(Array.isArray(msg.reminders) ? msg.reminders : []);
+          return;
+        }
+
+        if (msg.type === "proactive_update") {
+          setProactive(msg.proactive || null);
           return;
         }
 
@@ -1428,6 +1450,7 @@ export default function App() {
             onBackToChat={() => setMainView("chat")}
             onToast={pushToast}
             reminders={reminders}
+            proactive={proactive}
             sessions={sessions}
             activeSession={activeSession}
             onCreateReminder={(payload) => sendWs({ type: "create_reminder", ...payload })}
@@ -1435,6 +1458,11 @@ export default function App() {
             onReopenReminder={handleReopenReminder}
             onCancelReminder={(reminderId) => sendWs({ type: "cancel_reminder", reminderId })}
             onDeleteReminder={(reminderId) => sendWs({ type: "delete_reminder", reminderId })}
+            onToggleProactive={(enabled) => sendWs({ type: "set_proactive_enabled", enabled })}
+            onRunProactiveSweep={() => sendWs({ type: "run_proactive_sweep" })}
+            onCompleteOpenLoop={handleCompleteOpenLoop}
+            onDismissOpenLoop={handleDismissOpenLoop}
+            onDeleteOpenLoop={(loopId) => sendWs({ type: "delete_open_loop", loopId })}
             onJumpToSession={(targetSessionId) => {
               const target = sessions.find((s) => s.id === targetSessionId);
               if (target) {
@@ -1785,6 +1813,8 @@ export default function App() {
             onDismissSuggestedReminder={handleDismissSuggestedReminder}
             onCompleteReminder={handleCompleteReminder}
             onReopenReminder={handleReopenReminder}
+            onCompleteOpenLoop={handleCompleteOpenLoop}
+            onDismissOpenLoop={handleDismissOpenLoop}
             onJumpToSession={(targetSessionId) => {
               const target = sessions.find((s) => s.id === targetSessionId);
               if (target) {

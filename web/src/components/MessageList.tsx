@@ -44,6 +44,8 @@ interface MessageListProps {
   onDismissSuggestedReminder?: (suggestionId: string, sessionId: string, messageId: string) => void;
   onCompleteReminder?: (reminderId: string) => void;
   onReopenReminder?: (reminderId: string) => void;
+  onCompleteOpenLoop?: (loopId: string) => void;
+  onDismissOpenLoop?: (loopId: string) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -304,6 +306,8 @@ export const MessageList = memo(
     onDismissSuggestedReminder,
     onCompleteReminder,
     onReopenReminder,
+    onCompleteOpenLoop,
+    onDismissOpenLoop,
   }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -735,6 +739,15 @@ export const MessageList = memo(
                     )}
                     style={{ boxShadow: "var(--shadow-soft)" }}
                   >
+                    {msg.proactiveCard && (
+                      <div className="mb-2 flex items-center gap-1.5 border-b border-violet-500/20 pb-1.5 text-[12px] font-medium text-violet-600 dark:text-violet-300">
+                        <Sparkles size={13} strokeWidth={2} />
+                        <span>主动跟进 · {msg.proactiveCard.title}</span>
+                        <span className="rounded-full bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-normal">
+                          {msg.proactiveCard.timeWindow}
+                        </span>
+                      </div>
+                    )}
                     {msg.reminderCard && (
                       <div className="mb-2 flex items-center gap-1.5 border-b border-amber-500/20 pb-1.5 text-[12px] font-medium text-amber-600 dark:text-amber-400">
                         <Bell size={13} strokeWidth={2} />
@@ -773,6 +786,35 @@ export const MessageList = memo(
                             nodeName={msg.nodeName}
                             token={token}
                           />
+                        )}
+                        {msg.proactiveCard && (onCompleteOpenLoop || onDismissOpenLoop) && (
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)]/70 pt-2">
+                            {onCompleteOpenLoop && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCompleteOpenLoop(msg.proactiveCard!.loopId);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+                              >
+                                <Check size={11.5} strokeWidth={2.2} />
+                                <span>已闭环</span>
+                              </button>
+                            )}
+                            {onDismissOpenLoop && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDismissOpenLoop(msg.proactiveCard!.loopId);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                              >
+                                <span>不再跟进</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                         {msg.reminderCard && (onCompleteReminder || onReopenReminder) && (
                           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)]/70 pt-2">

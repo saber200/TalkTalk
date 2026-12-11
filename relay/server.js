@@ -9,6 +9,7 @@ import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
 import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
 import { createModelProvidersManager } from "./model-providers.js";
+import { createProactiveBrain } from "./proactive-brain.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -1609,6 +1610,7 @@ const activeTasks = new Map();
 const pendingMediaRequests = new Map();
 const engineStatusByNode = {};
 const activeApiControllers = new Map();
+let lastAssistantUserChatAt = 0;
 
 const providersMgr = createModelProvidersManager({ dataDir: DATA_DIR });
 
@@ -1624,6 +1626,13 @@ function broadcastEngineStatus() {
   broadcastClients({
     type: "engine_status_update",
     engineStatusByNode,
+  });
+}
+
+function broadcastProactive(proactiveState) {
+  broadcastClients({
+    type: "proactive_update",
+    proactive: proactiveState,
   });
 }
 
@@ -1731,6 +1740,78 @@ const butler = createAssistantButler({
     });
   },
 });
+
+const proactiveBrain = createProactiveBrain({
+  dataDir: DATA_DIR,
+  getGatekeeperProvider: () => {
+    const ds = providersMgr.getProviderRawConfig("deepseek");
+    if (ds?.apiKey && String(ds.apiKey).trim()) {
+      return { baseUrl: ds.baseUrl || "https://api.deepseek.com/v1", apiKey: ds.apiKey.trim(), model: "deepseek-chat" };
+    }
+    const glm = providersMgr.getProviderRawConfig("glm");
+    if (glm?.apiKey && String(glm.apiKey).trim()) {
+      return { baseUrl: glm.baseUrl || "https://open.bigmodel.cn/api/paas/v4", apiKey: glm.apiKey.trim(), model: "glm-4.5-flash" };
+    }
+    return null;
+  },
+  getLastUserChatAt: () => lastAssistantUserChatAt,
+  onStateChanged: (st) => broadcastProactive(st),
+  onProactiveTrigger: async (loop, decision) => {
+    let targetSess = loop.sourceSessionId ? findSession(loop.sourceSessionId) : null;
+    if (!targetSess) {
+      targetSess =
+        sessionsList.find((s) => s.kind === "assistant" && s.botId === (loop.botId || "edith") && !s.archived) ||
+        sessionsList.find((s) => s.kind === "assistant" && !s.archived) ||
+        null;
+    }
+    if (!targetSess) return;
+    const recalled = await butler.recallForReminder({
+      content: `${loop.title} ${loop.summary}`,
+      sourceText: loop.sourceText || "",
+    });
+    const memBlock =
+      recalled.length > 0
+        ? recalled.map((l) => `- ${l}`).join("\n")
+        : "- （暂无额外关联历史记忆）";
+    const promptForAgent = [
+      "[Muse 主动大脑触发 · 主动敲门跟进]",
+      `未闭环事项：${loop.title}`,
+      `事项背景：${loop.summary}`,
+      `时间窗：${loop.timeWindow} · 触发理由（${decision.score}/10）：${decision.reason}`,
+      decision.angle ? `建议切入角度与准备内容：${decision.angle}` : "",
+      `云端 Hindsight 检索到的相关历史记忆：\n${memBlock}`,
+      "请你以小七（伊迪丝）平时自然活泼的口吻主动敲老板：",
+      "1. 像贴心私人助理一样自然顺口提起这件事（不要生硬说“系统门控触发”）；",
+      "2. 直接附上你提前整理好的行动要点、草稿或下一步选项，让老板扫一眼就能拍板；",
+      "3. 简短精炼，涉及花钱/外发/删除只给草稿请老板确认。",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const lockedNodeId = targetSess.nodeId || null;
+    const onlineRunner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(null);
+    const fallbackModel = !onlineRunner && providersMgr.getProviderRawConfig("deepseek")?.apiKey
+      ? "deepseek:deepseek-chat"
+      : null;
+
+    if (onlineRunner || fallbackModel) {
+      await dispatchTurn({
+        session: targetSess,
+        nodeId: onlineRunner ? onlineRunner.nodeId : null,
+        model: fallbackModel,
+        userText: promptForAgent,
+        senderLabel: "云端主动大脑",
+        interrupt: false,
+        proactiveCard: {
+          loopId: loop.id,
+          title: loop.title,
+          timeWindow: loop.timeWindow,
+          score: decision.score,
+        },
+      });
+    }
+  },
+});
 const pendingFileActionRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
@@ -1819,7 +1900,7 @@ function pickRunner(preferredNodeId) {
   return all.find((r) => /win|handheld|掌机/i.test(`${r.platform} ${r.nodeName}`)) || all[0];
 }
 
-async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null }) {
+async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null, proactiveCard = null }) {
   const lockedNodeId = session.nodeId || null;
   const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
@@ -1854,6 +1935,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     let recalledCount = 0;
 
     if (session.kind === "assistant" && senderLabel === "老板") {
+      lastAssistantUserChatAt = Date.now();
       if (butler.isConfirmYesText(userText)) {
         const pendingSug = butler.findLatestPendingSuggestionForSession(sessionId);
         if (pendingSug) {
@@ -1930,6 +2012,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
       model: effectiveModelId,
       recalledCount: recalledCount > 0 ? recalledCount : undefined,
       reminderCard: reminderCard || undefined,
+      proactiveCard: proactiveCard || undefined,
       autoReminder: (autoCreatedReminder || confirmedByReplyReminder)
         ? {
             id: (autoCreatedReminder || confirmedByReplyReminder).id,
@@ -2044,6 +2127,9 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
               broadcastClients({ type: "message_meta_update", sessionId, messageId, autoMemory });
             })
             .catch(() => {});
+          proactiveBrain
+            .analyzeTurnForOpenLoops({ session, userText, replyText: finalText })
+            .catch(() => {});
         }
       })
       .catch((err) => {
@@ -2122,6 +2208,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
   let recalledContext = "";
   let recalledCount = 0;
   if (session.kind === "assistant" && senderLabel === "老板") {
+    lastAssistantUserChatAt = Date.now();
     // A) Did boss just say "好/定吧/确认" to a pending reminder suggestion in this session?
     if (butler.isConfirmYesText(userText)) {
       const pendingSug = butler.findLatestPendingSuggestionForSession(sessionId);
@@ -2205,6 +2292,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
     reminderCard: reminderCard || undefined,
+    proactiveCard: proactiveCard || undefined,
     autoReminder: (autoCreatedReminder || confirmedByReplyReminder)
       ? {
           id: (autoCreatedReminder || confirmedByReplyReminder).id,
@@ -2773,6 +2861,13 @@ function handleRunnerEvent(runner, msg) {
         .catch((err) => {
           console.warn("[butler] async retain error:", err.message);
         });
+      proactiveBrain
+        .analyzeTurnForOpenLoops({
+          session: sess,
+          userText: task.userText,
+          replyText: finalText,
+        })
+        .catch(() => {});
     }
   }
 }
@@ -3314,6 +3409,45 @@ function handleClientEvent(ws, user, msg) {
     if (!task) return;
     const runner = runners.get(task.nodeId);
     if (runner) safeSend(runner.ws, { type: "cancel_task", taskId: task.taskId });
+    return;
+  }
+
+  if (msg.type === "set_proactive_enabled") {
+    proactiveBrain.setEnabled(Boolean(msg.enabled));
+    safeSend(ws, {
+      type: "toast",
+      level: "info",
+      text: msg.enabled ? "Muse 主动大脑已开启（每 30 分钟作息护栏巡检）" : "Muse 主动大脑已暂停",
+    });
+    return;
+  }
+
+  if (msg.type === "run_proactive_sweep") {
+    safeSend(ws, { type: "toast", level: "info", text: "正在运行主动大脑巡检评估..." });
+    proactiveBrain.runProactiveSweep({ manual: true }).then((res) => {
+      safeSend(ws, {
+        type: "toast",
+        level: res.triggered ? "success" : "info",
+        text: res.reason || (res.triggered ? "已触发主动跟进" : "当前暂无需打扰"),
+      });
+    });
+    return;
+  }
+
+  if (msg.type === "complete_open_loop" && msg.loopId) {
+    const done = proactiveBrain.updateLoopStatus(String(msg.loopId), "done", "老板手动标记已完成");
+    if (done) safeSend(ws, { type: "toast", level: "success", text: `已闭环：${done.title}` });
+    return;
+  }
+
+  if (msg.type === "dismiss_open_loop" && msg.loopId) {
+    const dis = proactiveBrain.updateLoopStatus(String(msg.loopId), "dismissed", "老板选择不再跟进");
+    if (dis) safeSend(ws, { type: "toast", level: "info", text: `已忽略：${dis.title}` });
+    return;
+  }
+
+  if (msg.type === "delete_open_loop" && msg.loopId) {
+    proactiveBrain.deleteLoop(String(msg.loopId));
     return;
   }
 
@@ -4689,6 +4823,7 @@ server.on("upgrade", (req, socket, head) => {
         sessions: publicSessions(),
         handoffs: publicHandoffs(),
         reminders: butler.publicReminders(),
+        proactive: proactiveBrain.publicState(),
         projects: projectsByNode,
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
@@ -4884,6 +5019,7 @@ io.on("connection", (rawSocket) => {
       sessions: publicSessions(),
       handoffs: publicHandoffs(),
       reminders: butler.publicReminders(),
+      proactive: proactiveBrain.publicState(),
       projects: projectsByNode,
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
@@ -4918,6 +5054,7 @@ io.on("connection", (rawSocket) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   butler.startHeartbeat();
+  proactiveBrain.startHeartbeat();
   console.log(`[relay] TalkTalk Relay listening on http://127.0.0.1:${PORT}${BASE_PATH}`);
   console.log(`[relay] Users initialized: ${users.length} | Bots: ${BOTS.map((b) => `${b.avatar} ${b.name}`).join(", ")}`);
 });

@@ -35,7 +35,7 @@ import {
 import { RemindersTracePanel } from "@/components/RemindersTracePanel";
 import { Dialog } from "@/components/ui/Dialog";
 import { apiUrl, cn } from "@/lib/utils";
-import type { MemoryEdge, MemoryGraphData, MemoryNode, ReminderItem, SessionInfo, ThemeMode } from "@/types";
+import type { MemoryEdge, MemoryGraphData, MemoryNode, ProactiveBrainState, ReminderItem, SessionInfo, ThemeMode } from "@/types";
 
 interface MemoryNetworkViewProps {
   token: string;
@@ -46,6 +46,7 @@ interface MemoryNetworkViewProps {
   onBackToChat: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
   reminders: ReminderItem[];
+  proactive: ProactiveBrainState | null;
   sessions: SessionInfo[];
   activeSession: SessionInfo | null;
   onCreateReminder: (payload: {
@@ -60,6 +61,11 @@ interface MemoryNetworkViewProps {
   onReopenReminder: (reminderId: string, triggerAt?: number) => void;
   onCancelReminder: (reminderId: string) => void;
   onDeleteReminder: (reminderId: string) => void;
+  onToggleProactive: (enabled: boolean) => void;
+  onRunProactiveSweep: () => void;
+  onCompleteOpenLoop: (loopId: string) => void;
+  onDismissOpenLoop: (loopId: string) => void;
+  onDeleteOpenLoop: (loopId: string) => void;
   onJumpToSession: (sessionId: string) => void;
 }
 
@@ -105,6 +111,7 @@ export function MemoryNetworkView({
   onBackToChat,
   onToast,
   reminders,
+  proactive,
   sessions,
   activeSession,
   onCreateReminder,
@@ -112,6 +119,11 @@ export function MemoryNetworkView({
   onReopenReminder,
   onCancelReminder,
   onDeleteReminder,
+  onToggleProactive,
+  onRunProactiveSweep,
+  onCompleteOpenLoop,
+  onDismissOpenLoop,
+  onDeleteOpenLoop,
   onJumpToSession,
 }: MemoryNetworkViewProps) {
   const canvasRef = useRef<MemoryGraphCanvasHandle | null>(null);
@@ -693,6 +705,7 @@ export function MemoryNetworkView({
         <div className="relative min-h-0 flex-1">
           <RemindersTracePanel
             reminders={reminders}
+            proactive={proactive}
             sessions={sessions}
             activeSession={activeSession}
             searchQuery={searchQuery}
@@ -701,6 +714,11 @@ export function MemoryNetworkView({
             onReopen={onReopenReminder}
             onCancel={onCancelReminder}
             onDelete={onDeleteReminder}
+            onToggleProactive={onToggleProactive}
+            onRunProactiveSweep={onRunProactiveSweep}
+            onCompleteOpenLoop={onCompleteOpenLoop}
+            onDismissOpenLoop={onDismissOpenLoop}
+            onDeleteOpenLoop={onDeleteOpenLoop}
             onJumpToSession={onJumpToSession}
           />
         </div>
