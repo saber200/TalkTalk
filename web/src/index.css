@@ -82,17 +82,18 @@ body,
   }
 }
 
-/* Prevent iOS native long-press text-selection callout from colliding with TalkTalk custom bubble menu */
+/* Native-app rule on touch devices: disable iOS long-press selection/callout globally except inputs & Select-Text sheet */
 @media (hover: none) and (pointer: coarse) {
-  .muse-prose,
-  .muse-prose *,
-  [data-tt-bubble-menu],
-  [data-tt-bubble-menu] * {
-    -webkit-touch-callout: none !important;
-    -webkit-user-select: none !important;
-    user-select: none !important;
+  body,
+  body * {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
   }
 
+  input,
+  textarea,
+  [contenteditable="true"],
   [data-tt-selectable="1"],
   [data-tt-selectable="1"] * {
     -webkit-touch-callout: default !important;
