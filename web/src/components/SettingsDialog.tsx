@@ -4,6 +4,7 @@ import {
   Briefcase,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Cpu,
   Download,
@@ -23,6 +24,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { Popover } from "@/components/ui/Popover";
 import {
   FONT_STACKS,
   THEME_PRESETS,
@@ -131,6 +133,74 @@ function ToggleSwitch({
         )}
       />
     </button>
+  );
+}
+
+function SettingSelect<T extends string>({
+  value,
+  options,
+  onChange,
+  minWidthClass = "min-w-[144px]",
+}: {
+  value: T;
+  options: Array<{ value: T; label: string }>;
+  onChange: (val: T) => void;
+  minWidthClass?: string;
+}) {
+  const current = options.find((o) => o.value === value) || options[0];
+  return (
+    <Popover
+      side="bottom"
+      align="right"
+      className="min-w-[180px] max-w-[260px] max-h-[260px] overflow-y-auto p-1"
+      trigger={(open) => (
+        <button
+          type="button"
+          className={cn(
+            "inline-flex h-9 items-center justify-between gap-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]/60",
+            open && "border-[var(--border-strong)] bg-[var(--bg-surface-hover)]/60",
+            minWidthClass
+          )}
+        >
+          <span className="truncate">{current?.label ?? value}</span>
+          <ChevronDown
+            size={14}
+            strokeWidth={1.85}
+            className={cn(
+              "shrink-0 text-[var(--text-muted)] transition-transform duration-200",
+              open && "rotate-180"
+            )}
+          />
+        </button>
+      )}
+    >
+      {(close) => (
+        <div className="space-y-0.5">
+          {options.map((opt) => {
+            const selected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  onChange(opt.value);
+                  close();
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors",
+                  selected
+                    ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-soft)] hover:text-[var(--text-primary)]"
+                )}
+              >
+                <span className="truncate">{opt.label}</span>
+                {selected && <Check size={13} strokeWidth={2.2} className="shrink-0 text-[#5E92F3]" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </Popover>
   );
 }
 
@@ -246,8 +316,8 @@ export function SettingsDialog({
         aria-label="设置"
         className="relative flex h-[min(84vh,690px)] w-full max-w-[940px] overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl animate-modal-in"
       >
-        {/* Left Navigation Column (Antigravity-style) */}
-        <aside className="flex w-[196px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 sm:w-[214px]">
+        {/* Left Navigation Column (Antigravity-style; use div to avoid Electron aside titlebar drag CSS) */}
+        <div className="flex w-[196px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 sm:w-[214px]">
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-4 pb-3">
             <div className="px-2.5 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
               设置
@@ -340,7 +410,7 @@ export function SettingsDialog({
               </div>
             </button>
           </div>
-        </aside>
+        </div>
 
         {/* Right Detail Panel */}
         <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
@@ -442,19 +512,15 @@ export function SettingsDialog({
                             控制智能体可以执行的操作。
                           </div>
                         </div>
-                        <select
+                        <SettingSelect<PermissionPreset>
                           value={prefs.permissionPreset}
-                          onChange={(e) =>
-                            onUpdatePrefs({
-                              permissionPreset: e.target.value as PermissionPreset,
-                            })
-                          }
-                          className="h-9 min-w-[136px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                        >
-                          <option value="fast">极速</option>
-                          <option value="balanced">平衡</option>
-                          <option value="strict">严格</option>
-                        </select>
+                          onChange={(val) => onUpdatePrefs({ permissionPreset: val })}
+                          options={[
+                            { value: "fast", label: "极速" },
+                            { value: "balanced", label: "平衡" },
+                            { value: "strict", label: "严格" },
+                          ]}
+                        />
                       </div>
                     </div>
                   </div>
@@ -761,19 +827,15 @@ export function SettingsDialog({
                         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                           字体
                         </div>
-                        <select
+                        <SettingSelect<FontChoice>
                           value={prefs.fontFamily}
-                          onChange={(e) =>
-                            onUpdatePrefs({ fontFamily: e.target.value as FontChoice })
-                          }
-                          className="h-8 min-w-[180px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                        >
-                          {(Object.keys(FONT_STACKS) as FontChoice[]).map((k) => (
-                            <option key={k} value={k}>
-                              {FONT_STACKS[k].label}
-                            </option>
-                          ))}
-                        </select>
+                          minWidthClass="min-w-[190px]"
+                          onChange={(val) => onUpdatePrefs({ fontFamily: val })}
+                          options={(Object.keys(FONT_STACKS) as FontChoice[]).map((k) => ({
+                            value: k,
+                            label: FONT_STACKS[k].label,
+                          }))}
+                        />
                       </div>
 
                       {/* Font Size */}
@@ -781,19 +843,15 @@ export function SettingsDialog({
                         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                           字体大小
                         </div>
-                        <select
-                          value={prefs.fontSize}
-                          onChange={(e) =>
-                            onUpdatePrefs({ fontSize: Number(e.target.value) || 14 })
-                          }
-                          className="h-8 min-w-[120px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                        >
-                          {[13, 14, 15, 16].map((sz) => (
-                            <option key={sz} value={sz}>
-                              {sz}px
-                            </option>
-                          ))}
-                        </select>
+                        <SettingSelect<string>
+                          value={String(prefs.fontSize)}
+                          minWidthClass="min-w-[120px]"
+                          onChange={(val) => onUpdatePrefs({ fontSize: Number(val) || 14 })}
+                          options={[13, 14, 15, 16].map((sz) => ({
+                            value: String(sz),
+                            label: `${sz}px`,
+                          }))}
+                        />
                       </div>
                     </div>
                   </div>
@@ -830,24 +888,22 @@ export function SettingsDialog({
                         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                           预设
                         </div>
-                        <select
+                        <SettingSelect<ThemeColorPreset>
                           value={prefs.themePreset}
-                          onChange={(e) =>
+                          minWidthClass="min-w-[172px]"
+                          onChange={(val) =>
                             onUpdatePrefs({
-                              themePreset: e.target.value as ThemeColorPreset,
+                              themePreset: val,
                               customBg: "",
                               customFg: "",
                               customAccent: "",
                             })
                           }
-                          className="h-8 min-w-[160px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                        >
-                          {(Object.keys(THEME_PRESETS) as ThemeColorPreset[]).map((k) => (
-                            <option key={k} value={k}>
-                              {THEME_PRESETS[k].label}
-                            </option>
-                          ))}
-                        </select>
+                          options={(Object.keys(THEME_PRESETS) as ThemeColorPreset[]).map((k) => ({
+                            value: k,
+                            label: THEME_PRESETS[k].label,
+                          }))}
+                        />
                       </div>
 
                       {(
@@ -864,12 +920,16 @@ export function SettingsDialog({
                           <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                             {label}
                           </div>
-                          <label className="inline-flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                          <label className="relative inline-flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 transition-colors hover:border-[var(--border-strong)]">
+                            <span
+                              className="h-4 w-4 shrink-0 rounded-[4px] border border-[var(--border-strong)]"
+                              style={{ backgroundColor: hexVal }}
+                            />
                             <input
                               type="color"
                               value={hexVal}
                               onChange={(e) => onUpdatePrefs({ [field]: e.target.value })}
-                              className="h-4 w-4 cursor-pointer rounded border-0 bg-transparent p-0"
+                              className="sr-only"
                             />
                             <span className="font-mono text-[12px] uppercase text-[var(--text-primary)]">
                               {hexVal}
@@ -1098,17 +1158,12 @@ export function SettingsDialog({
                           新对话与快捷发送时使用的主力模型与思考深度。
                         </div>
                       </div>
-                      <select
+                      <SettingSelect<string>
                         value={selectedModel}
-                        onChange={(e) => onSelectModel(e.target.value)}
-                        className="h-9 max-w-[220px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      >
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
+                        minWidthClass="min-w-[200px] max-w-[240px]"
+                        onChange={(val) => onSelectModel(val)}
+                        options={models.map((m) => ({ value: m.id, label: m.label }))}
+                      />
                     </div>
                   </div>
 
@@ -1450,20 +1505,20 @@ export function SettingsDialog({
                           覆盖全局权限预设，仅对当前项目生效。
                         </div>
                       </div>
-                      <select
+                      <SettingSelect<"inherit" | PermissionPreset>
                         value={selectedProjectOverride.permissionPreset || "inherit"}
-                        onChange={(e) =>
+                        onChange={(val) =>
                           updateProjectOverride(selectedProjectName, {
-                            permissionPreset: e.target.value as "inherit" | PermissionPreset,
+                            permissionPreset: val,
                           })
                         }
-                        className="h-9 min-w-[140px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      >
-                        <option value="inherit">跟随全局</option>
-                        <option value="fast">极速</option>
-                        <option value="balanced">平衡</option>
-                        <option value="strict">严格</option>
-                      </select>
+                        options={[
+                          { value: "inherit", label: "跟随全局" },
+                          { value: "fast", label: "极速" },
+                          { value: "balanced", label: "平衡" },
+                          { value: "strict", label: "严格" },
+                        ]}
+                      />
                     </div>
 
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -1475,22 +1530,19 @@ export function SettingsDialog({
                           在此项目新建会话时优先选用的模型。
                         </div>
                       </div>
-                      <select
+                      <SettingSelect<string>
                         value={selectedProjectOverride.defaultModel || ""}
-                        onChange={(e) =>
+                        minWidthClass="min-w-[190px] max-w-[230px]"
+                        onChange={(val) =>
                           updateProjectOverride(selectedProjectName, {
-                            defaultModel: e.target.value,
+                            defaultModel: val,
                           })
                         }
-                        className="h-9 max-w-[210px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      >
-                        <option value="">跟随全局模型</option>
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          { value: "", label: "跟随全局模型" },
+                          ...models.map((m) => ({ value: m.id, label: m.label })),
+                        ]}
+                      />
                     </div>
                   </div>
                 </>
