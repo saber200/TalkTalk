@@ -84,6 +84,11 @@ const THEME_KEY = "talktalk_theme_v1";
 const SIDEBAR_COLLAPSED_KEY = "talktalk_sidebar_collapsed_v1";
 const SIDEBAR_WIDTH_KEY = "talktalk_sidebar_width_v1";
 const RIGHT_PANEL_WIDTH_KEY = "talktalk_right_panel_width_v1";
+const DRAFT_SESSION_PREFIX = "__draft__";
+
+function isDraftSession(sess?: SessionInfo | null): boolean {
+  return Boolean(sess && sess.id.startsWith(DRAFT_SESSION_PREFIX));
+}
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -123,6 +128,7 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState(
     () => localStorage.getItem(SESSION_KEY) || ""
   );
+  const [draftSession, setDraftSession] = useState<SessionInfo | null>(null);
   const [activeAssistantId, setActiveAssistantId] = useState(
     () => localStorage.getItem(BOT_KEY) || ""
   );
@@ -461,9 +467,10 @@ export default function App() {
   }, [nodes, devices, sessions]);
 
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) || null,
-    [sessions, activeSessionId]
+    () => draftSession || sessions.find((s) => s.id === activeSessionId) || null,
+    [draftSession, sessions, activeSessionId]
   );
+  const isActiveDraft = isDraftSession(activeSession);
 
   // Active plugins for the current session (enabled + matching scope)
   const activePlugins = useMemo(() => {
@@ -659,6 +666,7 @@ export default function App() {
 
   const selectSession = useCallback(
     (sess: SessionInfo, syncTab = true) => {
+      setDraftSession(null);
       setActiveSessionId(sess.id);
       localStorage.setItem(SESSION_KEY, sess.id);
       if (sess.kind === "workspace") {
@@ -680,9 +688,65 @@ export default function App() {
     []
   );
 
+  const openDraftSession = useCallback(
+    (opts: {
+      kind: "workspace" | "assistant";
+      botId?: string | null;
+      nodeId?: string | null;
+      project?: string | null;
+      projectPath?: string | null;
+      invokeBotId?: string | null;
+    }) => {
+      const now = Date.now();
+      const draft: SessionInfo = {
+        id: `${DRAFT_SESSION_PREFIX}${now}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: opts.kind,
+        botId: opts.kind === "assistant" ? opts.botId || null : null,
+        invokeBotId: opts.kind === "workspace" ? opts.invokeBotId || null : null,
+        nodeId: opts.nodeId ?? null,
+        project: opts.kind === "workspace" ? opts.project || null : null,
+        projectPath: opts.kind === "workspace" ? opts.projectPath || null : null,
+        title: "新对话",
+        customTitle: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setDraftSession(draft);
+      setMainView("chat");
+      setSidebarOpen(false);
+      setHandoffSelectMode(false);
+      setSelectedHandoffMsgIds([]);
+      if (opts.kind === "workspace") {
+        setSidebarTab("sessions");
+        localStorage.setItem(TAB_KEY, "sessions");
+      } else if (opts.kind === "assistant" && opts.botId) {
+        setActiveAssistantId(opts.botId);
+        localStorage.setItem(BOT_KEY, opts.botId);
+        setSidebarTab("assistants");
+        localStorage.setItem(TAB_KEY, "assistants");
+      }
+    },
+    []
+  );
+
   // Ensure valid active selection whenever sessions / bots change
   useEffect(() => {
-    if (!sessions.length) return;
+    if (draftSession) return;
+    if (!sessions.length) {
+      if (authed) {
+        const fallbackNode =
+          selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+        if (sidebarTab === "assistants") {
+          const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
+          if (bot) {
+            openDraftSession({ kind: "assistant", botId: bot.id, nodeId: fallbackNode });
+            return;
+          }
+        }
+        openDraftSession({ kind: "workspace", nodeId: fallbackNode });
+      }
+      return;
+    }
     const cur = sessions.find((s) => s.id === activeSessionId);
     if (cur) {
       if (cur.kind === "workspace") {
@@ -697,24 +761,44 @@ export default function App() {
       const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
       const botSess = bot
         ? sessions
-            .filter((s) => s.kind === "assistant" && s.botId === bot.id)
+            .filter((s) => s.kind === "assistant" && !s.archived && s.botId === bot.id)
             .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
         : [];
       if (botSess[0]) {
         selectSession(botSess[0], false);
         return;
       }
+      if (bot) {
+        const fallbackNode =
+          selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+        openDraftSession({ kind: "assistant", botId: bot.id, nodeId: fallbackNode });
+        return;
+      }
     }
 
     const wsFirst = sessions
-      .filter((s) => s.kind === "workspace")
+      .filter((s) => s.kind === "workspace" && !s.archived)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
     if (wsFirst) {
       selectSession(wsFirst, true);
-    } else if (sessions[0]) {
-      selectSession(sessions[0], true);
+    } else {
+      const fallbackNode =
+        selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+      openDraftSession({ kind: "workspace", nodeId: fallbackNode });
     }
-  }, [sessions, bots, activeSessionId, sidebarTab, activeAssistantId, selectSession]);
+  }, [
+    draftSession,
+    authed,
+    sessions,
+    bots,
+    activeSessionId,
+    sidebarTab,
+    activeAssistantId,
+    selectedNodeId,
+    deviceGroups,
+    selectSession,
+    openDraftSession,
+  ]);
 
   // WebSocket Connection
   const connectWs = useCallback(
@@ -1170,19 +1254,44 @@ export default function App() {
     localStorage.setItem(TAB_KEY, tab);
     if (tab === "sessions") {
       const target =
-        sessions.find((s) => s.id === lastWorkspaceIdRef.current) || workspaceSessions[0];
-      if (target) selectSession(target, false);
+        sessions.find((s) => s.id === lastWorkspaceIdRef.current && !s.archived) ||
+        workspaceSessions.find((s) => !s.archived);
+      if (target) {
+        selectSession(target, false);
+      } else {
+        openDraftSession({
+          kind: "workspace",
+          nodeId: effectiveDeviceId || selectedNodeId || null,
+        });
+      }
     } else {
       const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
       if (bot) {
         setActiveAssistantId(bot.id);
         localStorage.setItem(BOT_KEY, bot.id);
-        const rememberedId = lastSessionByBotRef.current[bot.id];
+        const targetNodeId = effectiveDeviceId || selectedNodeId || null;
+        const bucketKey = `${targetNodeId || "__unassigned__"}::${bot.id}`;
+        const rememberedId = lastSessionByBotRef.current[bucketKey] || lastSessionByBotRef.current[bot.id];
         const list = sessions
-          .filter((s) => s.kind === "assistant" && s.botId === bot.id)
+          .filter(
+            (s) =>
+              s.kind === "assistant" &&
+              !s.archived &&
+              s.botId === bot.id &&
+              (!targetNodeId || (s.nodeId || null) === targetNodeId)
+          )
           .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        const target = sessions.find((s) => s.id === rememberedId) || list[0];
-        if (target) selectSession(target, false);
+        const target =
+          sessions.find((s) => s.id === rememberedId && !s.archived) || list[0];
+        if (target) {
+          selectSession(target, false);
+        } else {
+          openDraftSession({
+            kind: "assistant",
+            botId: bot.id,
+            nodeId: targetNodeId,
+          });
+        }
       }
     }
   };
@@ -1204,17 +1313,18 @@ export default function App() {
       .filter(
         (s) =>
           s.kind === "assistant" &&
+          !s.archived &&
           s.botId === botId &&
           (s.nodeId || null) === nodeId
       )
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const bucketKey = `${nodeId || "__unassigned__"}::${botId}`;
     const rememberedId = lastSessionByBotRef.current[bucketKey];
-    const target = sessions.find((s) => s.id === rememberedId) || list[0];
+    const target = sessions.find((s) => s.id === rememberedId && !s.archived) || list[0];
     if (target) {
       selectSession(target, true);
-    } else if (connected) {
-      sendWs({ type: "create_session", kind: "assistant", botId, nodeId });
+    } else {
+      openDraftSession({ kind: "assistant", botId, nodeId });
     }
   };
 
@@ -1238,9 +1348,13 @@ export default function App() {
     }
 
     const fallbackNodeId = deviceGroups[0]?.nodeId || null;
-    const targetWs = workspaceSessions.find((s) => (s.nodeId || fallbackNodeId) === nodeId);
+    const targetWs = workspaceSessions.find(
+      (s) => !s.archived && (s.nodeId || fallbackNodeId) === nodeId
+    );
     if (targetWs) {
       selectSession(targetWs, true);
+    } else {
+      openDraftSession({ kind: "workspace", nodeId });
     }
   };
 
@@ -1264,16 +1378,29 @@ export default function App() {
           ? projOverride.defaultModel.trim()
           : selectedModel;
 
+      const isDraft = isDraftSession(session);
+      const targetNodeId = session.nodeId || effectiveDeviceId || selectedNodeId || null;
+
       const payload: Record<string, unknown> = {
         type: "send_message",
-        sessionId: session.id,
-        nodeId: effectiveDeviceId || selectedNodeId || null,
+        sessionId: isDraft ? null : session.id,
+        nodeId: targetNodeId,
         model: effectiveModel,
         permissionPreset: effectivePermission,
         text,
         attachments,
         interrupt,
       };
+      if (isDraft) {
+        payload.draftSession = {
+          kind: session.kind,
+          botId: session.kind === "assistant" ? session.botId || null : null,
+          invokeBotId: session.kind === "workspace" ? session.invokeBotId || null : null,
+          nodeId: targetNodeId,
+          project: session.kind === "workspace" ? session.project || null : null,
+          projectPath: session.kind === "workspace" ? session.projectPath || null : null,
+        };
+      }
       if (session.kind === "workspace") {
         payload.invokeBotId = session.invokeBotId || null;
       }
@@ -1500,7 +1627,12 @@ export default function App() {
   };
 
   const handleSetInvokeBot = (botId: string | null) => {
-    if (!activeSession || activeSession.kind !== "workspace" || !connected) return;
+    if (!activeSession || activeSession.kind !== "workspace") return;
+    if (isDraftSession(activeSession)) {
+      setDraftSession((prev) => (prev ? { ...prev, invokeBotId: botId } : prev));
+      return;
+    }
+    if (!connected) return;
     setSessions((prev) =>
       prev.map((s) => (s.id === activeSession.id ? { ...s, invokeBotId: botId } : s))
     );
@@ -1609,7 +1741,7 @@ export default function App() {
         deviceGroups={deviceGroups}
         activeDeviceId={effectiveDeviceId}
         onSelectDevice={handleSwitchDevice}
-        activeSessionId={activeSessionId}
+        activeSessionId={draftSession ? "" : activeSessionId}
         activeSession={activeSession}
         nodes={nodes}
         devices={devices}
@@ -1624,15 +1756,12 @@ export default function App() {
           handleSelectAssistant(botId, nodeId);
         }}
         onCreateWorkspaceSession={(nodeId, project, projectPath) => {
-          if (connected) {
-            sendWs({
-              type: "create_session",
-              kind: "workspace",
-              nodeId: nodeId || null,
-              project: project || null,
-              projectPath: projectPath || null,
-            });
-          }
+          openDraftSession({
+            kind: "workspace",
+            nodeId: nodeId || effectiveDeviceId || selectedNodeId || null,
+            project: project || null,
+            projectPath: projectPath || null,
+          });
         }}
         onOpenAddProject={(nodeId) => {
           setAddProjectNodeId(nodeId);
@@ -1665,7 +1794,15 @@ export default function App() {
               const fallback = sessions.find(
                 (x) => x.id !== s.id && !x.archived && x.kind === s.kind
               );
-              if (fallback) selectSession(fallback, false);
+              if (fallback) {
+                selectSession(fallback, false);
+              } else {
+                openDraftSession({
+                  kind: s.kind,
+                  botId: s.botId || null,
+                  nodeId: s.nodeId || effectiveDeviceId || null,
+                });
+              }
             }
           }
         }}
@@ -1815,7 +1952,7 @@ export default function App() {
                       : activeSession.title
                     : activeSession?.title || "TalkTalk"}
                 </h1>
-                {activeSession && (
+                {activeSession && !isActiveDraft && (
                   <button
                     type="button"
                     onClick={() => openRename(activeSession)}
@@ -1915,7 +2052,7 @@ export default function App() {
               <Network size={13.5} strokeWidth={1.75} />
               <span className="hidden sm:inline">记忆网络</span>
             </button>
-            {activeSession && activeSession.kind === "workspace" && (
+            {activeSession && !isActiveDraft && activeSession.kind === "workspace" && (
               <button
                 type="button"
                 onClick={() => {
@@ -1930,7 +2067,7 @@ export default function App() {
                 <span className="hidden sm:inline">发给助理</span>
               </button>
             )}
-            {activeSession && (
+            {activeSession && !isActiveDraft && (
               <button
                 type="button"
                 onClick={() => setResetConfirmOpen(true)}
@@ -2017,17 +2154,21 @@ export default function App() {
               type="button"
               onClick={() => {
                 const botId = activeSession.botId || activeAssistantId;
-                if (botId && connected) {
-                  sendWs({
-                    type: "create_session",
+                if (botId) {
+                  openDraftSession({
                     kind: "assistant",
                     botId,
-                    nodeId: activeSession.nodeId || null,
+                    nodeId: activeSession.nodeId || effectiveDeviceId || null,
                   });
                 }
               }}
               title="为该助理新建对话"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium transition-colors",
+                isActiveDraft
+                  ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              )}
             >
               <Plus size={13} strokeWidth={2} />
               <span>新对话</span>
@@ -2558,8 +2699,7 @@ export default function App() {
               name,
               path: projPath,
             });
-            sendWs({
-              type: "create_session",
+            openDraftSession({
               kind: "workspace",
               nodeId: addProjectNodeId,
               project: name,

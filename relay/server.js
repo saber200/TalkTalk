@@ -1350,17 +1350,6 @@ function loadSessions() {
     }
   }
 
-  // Ensure at least one workspace session exists
-  if (!list.some((s) => s.kind === "workspace")) {
-    list.push(createSessionObj({ kind: "workspace", title: "新对话" }));
-  }
-  // Ensure each assistant has at least one session
-  for (const b of BOTS) {
-    if (!list.some((s) => s.kind === "assistant" && s.botId === b.id)) {
-      list.push(createSessionObj({ kind: "assistant", botId: b.id, title: "新对话" }));
-    }
-  }
-
   // Auto-assign legacy sessions without nodeId to their last-used device (or first active device)
   const fallbackDeviceNodeId =
     devices.find((d) => d.status === "active")?.nodeId || null;
@@ -3265,21 +3254,6 @@ function handleClientEvent(ws, user, msg) {
       safeSend(r.ws, { type: "reset_room", roomId: removed.id, sessionId: removed.id });
     }
 
-    // Ensure at least one session remains in that bucket
-    if (removed.kind === "workspace" && !sessionsList.some((s) => s.kind === "workspace")) {
-      sessionsList.push(createSessionObj({ kind: "workspace", nodeId: removed.nodeId || null, title: "新对话" }));
-    } else if (
-      removed.kind === "assistant" &&
-      removed.botId &&
-      !sessionsList.some(
-        (s) => s.kind === "assistant" && s.botId === removed.botId && (s.nodeId || null) === (removed.nodeId || null)
-      )
-    ) {
-      sessionsList.push(
-        createSessionObj({ kind: "assistant", botId: removed.botId, nodeId: removed.nodeId || null, title: "新对话" })
-      );
-    }
-
     scheduleSaveSessions();
     broadcastClients({ type: "session_deleted", sessionId: removed.id });
     broadcastSessions();
@@ -3288,7 +3262,7 @@ function handleClientEvent(ws, user, msg) {
 
   if (msg.type === "send_message") {
     const targetId = msg.sessionId || msg.roomId;
-    const sess = findSession(targetId);
+    let sess = targetId ? findSession(targetId) : null;
     const text = String(msg.text || "").trim();
     const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
     const attachments = rawAttachments
@@ -3304,7 +3278,54 @@ function handleClientEvent(ws, user, msg) {
         };
       })
       .filter(Boolean);
-    if (!sess || (!text && attachments.length === 0)) return;
+    if (!text && attachments.length === 0) return;
+
+    // Lazy session creation: atomically materialize a draft session on its first real message
+    if (!sess && msg.draftSession && typeof msg.draftSession === "object") {
+      const draft = msg.draftSession;
+      const kind = draft.kind === "assistant" ? "assistant" : "workspace";
+      let botId = null;
+      if (kind === "assistant") {
+        const bot = BOTS.find((b) => b.id === draft.botId);
+        if (!bot) return;
+        botId = bot.id;
+      }
+      const invokeBotId =
+        kind === "workspace" && draft.invokeBotId && BOTS.some((b) => b.id === draft.invokeBotId)
+          ? draft.invokeBotId
+          : null;
+      const nodeId = draft.nodeId
+        ? String(draft.nodeId).trim().slice(0, 64)
+        : msg.nodeId
+          ? String(msg.nodeId).trim().slice(0, 64)
+          : null;
+      const project =
+        kind === "workspace" && draft.project ? String(draft.project).trim().slice(0, 64) : null;
+      let projectPath =
+        kind === "workspace" && draft.projectPath
+          ? String(draft.projectPath).trim().slice(0, 512)
+          : null;
+      if (kind === "workspace" && nodeId && project && !projectPath) {
+        const found = (projectsByNode[nodeId] || []).find((p) => p.name === project);
+        if (found?.path) projectPath = found.path;
+      }
+      sess = createSessionObj({
+        kind,
+        botId,
+        invokeBotId,
+        nodeId,
+        project,
+        projectPath,
+        title: text ? makeTitleFromText(text) : "图片对话",
+        customTitle: false,
+      });
+      sessionsList.push(sess);
+      scheduleSaveSessions();
+      broadcastSessions();
+      safeSend(ws, { type: "session_created", session: sess });
+    }
+
+    if (!sess) return;
 
     if (sess.kind === "workspace" && Object.prototype.hasOwnProperty.call(msg, "invokeBotId")) {
       sess.invokeBotId = msg.invokeBotId && BOTS.some((b) => b.id === msg.invokeBotId) ? msg.invokeBotId : null;
