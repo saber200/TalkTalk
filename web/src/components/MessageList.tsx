@@ -341,10 +341,16 @@ export const MessageList = memo(
   }, [selectionMode]);
 
   const openBubbleMenuAt = (msgId: string, text: string, clientX: number, clientY: number) => {
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {}
+    try {
+      navigator.vibrate?.(12);
+    } catch {}
     const menuW = 148;
     const menuH = text ? 88 : 48;
     const x = Math.max(12, Math.min(clientX - menuW / 2, window.innerWidth - menuW - 12));
-    const y = Math.max(12, Math.min(clientY - menuH - 12, window.innerHeight - menuH - 12));
+    const y = Math.max(12, Math.min(clientY - menuH - 18, window.innerHeight - menuH - 12));
     setBubbleMenu({ msgId, text, x, y });
   };
 
@@ -994,7 +1000,8 @@ export const MessageList = memo(
           <div
             onClick={(e) => e.stopPropagation()}
             style={{ left: bubbleMenu.x, top: bubbleMenu.y }}
-            className="fixed w-[148px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[13px] text-[var(--text-primary)] shadow-xl backdrop-blur-md"
+            data-tt-bubble-menu="1"
+            className="fixed w-[148px] select-none rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[13px] text-[var(--text-primary)] shadow-xl backdrop-blur-md"
           >
             {bubbleMenu.text && (
               <button

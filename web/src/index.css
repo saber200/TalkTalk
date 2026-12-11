@@ -82,6 +82,18 @@ body,
   }
 }
 
+/* Prevent iOS native long-press text-selection callout from colliding with TalkTalk custom bubble menu */
+@media (hover: none) and (pointer: coarse) {
+  .muse-prose,
+  .muse-prose *,
+  [data-tt-bubble-menu],
+  [data-tt-bubble-menu] * {
+    -webkit-touch-callout: none !important;
+    -webkit-user-select: none !important;
+    user-select: none !important;
+  }
+}
+
 /* Desktop always shows sidebar at natural position regardless of mobile swipe transform */
 @media (min-width: 768px) {
   .tt-sidebar-drawer {
