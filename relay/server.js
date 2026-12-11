@@ -2991,6 +2991,39 @@ function handleClientEvent(ws, user, msg) {
     return;
   }
 
+  if (msg.type === "add_agy_account" && msg.nodeId) {
+    const runner = runners.get(String(msg.nodeId));
+    if (!runner) {
+      safeSend(ws, { type: "toast", level: "error", text: "目标设备当前不在线，无法添加官方账号" });
+      return;
+    }
+    safeSend(runner.ws, {
+      type: "add_agy_account",
+      label: typeof msg.label === "string" ? msg.label.trim().slice(0, 40) : "",
+      requestId: crypto.randomUUID(),
+    });
+    safeSend(ws, {
+      type: "toast",
+      level: "info",
+      text: `已在「${runner.nodeName}」发起官方 agy login，请在目标设备浏览器完成授权登录`,
+    });
+    return;
+  }
+
+  if (msg.type === "remove_agy_account" && msg.nodeId && msg.accountId) {
+    const runner = runners.get(String(msg.nodeId));
+    if (!runner) {
+      safeSend(ws, { type: "toast", level: "error", text: "目标设备当前不在线，无法移除账号槽位" });
+      return;
+    }
+    safeSend(runner.ws, {
+      type: "remove_agy_account",
+      accountId: String(msg.accountId),
+      requestId: crypto.randomUUID(),
+    });
+    return;
+  }
+
   if (msg.type === "rename_session") {
     const sess = findSession(msg.sessionId);
     const title = String(msg.title || "").trim().slice(0, 48);

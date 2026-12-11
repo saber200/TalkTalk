@@ -95,6 +95,8 @@ export interface AccountInfo {
   isCurrent: boolean;
   disabled?: boolean;
   quotas?: AccountQuota[];
+  nativeSlot?: boolean;
+  removable?: boolean;
 }
 
 export interface NodeAccountsState {

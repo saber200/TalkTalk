@@ -2429,6 +2429,10 @@ export default function App() {
         onSwitchAccount={(nodeId, accountId) =>
           sendWs({ type: "switch_account", nodeId, accountId })
         }
+        onAddAccount={(nodeId) => sendWs({ type: "add_agy_account", nodeId })}
+        onRemoveAccount={(nodeId, accountId) =>
+          sendWs({ type: "remove_agy_account", nodeId, accountId })
+        }
       />
 
       {/* Rename Session Dialog */}
