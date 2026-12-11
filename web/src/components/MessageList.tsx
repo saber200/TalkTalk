@@ -15,6 +15,7 @@ import {
   Forward,
   RefreshCw,
   Sparkles,
+  TextSelect,
   X,
 } from "lucide-react";
 import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
@@ -172,7 +173,7 @@ function CopyMsgButton({ text }: { text: string }) {
       type="button"
       onClick={handleCopy}
       title="复制内容"
-      className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] opacity-0 transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+      className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] opacity-65 transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:opacity-0 md:group-hover:opacity-100"
     >
       {copied ? (
         <Check size={12.5} strokeWidth={2} className="text-emerald-600 dark:text-emerald-400" />
@@ -316,6 +317,8 @@ export const MessageList = memo(
     x: number;
     y: number;
   } | null>(null);
+  const [selectTextModal, setSelectTextModal] = useState<string | null>(null);
+  const [selectCopied, setSelectCopied] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const selectedSet = new Set(selectedMessageIds || []);
@@ -347,8 +350,8 @@ export const MessageList = memo(
     try {
       navigator.vibrate?.(12);
     } catch {}
-    const menuW = 148;
-    const menuH = text ? 88 : 48;
+    const menuW = 152;
+    const menuH = text ? 128 : 48;
     const x = Math.max(12, Math.min(clientX - menuW / 2, window.innerWidth - menuW - 12));
     const y = Math.max(12, Math.min(clientY - menuH - 18, window.innerHeight - menuH - 12));
     setBubbleMenu({ msgId, text, x, y });
@@ -610,7 +613,8 @@ export const MessageList = memo(
                     {msg.text}
                   </div>
                 )}
-                <div className="mt-1 flex items-center gap-1.5 pr-1 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
+                <div className="mt-1 flex items-center gap-1 pr-1 text-[11px] text-[var(--text-muted)] opacity-70 transition-opacity md:opacity-0 md:group-hover:opacity-100">
+                  {msg.text && <CopyMsgButton text={msg.text} />}
                   <span>{formatTime(msg.createdAt)}</span>
                 </div>
                 </div>
@@ -1004,17 +1008,32 @@ export const MessageList = memo(
             className="fixed w-[148px] select-none rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[13px] text-[var(--text-primary)] shadow-xl backdrop-blur-md"
           >
             {bubbleMenu.text && (
-              <button
-                type="button"
-                onClick={async () => {
-                  await copyTextToClipboard(bubbleMenu.text);
-                  setBubbleMenu(null);
-                }}
-                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
-              >
-                <Copy size={14} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
-                <span>复制文字</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await copyTextToClipboard(bubbleMenu.text);
+                    setBubbleMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <Copy size={14} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                  <span>复制全文</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = bubbleMenu.text;
+                    setBubbleMenu(null);
+                    setSelectCopied(false);
+                    setSelectTextModal(txt);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <TextSelect size={14} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                  <span>选择文本</span>
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -1028,6 +1047,71 @@ export const MessageList = memo(
               <CheckSquare size={14} strokeWidth={1.8} className="text-violet-600 dark:text-violet-400" />
               <span>多选</span>
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Free Text Selection Sheet (for partial word/line copying on mobile without long-press conflicts) */}
+      {selectTextModal !== null && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setSelectTextModal(null)}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-3 backdrop-blur-xs animate-fade-in md:items-center"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[82dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl animate-modal-in"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+              <div>
+                <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  自由选择文本
+                </div>
+                <div className="text-[11.5px] text-[var(--text-muted)]">
+                  可自由长按或拖动选中任意文字片段复制
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(selectTextModal);
+                    if (ok) {
+                      setSelectCopied(true);
+                      setTimeout(() => setSelectCopied(false), 1600);
+                    }
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+                >
+                  {selectCopied ? (
+                    <>
+                      <Check size={12.5} className="text-emerald-600 dark:text-emerald-400" />
+                      <span>已复制全部</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={12.5} />
+                      <span>复制全部</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectTextModal(null)}
+                  aria-label="关闭"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div
+              data-tt-selectable="1"
+              className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[15px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-primary)]"
+            >
+              {selectTextModal}
+            </div>
           </div>
         </div>
       )}

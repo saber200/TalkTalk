@@ -92,6 +92,13 @@ body,
     -webkit-user-select: none !important;
     user-select: none !important;
   }
+
+  [data-tt-selectable="1"],
+  [data-tt-selectable="1"] * {
+    -webkit-touch-callout: default !important;
+    -webkit-user-select: text !important;
+    user-select: text !important;
+  }
 }
 
 /* Desktop always shows sidebar at natural position regardless of mobile swipe transform */
