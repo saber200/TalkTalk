@@ -569,6 +569,75 @@ ipcMain.handle("browser-capture-webview", async (_event, wcId) => {
   }
 });
 
+// Cross-origin iframe penetration via Electron webFrameMain.framesInSubtree
+function getWebviewFramesList(wc) {
+  if (!wc || wc.isDestroyed() || !wc.mainFrame) return [];
+  const all = Array.isArray(wc.mainFrame.framesInSubtree)
+    ? wc.mainFrame.framesInSubtree
+    : [wc.mainFrame];
+  return all.filter((f) => f && !f.detached);
+}
+
+ipcMain.handle("browser-list-frames", async (_event, wcId) => {
+  try {
+    const wc = webContents.fromId(Number(wcId));
+    if (!wc || wc.isDestroyed()) return { ok: false, error: "浏览器视图未就绪", frames: [] };
+    const frames = getWebviewFramesList(wc).map((f, idx) => ({
+      index: idx,
+      name: f.name || "",
+      url: f.url || "",
+      isMain: idx === 0,
+    }));
+    return { ok: true, frames };
+  } catch (err) {
+    return { ok: false, error: err?.message || "获取帧列表失败", frames: [] };
+  }
+});
+
+ipcMain.handle("browser-exec-frames", async (_event, wcId, payload = {}) => {
+  try {
+    const wc = webContents.fromId(Number(wcId));
+    if (!wc || wc.isDestroyed()) return { ok: false, error: "浏览器视图未就绪" };
+    const frames = getWebviewFramesList(wc);
+    if (frames.length === 0) return { ok: false, error: "当前页面无可用帧" };
+
+    const code = String(payload.code || "");
+    const userGesture = Boolean(payload.userGesture);
+
+    if (payload.allFrames) {
+      const results = [];
+      for (let i = 0; i < frames.length; i++) {
+        const f = frames[i];
+        const url = String(f.url || "");
+        if (!url || url === "about:blank") continue;
+        try {
+          const perFrameCode = payload.injectFramePrefix
+            ? code.replace(/__TT_FRAME_IDX__/g, String(i))
+            : code;
+          const value = await f.executeJavaScript(perFrameCode, userGesture);
+          results.push({ index: i, url, name: f.name || "", ok: true, value });
+        } catch (err) {
+          results.push({ index: i, url, name: f.name || "", ok: false, error: err?.message || "exec failed" });
+        }
+      }
+      return { ok: true, frameCount: frames.length, results };
+    }
+
+    const idx = Number.isInteger(payload.frameIndex) ? payload.frameIndex : 0;
+    const target = frames[idx];
+    if (!target) {
+      return { ok: false, error: `frameIndex=${idx} 不存在（共 ${frames.length} 个帧）` };
+    }
+    const perFrameCode = payload.injectFramePrefix
+      ? code.replace(/__TT_FRAME_IDX__/g, String(idx))
+      : code;
+    const value = await target.executeJavaScript(perFrameCode, userGesture);
+    return { ok: true, index: idx, url: target.url || "", value };
+  } catch (err) {
+    return { ok: false, error: err?.message || "跨帧执行脚本失败" };
+  }
+});
+
 function startBrowserBridgeServer() {
   if (browserBridgeServer) return;
   browserBridgeServer = http.createServer((req, res) => {

@@ -11,6 +11,9 @@ contextBridge.exposeInMainWorld("talktalkDesktop", {
     ipcRenderer.send("browser-cmd-result", payload);
   },
   captureWebview: (webContentsId) => ipcRenderer.invoke("browser-capture-webview", webContentsId),
+  listWebviewFrames: (webContentsId) => ipcRenderer.invoke("browser-list-frames", webContentsId),
+  execWebviewFrames: (webContentsId, payload) =>
+    ipcRenderer.invoke("browser-exec-frames", webContentsId, payload),
   showNotification: (payload) => ipcRenderer.invoke("talktalk:notify", payload),
   clearUnreadBadge: () => ipcRenderer.send("talktalk:clear-badge"),
   updateAppPrefs: (prefs) => ipcRenderer.invoke("talktalk:update-app-prefs", prefs),

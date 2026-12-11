@@ -189,42 +189,220 @@ export const RightWorkspacePanel = forwardRef<
           return { ok: true, url: wv.getURL?.() || targetUrl, title: wv.getTitle?.() || "" };
         }
 
+        if (action === "resize") {
+          const targetW = Math.min(1100, Math.max(360, Math.round(Number(params.width || 760))));
+          onChangeWidth(targetW);
+          return { ok: true, width: targetW };
+        }
+
         const wv = await waitForWebviewReady(4000);
         if (!wv || !wv.executeJavaScript) {
           return { ok: false, error: "右侧浏览器尚未打开任何网页，请先执行 open <url>" };
         }
 
+        const desktopApi = (window as unknown as {
+          talktalkDesktop?: {
+            captureWebview?: (id: number) => Promise<Record<string, unknown>>;
+            listWebviewFrames?: (id: number) => Promise<{
+              ok: boolean;
+              frames?: Array<{ index: number; name: string; url: string; isMain: boolean }>;
+              error?: string;
+            }>;
+            execWebviewFrames?: (
+              id: number,
+              payload: {
+                code: string;
+                frameIndex?: number;
+                allFrames?: boolean;
+                injectFramePrefix?: boolean;
+                userGesture?: boolean;
+              }
+            ) => Promise<{
+              ok: boolean;
+              frameCount?: number;
+              index?: number;
+              url?: string;
+              value?: Record<string, unknown>;
+              results?: Array<{
+                index: number;
+                url: string;
+                name: string;
+                ok: boolean;
+                value?: Record<string, unknown>;
+                error?: string;
+              }>;
+              error?: string;
+            }>;
+          };
+        }).talktalkDesktop;
+        const wcId = wv.getWebContentsId?.();
+        const parseFrameFromRef = (refStr?: string): number | undefined => {
+          const m = String(refStr || "").match(/^f(\d+)_e\d+$/i);
+          return m ? Number(m[1]) : undefined;
+        };
+        const explicitFrame =
+          params.frameIndex !== undefined && params.frameIndex !== null && params.frameIndex !== ""
+            ? Number(params.frameIndex)
+            : undefined;
+
+        if (action === "frames") {
+          if (desktopApi?.listWebviewFrames && wcId) {
+            return await desktopApi.listWebviewFrames(wcId);
+          }
+          return { ok: true, frames: [{ index: 0, name: "", url: wv.getURL?.() || "", isMain: true }] };
+        }
+
         if (action === "snapshot") {
-          const res = await wv.executeJavaScript<Record<string, unknown>>(SNAPSHOT_SCRIPT);
+          if (desktopApi?.execWebviewFrames && wcId) {
+            if (explicitFrame !== undefined && Number.isInteger(explicitFrame)) {
+              const r = await desktopApi.execWebviewFrames(wcId, {
+                code: SNAPSHOT_SCRIPT,
+                frameIndex: explicitFrame,
+                injectFramePrefix: true,
+              });
+              if (!r.ok) return r;
+              return (r.value as Record<string, unknown>) || { ok: false, error: "快照为空" };
+            }
+            const r = await desktopApi.execWebviewFrames(wcId, {
+              code: SNAPSHOT_SCRIPT,
+              allFrames: true,
+              injectFramePrefix: true,
+            });
+            if (r.ok && Array.isArray(r.results)) {
+              const validFrames = r.results.filter((f) => f.ok && f.value);
+              const mainVal = (validFrames[0]?.value || {}) as Record<string, unknown>;
+              const mergedElements: unknown[] = [];
+              const textBlocks: string[] = [];
+              const frameSummaries: Array<{ index: number; url: string; textLen: number; elementCount: number }> = [];
+              for (const f of validFrames) {
+                const v = f.value as {
+                  title?: string;
+                  url?: string;
+                  text?: string;
+                  elements?: unknown[];
+                };
+                const els = Array.isArray(v.elements) ? v.elements : [];
+                const txt = String(v.text || "").trim();
+                frameSummaries.push({
+                  index: f.index,
+                  url: f.url,
+                  textLen: txt.length,
+                  elementCount: els.length,
+                });
+                if (mergedElements.length < 140) {
+                  mergedElements.push(...els.slice(0, 140 - mergedElements.length));
+                }
+                if (txt) {
+                  textBlocks.push(
+                    f.index === 0
+                      ? txt
+                      : `\n--- [iframe #${f.index}: ${f.url.slice(0, 100)}] ---\n${txt}`
+                  );
+                }
+              }
+              return {
+                ok: true,
+                url: wv.getURL?.() || mainVal.url || "",
+                title: wv.getTitle?.() || mainVal.title || "",
+                frameCount: r.frameCount || validFrames.length,
+                frames: frameSummaries,
+                elements: mergedElements,
+                text: textBlocks.join("\n").slice(0, 16000),
+              };
+            }
+          }
+          const res = await wv.executeJavaScript<Record<string, unknown>>(
+            SNAPSHOT_SCRIPT.replace(/__TT_FRAME_IDX__/g, "0")
+          );
           return res || { ok: false, error: "获取页面快照失败" };
         }
+
         if (action === "click") {
-          const script = buildClickScript(
-            params.ref ? String(params.ref) : undefined,
-            params.text ? String(params.text) : undefined
-          );
+          const refArg = params.ref ? String(params.ref) : undefined;
+          const textArg = params.text ? String(params.text) : undefined;
+          const script = buildClickScript(refArg, textArg);
+          const targetFrame = explicitFrame ?? parseFrameFromRef(refArg);
+          if (desktopApi?.execWebviewFrames && wcId) {
+            if (targetFrame !== undefined) {
+              const r = await desktopApi.execWebviewFrames(wcId, {
+                code: script,
+                frameIndex: targetFrame,
+                userGesture: true,
+              });
+              return r.ok ? (r.value || { ok: true }) : r;
+            }
+            const r = await desktopApi.execWebviewFrames(wcId, {
+              code: script,
+              allFrames: true,
+              userGesture: true,
+            });
+            if (r.ok && Array.isArray(r.results)) {
+              const hit = r.results.find((f) => f.ok && f.value?.ok);
+              if (hit?.value) return { ...hit.value, frameIndex: hit.index };
+            }
+            return { ok: false, error: "所有帧中均未找到目标元素（请先执行 snapshot 获取最新 ref）" };
+          }
           return (await wv.executeJavaScript<Record<string, unknown>>(script, true)) || { ok: false };
         }
+
         if (action === "type") {
-          const script = buildTypeScript(
-            String(params.ref || ""),
-            String(params.text || ""),
-            Boolean(params.submit)
-          );
+          const refArg = String(params.ref || "");
+          const script = buildTypeScript(refArg, String(params.text || ""), Boolean(params.submit));
+          const targetFrame = explicitFrame ?? parseFrameFromRef(refArg) ?? 0;
+          if (desktopApi?.execWebviewFrames && wcId) {
+            const r = await desktopApi.execWebviewFrames(wcId, {
+              code: script,
+              frameIndex: targetFrame,
+              userGesture: true,
+            });
+            return r.ok ? (r.value || { ok: true }) : r;
+          }
           return (await wv.executeJavaScript<Record<string, unknown>>(script, true)) || { ok: false };
         }
+
         if (action === "scroll") {
           const script = buildScrollScript(
             String(params.direction || "down"),
             Number(params.amount || 560)
           );
+          if (desktopApi?.execWebviewFrames && wcId) {
+            if (explicitFrame !== undefined) {
+              const r = await desktopApi.execWebviewFrames(wcId, {
+                code: script,
+                frameIndex: explicitFrame,
+              });
+              return r.ok ? (r.value || { ok: true }) : r;
+            }
+            const r = await desktopApi.execWebviewFrames(wcId, {
+              code: script,
+              allFrames: true,
+            });
+            if (r.ok && Array.isArray(r.results)) {
+              // Prefer the first frame whose container actually moved (e.g. embedded JoySpace table iframe)
+              const movedHit = r.results.find((f) => f.ok && f.value?.ok && f.value?.moved);
+              if (movedHit?.value) return { ...movedHit.value, frameIndex: movedHit.index };
+              const anyOk = r.results.find((f) => f.ok && f.value?.ok);
+              if (anyOk?.value) return { ...anyOk.value, frameIndex: anyOk.index };
+            }
+          }
           return (await wv.executeJavaScript<Record<string, unknown>>(script)) || { ok: false };
         }
+
+        if (action === "eval") {
+          const code = String(params.code || "").trim();
+          if (!code) return { ok: false, error: "缺少要执行的 JS 代码" };
+          if (desktopApi?.execWebviewFrames && wcId) {
+            const r = await desktopApi.execWebviewFrames(wcId, {
+              code,
+              frameIndex: explicitFrame ?? 0,
+            });
+            return r.ok ? { ok: true, frameIndex: r.index, result: r.value } : r;
+          }
+          const val = await wv.executeJavaScript(code);
+          return { ok: true, frameIndex: 0, result: val };
+        }
+
         if (action === "screenshot") {
-          const desktopApi = (window as unknown as {
-            talktalkDesktop?: { captureWebview?: (id: number) => Promise<Record<string, unknown>> };
-          }).talktalkDesktop;
-          const wcId = wv.getWebContentsId?.();
           if (!desktopApi?.captureWebview || !wcId) {
             return { ok: false, error: "截屏通道未就绪" };
           }
@@ -233,7 +411,7 @@ export const RightWorkspacePanel = forwardRef<
         return { ok: false, error: `未知浏览器动作: ${action}` };
       },
     }),
-    [onNavigateBrowser]
+    [onNavigateBrowser, onChangeWidth]
   );
 
   const handleSendCurrentPageToAssistant = async () => {
@@ -444,7 +622,7 @@ export const RightWorkspacePanel = forwardRef<
       style={{
         width:
           typeof window !== "undefined" && window.innerWidth >= 768
-            ? `min(${width}px, 52vw)`
+            ? `min(${width}px, 78vw)`
             : undefined,
       }}
     >
