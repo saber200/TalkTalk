@@ -1268,14 +1268,27 @@ async function removeNativeAgyAccountSlot(slotId) {
   return { ok: true };
 }
 
+let switchingSlotInFlight = null;
+
 async function switchNativeAgySlot(slotId) {
   const store = loadAgySlotsStore();
   const target = store.slots.find((s) => s.id === slotId);
   if (!target) return { ok: false, error: "未找到指定的官方 CLI 账号槽位" };
-  store.activeSlotId = target.id;
-  saveAgySlotsStore(store);
-  await syncAccountsToRelay({ forceRefresh: true });
-  return { ok: true, email: target.email || target.label };
+  if (switchingSlotInFlight === slotId) {
+    return { ok: true, email: target.email || target.label, deduped: true };
+  }
+  switchingSlotInFlight = slotId;
+  try {
+    store.activeSlotId = target.id;
+    saveAgySlotsStore(store);
+    // Push active slot change immediately (sub-second UI feedback)
+    await syncAccountsToRelay({ forceRefresh: false });
+    // Refresh live quotas quietly in the background without blocking switch confirmation
+    syncAccountsToRelay({ forceRefresh: true }).catch(() => {});
+    return { ok: true, email: target.email || target.label };
+  } finally {
+    switchingSlotInFlight = null;
+  }
 }
 
 async function syncAccountsToRelay({ forceRefresh = false } = {}) {

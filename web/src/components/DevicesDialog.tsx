@@ -6,6 +6,7 @@ import {
   ChevronRight,
   KeyRound,
   Laptop,
+  Loader2,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -64,12 +65,15 @@ export function DevicesDialog({
   onRemoveAccount,
 }: DevicesDialogProps) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  // nodeId -> { accountId, prevUpdatedAt } held until real accounts_update confirms switch
+  const [switchingMap, setSwitchingMap] = useState<
+    Record<string, { accountId: string; prevUpdatedAt: number }>
+  >({});
   const [expandedAccountsMap, setExpandedAccountsMap] = useState<Record<string, boolean>>({});
   // nodeId -> previous updatedAt timestamp when refresh was clicked
   const [refreshingMap, setRefreshingMap] = useState<Record<string, number>>({});
 
-  // Auto-clear refreshing spinner once new updatedAt arrives from server
+  // Auto-clear refreshing & switching spinners ONLY when real updated state arrives from server
   useEffect(() => {
     setRefreshingMap((prev) => {
       let changed = false;
@@ -77,6 +81,24 @@ export function DevicesDialog({
       for (const [nodeId, prevTs] of Object.entries(prev)) {
         const curTs = accountsByNode[nodeId]?.updatedAt || 0;
         if (curTs && curTs !== prevTs) {
+          delete next[nodeId];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setSwitchingMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [nodeId, info] of Object.entries(prev)) {
+        const st = accountsByNode[nodeId];
+        if (!st) continue;
+        const targetNowCurrent = st.accounts?.some(
+          (a) => a.id === info.accountId && a.isCurrent
+        );
+        const tsChanged = Boolean(st.updatedAt && st.updatedAt !== info.prevUpdatedAt);
+        if (targetNowCurrent || tsChanged || !st.available) {
           delete next[nodeId];
           changed = true;
         }
@@ -147,7 +169,7 @@ export function DevicesDialog({
       open={open}
       onClose={() => {
         setConfirmRevokeId(null);
-        setSwitchingKey(null);
+        setSwitchingMap({});
         onClose();
       }}
       title="执行机器与账号管理"
@@ -401,8 +423,9 @@ export function DevicesDialog({
                         ) : (
                           <div className="space-y-1.5">
                             {accState.accounts.map((acc) => {
-                              const key = `${n.nodeId}::${acc.id}`;
-                              const isSwitching = switchingKey === key;
+                              const nodeSwitch = switchingMap[n.nodeId];
+                              const isSwitchingThis = nodeSwitch?.accountId === acc.id;
+                              const isNodeSwitching = Boolean(nodeSwitch);
                               return (
                                 <div
                                   key={acc.id}
@@ -459,18 +482,36 @@ export function DevicesDialog({
                                       ) : (
                                         <button
                                           type="button"
-                                          disabled={isSwitching || acc.disabled}
+                                          disabled={isNodeSwitching || acc.disabled}
                                           onClick={() => {
-                                            setSwitchingKey(key);
+                                            if (switchingMap[n.nodeId]) return;
+                                            const prevTs = accountsByNode[n.nodeId]?.updatedAt || 0;
+                                            setSwitchingMap((prev) => ({
+                                              ...prev,
+                                              [n.nodeId]: { accountId: acc.id, prevUpdatedAt: prevTs },
+                                            }));
                                             onSwitchAccount(n.nodeId, acc.id);
+                                            // Safety net only if runner drops offline mid-switch
                                             window.setTimeout(() => {
-                                              setSwitchingKey((cur) => (cur === key ? null : cur));
-                                            }, 3500);
+                                              setSwitchingMap((cur) =>
+                                                cur[n.nodeId]?.accountId === acc.id
+                                                  ? (() => {
+                                                      const copy = { ...cur };
+                                                      delete copy[n.nodeId];
+                                                      return copy;
+                                                    })()
+                                                  : cur
+                                              );
+                                            }, 25000);
                                           }}
-                                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)] disabled:opacity-45"
+                                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)] disabled:cursor-not-allowed disabled:opacity-45"
                                         >
-                                          <ArrowLeftRight size={11.5} strokeWidth={1.9} />
-                                          <span>{isSwitching ? "切换中..." : "切换"}</span>
+                                          {isSwitchingThis ? (
+                                            <Loader2 size={11.5} className="animate-spin" />
+                                          ) : (
+                                            <ArrowLeftRight size={11.5} strokeWidth={1.9} />
+                                          )}
+                                          <span>{isSwitchingThis ? "切换中..." : "切换"}</span>
                                         </button>
                                       )}
                                       {acc.removable && (
