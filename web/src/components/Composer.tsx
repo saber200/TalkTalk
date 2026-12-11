@@ -144,6 +144,7 @@ interface ComposerProps {
   selectedNodeId: string;
   onSelectNode: (id: string) => void;
   onSetInvokeBot: (botId: string | null) => void;
+  sendKey?: "enter" | "mod_enter";
 }
 
 type EffortLevel = "low" | "medium" | "high";
@@ -247,6 +248,7 @@ export function Composer({
   selectedNodeId,
   onSelectNode,
   onSetInvokeBot,
+  sendKey = "enter",
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -610,7 +612,11 @@ export function Composer({
         }
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const isSendTrigger =
+      sendKey === "mod_enter"
+        ? e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing
+        : e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing;
+    if (isSendTrigger) {
       e.preventDefault();
       if (canSend) {
         setSlashManualOpen(false);

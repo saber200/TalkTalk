@@ -37,6 +37,15 @@ import {
 } from "@/components/RightWorkspacePanel";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
+import {
+  FONT_STACKS,
+  THEME_PRESETS,
+  loadPreferences,
+  playNotificationChime,
+  resolveEffectiveTheme,
+  savePreferences,
+  type TalkTalkPreferences,
+} from "@/lib/preferences";
 import { apiUrl, cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
 import type {
   BotInfo,
@@ -126,8 +135,25 @@ export default function App() {
     () => localStorage.getItem(MODEL_KEY) || "gemini-4-neon-medium"
   );
 
+  const [prefs, setPrefs] = useState<TalkTalkPreferences>(() =>
+    loadPreferences(localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light")
+  );
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+
+  const updatePrefs = useCallback((patch: Partial<TalkTalkPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
+
   const [theme, setTheme] = useState<ThemeMode>(() =>
-    localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light"
+    resolveEffectiveTheme(
+      loadPreferences(localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light")
+        .themePreference
+    )
   );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(
@@ -214,7 +240,14 @@ export default function App() {
       force?: boolean;
       openDevices?: boolean;
       silent?: boolean;
+      bypassToggle?: boolean;
     }) => {
+      if (!payload.bypassToggle && !prefsRef.current.notificationsEnabled) {
+        return;
+      }
+      if (prefsRef.current.soundEnabled && !payload.silent) {
+        playNotificationChime(prefsRef.current.soundVolume);
+      }
       const desktopApi = (window as unknown as {
         talktalkDesktop?: {
           showNotification?: (p: {
@@ -249,7 +282,16 @@ export default function App() {
     []
   );
 
-  // Theme sync
+  // Theme sync (supports system / light / dark tri-state)
+  useEffect(() => {
+    const sync = () => setTheme(resolveEffectiveTheme(prefs.themePreference));
+    sync();
+    if (prefs.themePreference !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [prefs.themePreference]);
+
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", theme === "dark");
@@ -257,6 +299,49 @@ export default function App() {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", theme === "dark" ? "#111113" : "#FAF8F5");
   }, [theme]);
+
+  // Apply real Appearance preferences (font family, font size, contrast, theme preset / custom hex)
+  useEffect(() => {
+    const root = document.documentElement;
+    const fontInfo = FONT_STACKS[prefs.fontFamily] || FONT_STACKS.system;
+    root.style.setProperty("font-family", fontInfo.stack);
+    root.style.setProperty("font-size", `${prefs.fontSize || 14}px`);
+
+    if (prefs.contrast === "high") {
+      root.style.setProperty(
+        "--border-subtle",
+        theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.2)"
+      );
+      root.style.setProperty(
+        "--border-strong",
+        theme === "dark" ? "rgba(255,255,255,0.38)" : "rgba(0,0,0,0.36)"
+      );
+    } else {
+      root.style.removeProperty("--border-subtle");
+      root.style.removeProperty("--border-strong");
+    }
+
+    const preset = THEME_PRESETS[prefs.themePreset]?.[theme];
+    const bg = prefs.customBg || (prefs.themePreset !== "default" ? preset?.bg : "");
+    const fg = prefs.customFg || (prefs.themePreset !== "default" ? preset?.fg : "");
+    const accent = prefs.customAccent || (prefs.themePreset !== "default" ? preset?.accent : "");
+
+    if (bg) root.style.setProperty("--bg-canvas", bg);
+    else root.style.removeProperty("--bg-canvas");
+    if (fg) root.style.setProperty("--text-primary", fg);
+    else root.style.removeProperty("--text-primary");
+    if (accent) root.style.setProperty("--ring-focus", `${accent}33`);
+    else root.style.removeProperty("--ring-focus");
+  }, [
+    prefs.fontFamily,
+    prefs.fontSize,
+    prefs.contrast,
+    prefs.themePreset,
+    prefs.customBg,
+    prefs.customFg,
+    prefs.customAccent,
+    theme,
+  ]);
 
   // Persist desktop sidebar collapsed state + Cmd/Ctrl+B shortcut
   useEffect(() => {
@@ -272,6 +357,9 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         setDesktopSidebarCollapsed((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1158,8 +1246,8 @@ export default function App() {
     const text = inputText.trim();
     if ((!text && pendingAttachments.length === 0) || !activeSession || !connected) return;
 
-    // Workspace mode: queue when busy (user can click "Send Now" on queued item to interrupt)
-    if (activeSession.kind === "workspace" && activeTaskId) {
+    // Workspace mode: respect user's queueMode preference ("queue" vs "interrupt")
+    if (activeSession.kind === "workspace" && activeTaskId && prefsRef.current.queueMode === "queue") {
       const item: QueuedMessageItem = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         text,
@@ -1175,8 +1263,8 @@ export default function App() {
       return;
     }
 
-    // Assistant mode: seamless interrupt (personal agent feel); idle workspace: send directly
-    const shouldInterrupt = activeSession.kind === "assistant" && Boolean(activeTaskId);
+    // Assistant mode (or workspace interrupt mode): seamless interrupt; idle workspace: send directly
+    const shouldInterrupt = Boolean(activeTaskId);
     dispatchChatMessage(activeSession, text, pendingAttachments, shouldInterrupt);
     setInputText("");
     setPendingAttachments([]);
@@ -1279,6 +1367,10 @@ export default function App() {
   };
 
   const handleOpenWebInSideBrowser = (url: string) => {
+    if (!prefsRef.current.openLinksInBuiltin) {
+      handleOpenExternalUrl(url);
+      return;
+    }
     setRightBrowserUrl(url);
     setRightPanelMode("browser");
     setRightPanelOpen(true);
@@ -1437,7 +1529,9 @@ export default function App() {
         connected={connected}
         user={user}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        onToggleTheme={() =>
+          updatePrefs({ themePreference: theme === "light" ? "dark" : "light" })
+        }
         sidebarTab={sidebarTab}
         onSwitchTab={handleSwitchSidebarTab}
         workspaceSessions={workspaceSessions}
@@ -1983,6 +2077,7 @@ export default function App() {
               localStorage.setItem(NODE_KEY, id);
             }}
             onSetInvokeBot={handleSetInvokeBot}
+            sendKey={prefs.sendKey}
           />
           )}
         </div>
@@ -2147,15 +2242,25 @@ export default function App() {
         </div>
       )}
 
-      {/* Unified Settings Center Dialog */}
+      {/* Unified Settings Center Dialog (Antigravity-aligned) */}
       <SettingsDialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+        user={user}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        prefs={prefs}
+        onUpdatePrefs={updatePrefs}
+        models={models}
+        selectedModel={selectedModel}
+        onSelectModel={(id) => {
+          setSelectedModel(id);
+          localStorage.setItem(MODEL_KEY, id);
+        }}
         providers={providers}
         engineStatusByNode={engineStatusByNode}
         nodes={nodes}
+        projectsByNode={projectsByNode}
+        activeDeviceId={effectiveDeviceId}
         testResults={providerTestResults}
         onUpdateProvider={(payload) => sendWs({ type: "update_model_provider", ...payload })}
         onTestProvider={(providerId) => {
@@ -2175,6 +2280,16 @@ export default function App() {
           setDevicesOpen(true);
           if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });
         }}
+        onTestNotification={() => {
+          notifyDesktop({
+            title: "TalkTalk · 测试通知",
+            body: "Mac / Windows 原生通知通道运行正常，任务完成时会第一时间提醒你。",
+            force: true,
+            bypassToggle: true,
+          });
+          pushToast("已发送系统测试通知", "success");
+        }}
+        onToast={pushToast}
       />
 
       {/* Session Handoff to Assistant Dialog */}

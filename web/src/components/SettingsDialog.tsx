@@ -1,39 +1,70 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  Bell,
+  Briefcase,
+  Check,
   CheckCircle2,
-  Cloud,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
+  Folder,
   KeyRound,
   Loader2,
+  Monitor,
   Moon,
-  Palette,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
-  Sparkles,
   Sun,
   Trash2,
+  Volume2,
+  Wrench,
+  X,
   Zap,
 } from "lucide-react";
-import { Dialog } from "@/components/ui/Dialog";
-import { cn } from "@/lib/utils";
+import {
+  FONT_STACKS,
+  THEME_PRESETS,
+  playNotificationChime,
+  type ContrastMode,
+  type FontChoice,
+  type LayoutMode,
+  type PermissionPreset,
+  type TalkTalkPreferences,
+  type ThemeColorPreset,
+  type ThemePreference,
+} from "@/lib/preferences";
+import { cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
 import type {
   CliEngineStatus,
+  ModelInfo,
   ModelProviderInfo,
+  ProjectInfo,
   RunnerNode,
   ThemeMode,
+  UserInfo,
 } from "@/types";
 
 interface SettingsDialogProps {
   open: boolean;
   onClose: () => void;
+  user: UserInfo | null;
   theme: ThemeMode;
-  onToggleTheme: () => void;
+  prefs: TalkTalkPreferences;
+  onUpdatePrefs: (patch: Partial<TalkTalkPreferences>) => void;
+  models: ModelInfo[];
+  selectedModel: string;
+  onSelectModel: (id: string) => void;
   providers: ModelProviderInfo[];
   engineStatusByNode: Record<string, Record<string, CliEngineStatus>>;
   nodes: RunnerNode[];
-  testResults: Record<string, { ok: boolean; latencyMs?: number | null; error?: string; testing?: boolean }>;
+  projectsByNode: Record<string, ProjectInfo[]>;
+  activeDeviceId: string;
+  testResults: Record<
+    string,
+    { ok: boolean; latencyMs?: number | null; error?: string; testing?: boolean }
+  >;
   onUpdateProvider: (payload: {
     providerId: string;
     enabled?: boolean;
@@ -44,393 +75,1430 @@ interface SettingsDialogProps {
   onCheckCliEngine: (nodeId?: string) => void;
   onUpdateCliEngine: (nodeId?: string) => void;
   onOpenDevices: () => void;
+  onTestNotification: () => void;
+  onToast: (text: string, level?: "info" | "success" | "error") => void;
 }
 
-type SettingsTab = "models" | "appearance" | "cloud";
+type BuiltinSection =
+  | "general"
+  | "app"
+  | "appearance"
+  | "shortcuts"
+  | "notifications"
+  | "models"
+  | "browser";
+
+type ActiveSection = BuiltinSection | `project:${string}`;
+
+const NAV_ITEMS: Array<{ id: BuiltinSection; label: string }> = [
+  { id: "general", label: "常规" },
+  { id: "app", label: "应用" },
+  { id: "appearance", label: "外观" },
+  { id: "shortcuts", label: "快捷键" },
+  { id: "notifications", label: "通知" },
+  { id: "models", label: "模型" },
+  { id: "browser", label: "浏览器" },
+];
+
+function ToggleSwitch({
+  checked,
+  disabled,
+  onChange,
+  ariaLabel,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (val: boolean) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        "relative inline-flex h-[24px] w-[42px] shrink-0 items-center rounded-full transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-45",
+        checked ? "bg-[#5E92F3]" : "bg-[var(--border-strong)]"
+      )}
+    >
+      <span
+        className={cn(
+          "inline-block h-[18px] w-[18px] rounded-full bg-white shadow-xs transition-transform duration-200",
+          checked ? "translate-x-[21px]" : "translate-x-[3px]"
+        )}
+      />
+    </button>
+  );
+}
 
 export function SettingsDialog({
   open,
   onClose,
+  user,
   theme,
-  onToggleTheme,
+  prefs,
+  onUpdatePrefs,
+  models,
+  selectedModel,
+  onSelectModel,
   providers,
   engineStatusByNode,
   nodes,
+  projectsByNode,
+  activeDeviceId,
   testResults,
   onUpdateProvider,
   onTestProvider,
   onCheckCliEngine,
   onUpdateCliEngine,
   onOpenDevices,
+  onTestNotification,
+  onToast,
 }: SettingsDialogProps) {
-  const [tab, setTab] = useState<SettingsTab>("models");
+  const [section, setSection] = useState<ActiveSection>("general");
+  const [showAllProjects, setShowAllProjects] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  const projectList = useMemo(() => {
+    const seen = new Map<string, ProjectInfo>();
+    const preferred = activeDeviceId ? projectsByNode[activeDeviceId] || [] : [];
+    for (const p of preferred) {
+      if (p?.name && !seen.has(p.name)) seen.set(p.name, p);
+    }
+    for (const list of Object.values(projectsByNode || {})) {
+      for (const p of list || []) {
+        if (p?.name && !seen.has(p.name)) seen.set(p.name, p);
+      }
+    }
+    return Array.from(seen.values());
+  }, [projectsByNode, activeDeviceId]);
+
+  const visibleProjects = showAllProjects ? projectList : projectList.slice(0, 4);
+
+  const activeNode = useMemo(
+    () => nodes.find((n) => n.nodeId === activeDeviceId) || nodes[0] || null,
+    [nodes, activeDeviceId]
+  );
 
   const antigravityProvider = providers.find((p) => p.id === "antigravity");
   const apiProviders = providers.filter((p) => p.kind === "api");
-
   const nodeEngineEntries = nodes.map((n) => ({
     node: n,
     status: engineStatusByNode[n.nodeId]?.antigravity || null,
   }));
 
+  const currentPresetColors =
+    THEME_PRESETS[prefs.themePreset]?.[theme] || THEME_PRESETS.default[theme];
+  const displayBg = prefs.customBg || currentPresetColors.bg;
+  const displayFg = prefs.customFg || currentPresetColors.fg;
+  const displayAccent = prefs.customAccent || currentPresetColors.accent;
+
+  const remoteShareUrl =
+    typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
+
+  if (!open) return null;
+
+  const selectedProjectName = section.startsWith("project:")
+    ? section.slice("project:".length)
+    : null;
+  const selectedProjectOverride = selectedProjectName
+    ? prefs.projectOverrides[selectedProjectName] || {}
+    : {};
+
+  const updateProjectOverride = (
+    projName: string,
+    patch: { permissionPreset?: "inherit" | PermissionPreset; defaultModel?: string }
+  ) => {
+    onUpdatePrefs({
+      projectOverrides: {
+        ...prefs.projectOverrides,
+        [projName]: {
+          ...(prefs.projectOverrides[projName] || {}),
+          ...patch,
+        },
+      },
+    });
+  };
+
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title="设置中心"
-      description="统一管理模型渠道、隐性 CLI 引擎与界面偏好，API Key 仅脱敏保存在云端。"
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-xs animate-fade-in md:p-6"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="flex flex-col gap-4">
-        {/* Top Segmented Tabs */}
-        <div className="inline-flex w-fit items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] p-1 text-[12.5px]">
-          {(
-            [
-              ["models", "模型与引擎", Sparkles],
-              ["appearance", "外观与通用", Palette],
-              ["cloud", "设备与云端", Cloud],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition-all",
-                tab === id
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-              )}
-            >
-              <Icon size={13} strokeWidth={1.85} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="设置"
+        className="relative flex h-[min(84vh,690px)] w-full max-w-[940px] overflow-hidden rounded-[20px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xl animate-modal-in"
+      >
+        {/* Left Navigation Column (Antigravity-style) */}
+        <aside className="flex w-[196px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 sm:w-[214px]">
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-4 pb-3">
+            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+              设置
+            </div>
+            <nav className="space-y-0.5">
+              {NAV_ITEMS.map((item) => {
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSection(item.id)}
+                    className={cn(
+                      "flex w-full items-center rounded-[10px] px-3 py-2 text-left text-[13.5px] transition-colors",
+                      active
+                        ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60 hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
 
-        {/* Tab 1: Models & Engines */}
-        {tab === "models" && (
-          <div className="max-h-[62vh] space-y-4 overflow-y-auto pr-0.5">
-            {/* 1. Gemini Official Antigravity (Compliant CLI) */}
-            <div className="rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/50 p-4">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-semibold text-[var(--text-primary)]">
-                      {antigravityProvider?.name || "Gemini 官方 Antigravity"}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                      <ShieldCheck size={11} strokeWidth={2} />
-                      官方合规原生 CLI
-                    </span>
-                  </div>
-                  <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                    {antigravityProvider?.complianceNote ||
-                      "通过本机官方 agy CLI 隐性托管执行，直接继承你的官方 Antigravity 账号额度与本地工具能力，绝不走反代。"}
-                  </p>
-                </div>
-
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={antigravityProvider?.enabled !== false}
-                    onChange={(e) =>
-                      onUpdateProvider({ providerId: "antigravity", enabled: e.target.checked })
-                    }
-                    className="h-4 w-4 rounded accent-violet-600"
-                  />
-                  <span>启用</span>
-                </label>
+            {/* Projects Section */}
+            <div className="mt-5 px-2.5 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+              项目
+            </div>
+            {projectList.length === 0 ? (
+              <div className="px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
+                暂无已同步项目
               </div>
+            ) : (
+              <div className="space-y-0.5">
+                {visibleProjects.map((proj) => {
+                  const key: ActiveSection = `project:${proj.name}`;
+                  const active = section === key;
+                  return (
+                    <button
+                      key={proj.name}
+                      type="button"
+                      onClick={() => setSection(key)}
+                      title={proj.path || proj.name}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-[10px] px-3 py-1.5 text-left text-[13px] transition-colors",
+                        active
+                          ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]/60 hover:text-[var(--text-primary)]"
+                      )}
+                    >
+                      <span className="truncate">{proj.name}</span>
+                    </button>
+                  );
+                })}
+                {projectList.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllProjects((v) => !v)}
+                    className="w-full rounded-[10px] px-3 py-1.5 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                  >
+                    {showAllProjects ? "收起项目" : `显示全部 (${projectList.length})`}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
-              {/* Online Device CLI Status */}
-              <div className="mt-3 space-y-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                    本机隐性托管状态（无黑框自动检测与更新）
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onCheckCliEngine()}
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-                    >
-                      <RefreshCw size={11.5} />
-                      <span>刷新</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenDevices();
-                      }}
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-                    >
-                      <Cpu size={11.5} />
-                      <span>官方账号与额度</span>
-                    </button>
-                  </div>
+          {/* Bottom User & Devices Footer */}
+          <div className="border-t border-[var(--border-subtle)] p-3">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenDevices();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[12px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+              title="管理在线设备与官方账号额度"
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-[13px] font-semibold text-white">
+                {(user?.username || "老").slice(0, 1).toUpperCase()}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                  {user?.username || "老板"}
                 </div>
+                <div className="truncate text-[11px] text-[var(--text-muted)]">
+                  {nodes.length > 0 ? `${nodes.length} 台设备在线 · 账号管理` : "设备与账号管理"}
+                </div>
+              </div>
+            </button>
+          </div>
+        </aside>
 
-                {nodeEngineEntries.length === 0 ? (
-                  <div className="py-2 text-[12px] text-[var(--text-muted)]">
-                    当前没有在线的执行设备（掌机或 Mac 上线后将自动检测官方 agy 状态）。
+        {/* Right Detail Panel */}
+        <section className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-surface)]">
+          {/* Top-right Close Button */}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭设置"
+            className="absolute top-4 right-4 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X size={16} strokeWidth={1.85} />
+          </button>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-7 py-7 sm:px-10 sm:py-8">
+            <div className="mx-auto max-w-[600px] space-y-6">
+              {/* 1. 常规 */}
+              {section === "general" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      常规
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      配置智能体执行、排队消息发送以及权限。
+                    </p>
                   </div>
-                ) : (
-                  <div className="space-y-2">
-                    {nodeEngineEntries.map(({ node, status }) => (
-                      <div
-                        key={node.nodeId}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                            <span>{node.nodeName}</span>
-                            {status?.installed ? (
-                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] text-emerald-700 dark:text-emerald-300">
-                                已就绪 {status.version ? `· ${status.version}` : ""}
-                              </span>
-                            ) : (
-                              <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10.5px] text-amber-700 dark:text-amber-300">
-                                待检测
-                              </span>
+
+                  {/* 界面布局 */}
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      界面布局
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {(
+                        [
+                          {
+                            id: "knowledge" as LayoutMode,
+                            title: "知识工作",
+                            desc: "精简界面，适合研究、写作和日常任务。",
+                            Icon: Briefcase,
+                          },
+                          {
+                            id: "engineering" as LayoutMode,
+                            title: "软件工程",
+                            desc: "完整界面，适合编程、使用开发者工具和管理智能体。",
+                            Icon: Wrench,
+                          },
+                        ] as const
+                      ).map(({ id, title, desc, Icon }) => {
+                        const active = prefs.layoutMode === id;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => onUpdatePrefs({ layoutMode: id })}
+                            className={cn(
+                              "flex flex-col items-start rounded-[14px] border p-4 text-left transition-all",
+                              active
+                                ? "border-[#5E92F3]/70 bg-[#5E92F3]/[0.07] ring-1 ring-[#5E92F3]/30"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/50 hover:border-[var(--border-strong)]"
                             )}
-                          </div>
-                          {status?.lastOutput && (
-                            <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
-                              {status.lastOutput}
+                          >
+                            <Icon
+                              size={16}
+                              strokeWidth={1.8}
+                              className={
+                                active ? "text-[#5E92F3]" : "text-[var(--text-secondary)]"
+                              }
+                            />
+                            <div className="mt-3 text-[14px] font-semibold text-[var(--text-primary)]">
+                              {title}
                             </div>
-                          )}
+                            <div className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                              {desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 全局权限 */}
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                        全局权限
+                      </div>
+                      <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                        配置全局允许和拒绝的资源权限（涉及花钱、外发与删除始终需老板确认）。
+                      </p>
+                    </div>
+                    <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            权限预设
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            控制智能体可以执行的操作。
+                          </div>
+                        </div>
+                        <select
+                          value={prefs.permissionPreset}
+                          onChange={(e) =>
+                            onUpdatePrefs({
+                              permissionPreset: e.target.value as PermissionPreset,
+                            })
+                          }
+                          className="h-9 min-w-[136px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        >
+                          <option value="fast">极速</option>
+                          <option value="balanced">平衡</option>
+                          <option value="strict">严格</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 输入框 */}
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      输入框
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            排队消息
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            配置工作台任务执行中发送后续消息的方式（助理默认支持无感插队）。
+                          </div>
+                        </div>
+                        <div className="inline-flex shrink-0 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[12.5px]">
+                          {(
+                            [
+                              ["queue", "排队"],
+                              ["interrupt", "立即发送"],
+                            ] as const
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onUpdatePrefs({ queueMode: val })}
+                              className={cn(
+                                "rounded-[8px] px-3 py-1 font-medium transition-colors",
+                                prefs.queueMode === val
+                                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                              )}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            发送消息
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            选择在聊天输入框中用于发送消息的按键。
+                          </div>
+                        </div>
+                        <div className="inline-flex shrink-0 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[12.5px]">
+                          {(
+                            [
+                              ["enter", "Enter"],
+                              ["mod_enter", "Cmd+Enter"],
+                            ] as const
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onUpdatePrefs({ sendKey: val })}
+                              className={cn(
+                                "rounded-[8px] px-3 py-1 font-medium transition-colors",
+                                prefs.sendKey === val
+                                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                              )}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 2. 应用 */}
+              {section === "app" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      应用
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      管理 TalkTalk 桌面端与远程连接设置。
+                    </p>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      常规
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            阻止计算机睡眠
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            在内置 Runner 运行期间阻止计算机进入睡眠状态（macOS 自动挂载 caffeinate）。
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={prefs.preventSleep}
+                          onChange={(val) => onUpdatePrefs({ preventSleep: val })}
+                          ariaLabel="阻止计算机睡眠"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            保留在菜单栏
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            所有窗口关闭后，仍保持应用在系统托盘中可用并在后台继续运行。
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={prefs.keepInTray}
+                          onChange={(val) => onUpdatePrefs({ keepInTray: val })}
+                          ariaLabel="保留在菜单栏"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      远程控制
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            启用远程控制
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            允许从手机或其他设备连接并使用本地智能体。
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={prefs.remoteControlEnabled}
+                          onChange={(val) => onUpdatePrefs({ remoteControlEnabled: val })}
+                          ariaLabel="启用远程控制"
+                        />
+                      </div>
+
+                      <div className="space-y-2.5 px-4 py-3.5">
+                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                          当前在线设备
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px]">
+                          <span className="font-mono text-[var(--text-primary)]">
+                            {activeNode
+                              ? `${cleanNodeName(activeNode.nodeName)} (${activeNode.nodeId})`
+                              : "当前暂无在线设备"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(remoteShareUrl);
+                              if (ok) {
+                                setCopiedUrl(true);
+                                onToast("已复制远程访问链接", "success");
+                                setTimeout(() => setCopiedUrl(false), 1800);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-[#5E92F3] hover:bg-[var(--bg-surface-hover)]"
+                          >
+                            {copiedUrl ? <Check size={12.5} /> : <Copy size={12.5} />}
+                            <span>{copiedUrl ? "已复制" : "复制链接"}</span>
+                          </button>
+                        </div>
+                        <div className="text-[12px] text-[var(--text-muted)]">
+                          在手机或其他电脑打开该链接即可远程操控本机；也可以进入{" "}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenDevices();
+                            }}
+                            className="font-medium text-[#5E92F3] hover:underline"
+                          >
+                            设备与配对管理
+                          </button>{" "}
+                          查看全部节点。
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      通知
+                    </div>
+                    <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            系统通知通道
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            测试当前设备的原生系统弹窗是否正常送达。
+                          </div>
                         </div>
                         <button
                           type="button"
-                          disabled={Boolean(status?.updating)}
-                          onClick={() => onUpdateCliEngine(node.nodeId)}
-                          className="inline-flex h-7 items-center gap-1 rounded-full bg-violet-600 px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-violet-700 disabled:opacity-50"
+                          onClick={onTestNotification}
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
                         >
-                          {status?.updating ? (
-                            <Loader2 size={11.5} className="animate-spin" />
-                          ) : (
-                            <Download size={11.5} />
-                          )}
-                          <span>{status?.updating ? "静默更新中..." : "静默检查更新"}</span>
+                          <Bell size={13} />
+                          <span>发送测试通知</span>
                         </button>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 3. 外观 */}
+              {section === "appearance" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      外观
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      配置智能体的视觉主题与界面显示偏好。
+                    </p>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      外观
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      {/* Theme Tri-State */}
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          主题
+                        </div>
+                        <div className="inline-flex rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                          {(
+                            [
+                              ["system", "跟随系统", Monitor],
+                              ["light", "浅色模式", Sun],
+                              ["dark", "深色模式", Moon],
+                            ] as Array<[ThemePreference, string, typeof Monitor]>
+                          ).map(([modeVal, title, Icon]) => (
+                            <button
+                              key={modeVal}
+                              type="button"
+                              title={title}
+                              onClick={() => onUpdatePrefs({ themePreference: modeVal })}
+                              className={cn(
+                                "flex h-7 w-9 items-center justify-center rounded-[8px] transition-colors",
+                                prefs.themePreference === modeVal
+                                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                              )}
+                            >
+                              <Icon size={14} strokeWidth={1.85} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Contrast */}
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          对比度
+                        </div>
+                        <div className="inline-flex rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[12.5px]">
+                          {(
+                            [
+                              ["default", "默认"],
+                              ["high", "严格"],
+                            ] as Array<[ContrastMode, string]>
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onUpdatePrefs({ contrast: val })}
+                              className={cn(
+                                "rounded-[8px] px-3 py-1 font-medium transition-colors",
+                                prefs.contrast === val
+                                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                              )}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Font Family */}
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          字体
+                        </div>
+                        <select
+                          value={prefs.fontFamily}
+                          onChange={(e) =>
+                            onUpdatePrefs({ fontFamily: e.target.value as FontChoice })
+                          }
+                          className="h-8 min-w-[180px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        >
+                          {(Object.keys(FONT_STACKS) as FontChoice[]).map((k) => (
+                            <option key={k} value={k}>
+                              {FONT_STACKS[k].label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Font Size */}
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          字体大小
+                        </div>
+                        <select
+                          value={prefs.fontSize}
+                          onChange={(e) =>
+                            onUpdatePrefs({ fontSize: Number(e.target.value) || 14 })
+                          }
+                          className="h-8 min-w-[120px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        >
+                          {[13, 14, 15, 16].map((sz) => (
+                            <option key={sz} value={sz}>
+                              {sz}px
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Theme Colors Preset & Custom Hex */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                        {theme === "dark" ? "深色主题" : "浅色主题"}
+                      </span>
+                      {(prefs.themePreset !== "default" ||
+                        prefs.customBg ||
+                        prefs.customFg ||
+                        prefs.customAccent) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdatePrefs({
+                              themePreset: "default",
+                              customBg: "",
+                              customFg: "",
+                              customAccent: "",
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          <RotateCcw size={11} />
+                          <span>恢复默认</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          预设
+                        </div>
+                        <select
+                          value={prefs.themePreset}
+                          onChange={(e) =>
+                            onUpdatePrefs({
+                              themePreset: e.target.value as ThemeColorPreset,
+                              customBg: "",
+                              customFg: "",
+                              customAccent: "",
+                            })
+                          }
+                          className="h-8 min-w-[160px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        >
+                          {(Object.keys(THEME_PRESETS) as ThemeColorPreset[]).map((k) => (
+                            <option key={k} value={k}>
+                              {THEME_PRESETS[k].label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {(
+                        [
+                          ["背景色", displayBg, "customBg"],
+                          ["前景色", displayFg, "customFg"],
+                          ["强调色", displayAccent, "customAccent"],
+                        ] as const
+                      ).map(([label, hexVal, field]) => (
+                        <div
+                          key={field}
+                          className="flex items-center justify-between gap-4 px-4 py-3"
+                        >
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            {label}
+                          </div>
+                          <label className="inline-flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                            <input
+                              type="color"
+                              value={hexVal}
+                              onChange={(e) => onUpdatePrefs({ [field]: e.target.value })}
+                              className="h-4 w-4 cursor-pointer rounded border-0 bg-transparent p-0"
+                            />
+                            <span className="font-mono text-[12px] uppercase text-[var(--text-primary)]">
+                              {hexVal}
+                            </span>
+                          </label>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 4. 快捷键 */}
+              {section === "shortcuts" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      快捷键
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      TalkTalk 桌面端与网页端常用键盘快捷键一览。
+                    </p>
+                  </div>
+
+                  <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                    {[
+                      {
+                        label: "发送消息",
+                        desc: "可在「常规 → 输入框」中自由切换",
+                        keys: prefs.sendKey === "mod_enter" ? ["⌘ / Ctrl", "Enter"] : ["Enter"],
+                      },
+                      {
+                        label: "输入框换行",
+                        desc: "在当前消息中插入换行符",
+                        keys: prefs.sendKey === "mod_enter" ? ["Enter"] : ["Shift", "Enter"],
+                      },
+                      {
+                        label: "唤出命令与云端技能",
+                        desc: "输入斜杠检索 agy 内置命令与云端托管 Skills",
+                        keys: ["/"],
+                      },
+                      {
+                        label: "折叠 / 展开左侧边栏",
+                        desc: "随时腾出宽敞的对话与右侧分屏空间",
+                        keys: ["⌘ / Ctrl", "B"],
+                      },
+                      {
+                        label: "打开设置中心",
+                        desc: "在任意页面快速打开本设置弹窗",
+                        keys: ["⌘ / Ctrl", ","],
+                      },
+                      {
+                        label: "刷新云端最新界面",
+                        desc: "无需重启桌面端即可热更新前端版本",
+                        keys: ["⌘ / Ctrl", "R"],
+                      },
+                      {
+                        label: "关闭当前弹窗或菜单",
+                        desc: "退出设置、插件中心或右键菜单",
+                        keys: ["Esc"],
+                      },
+                    ].map((row) => (
+                      <div
+                        key={row.label}
+                        className="flex items-center justify-between gap-4 px-4 py-3"
+                      >
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            {row.label}
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            {row.desc}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {row.keys.map((k) => (
+                            <kbd
+                              key={k}
+                              className="rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-secondary)] shadow-2xs"
+                            >
+                              {k}
+                            </kbd>
+                          ))}
+                        </div>
                       </div>
                     ))}
                   </div>
-                )}
-              </div>
-            </div>
+                </>
+              )}
 
-            {/* 2 & 3. Official API Providers (DeepSeek + GLM) */}
-            {apiProviders.map((prov) => {
-              const draftKey = keyDrafts[prov.id] ?? "";
-              const tRes = testResults[prov.id];
-              return (
-                <div
-                  key={prov.id}
-                  className="rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/50 p-4"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[14px] font-semibold text-[var(--text-primary)]">
-                          {prov.name}
-                        </span>
-                        {prov.enabled ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                            <CheckCircle2 size={11} />
-                            已启用
-                          </span>
-                        ) : (
-                          <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
-                            {prov.hasKey ? "已停用" : "未配置 Key"}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                        {prov.description}
-                      </p>
-                    </div>
-
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-                      <input
-                        type="checkbox"
-                        disabled={!prov.hasKey}
-                        checked={prov.enabled}
-                        onChange={(e) =>
-                          onUpdateProvider({ providerId: prov.id, enabled: e.target.checked })
-                        }
-                        className="h-4 w-4 rounded accent-violet-600 disabled:opacity-40"
-                      />
-                      <span>启用</span>
-                    </label>
+              {/* 5. 通知 */}
+              {section === "notifications" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      通知
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      管理您的通知偏好设置。
+                    </p>
                   </div>
 
-                  {/* API Key Input */}
-                  <div className="mt-3 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="relative min-w-[200px] flex-1">
-                        <KeyRound
-                          size={13}
-                          className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[var(--text-muted)]"
-                        />
-                        <input
-                          type="password"
-                          value={draftKey}
-                          onChange={(e) =>
-                            setKeyDrafts((prev) => ({ ...prev, [prov.id]: e.target.value }))
-                          }
-                          placeholder={
-                            prov.hasKey
-                              ? `已保存 (${prov.keyPreview})，输入新 Key 可覆盖`
-                              : `粘贴 ${prov.name} Key...`
-                          }
-                          className="h-8 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)]"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!draftKey.trim()}
-                        onClick={() => {
-                          onUpdateProvider({
-                            providerId: prov.id,
-                            apiKey: draftKey.trim(),
-                            enabled: true,
-                          });
-                          setKeyDrafts((prev) => ({ ...prev, [prov.id]: "" }));
-                        }}
-                        className="inline-flex h-8 items-center rounded-full bg-violet-600 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        保存并启用
-                      </button>
-                      {prov.hasKey && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={Boolean(tRes?.testing)}
-                            onClick={() => onTestProvider(prov.id)}
-                            className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                          >
-                            {tRes?.testing ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <Zap size={12} />
-                            )}
-                            <span>测试连接</span>
-                          </button>
-                          <button
-                            type="button"
-                            title="清除已保存的 API Key"
-                            onClick={() =>
-                              onUpdateProvider({
-                                providerId: prov.id,
-                                apiKey: "__CLEAR__",
-                                enabled: false,
-                              })
-                            }
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] transition-colors hover:border-red-500/40 hover:text-red-500"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </>
-                      )}
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      常规
                     </div>
-
-                    {/* Models + Docs link */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span>内置模型：</span>
-                        {prov.models.map((m) => (
-                          <span
-                            key={m.id}
-                            className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
-                          >
-                            {m.label}
-                          </span>
-                        ))}
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            为智能体启用通知
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            当需要你采取操作或智能体完成任务时弹出系统通知。
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={prefs.notificationsEnabled}
+                          onChange={(val) => onUpdatePrefs({ notificationsEnabled: val })}
+                          ariaLabel="为智能体启用通知"
+                        />
                       </div>
-                      {prov.docsUrl && (
-                        <a
-                          href={prov.docsUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-0.5 text-violet-600 hover:underline dark:text-violet-400"
+
+                      <div className="flex items-center justify-between gap-4 px-4 py-3">
+                        <div className="text-[12.5px] text-[var(--text-muted)]">
+                          立即验证 Mac / Windows 系统弹窗是否生效
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onTestNotification}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
                         >
-                          <span>获取官方 Key</span>
-                          <ExternalLink size={11} />
-                        </a>
+                          <Bell size={12.5} />
+                          <span>发送测试通知</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                      声音
+                    </div>
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            启用智能体提示音
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            当需要你采取操作或智能体完成任务时播放提示音。
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={prefs.soundEnabled}
+                          onChange={(val) => {
+                            onUpdatePrefs({ soundEnabled: val });
+                            if (val) playNotificationChime(prefs.soundVolume);
+                          }}
+                          ariaLabel="启用智能体提示音"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            音量
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            设置智能体提示音的音量。
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={prefs.soundVolume}
+                            onChange={(e) =>
+                              onUpdatePrefs({ soundVolume: Number(e.target.value) })
+                            }
+                            onMouseUp={() => {
+                              if (prefs.soundEnabled) playNotificationChime(prefs.soundVolume);
+                            }}
+                            className="h-1.5 w-32 cursor-pointer appearance-none rounded-full bg-[var(--border-strong)] accent-[#5E92F3]"
+                          />
+                          <span className="w-10 text-right font-mono text-[12.5px] text-[var(--text-secondary)]">
+                            {prefs.soundVolume}%
+                          </span>
+                          <button
+                            type="button"
+                            title="试听提示音"
+                            onClick={() => playNotificationChime(prefs.soundVolume)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            <Volume2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 6. 模型 */}
+              {section === "models" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      模型
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      配置默认对话模型、官方 Antigravity CLI 托管状态及外部官方 API 渠道。
+                    </p>
+                  </div>
+
+                  {/* Default Model Selector */}
+                  <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          当前默认模型
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          新对话与快捷发送时使用的主力模型与思考深度。
+                        </div>
+                      </div>
+                      <select
+                        value={selectedModel}
+                        onChange={(e) => onSelectModel(e.target.value)}
+                        className="h-9 max-w-[220px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* 1. Gemini Official Antigravity (Compliant CLI) */}
+                  <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+                            {antigravityProvider?.name || "Gemini 官方 Antigravity"}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                            <ShieldCheck size={11} strokeWidth={2} />
+                            官方合规原生 CLI
+                          </span>
+                        </div>
+                        <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
+                          {antigravityProvider?.complianceNote ||
+                            "通过本机官方 agy CLI 隐性托管执行，直接继承你的官方 Antigravity 账号额度与本地工具能力，绝不走反代。"}
+                        </p>
+                      </div>
+
+                      <ToggleSwitch
+                        checked={antigravityProvider?.enabled !== false}
+                        onChange={(val) =>
+                          onUpdateProvider({ providerId: "antigravity", enabled: val })
+                        }
+                        ariaLabel="启用官方 Antigravity"
+                      />
+                    </div>
+
+                    <div className="mt-3 space-y-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                          本机隐性托管状态（无黑框自动检测与更新）
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onCheckCliEngine()}
+                            className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            <RefreshCw size={11.5} />
+                            <span>刷新</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenDevices();
+                            }}
+                            className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                          >
+                            <Cpu size={11.5} />
+                            <span>官方账号与额度</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {nodeEngineEntries.length === 0 ? (
+                        <div className="py-1.5 text-[12px] text-[var(--text-muted)]">
+                          当前没有在线的执行设备（掌机或 Mac 上线后将自动检测官方 agy 状态）。
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {nodeEngineEntries.map(({ node, status }) => (
+                            <div
+                              key={node.nodeId}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                                  <span>{cleanNodeName(node.nodeName)}</span>
+                                  {status?.installed ? (
+                                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                                      已就绪 {status.version ? `· ${status.version}` : ""}
+                                    </span>
+                                  ) : (
+                                    <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10.5px] text-amber-700 dark:text-amber-300">
+                                      待检测
+                                    </span>
+                                  )}
+                                </div>
+                                {status?.lastOutput && (
+                                  <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                                    {status.lastOutput}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={Boolean(status?.updating)}
+                                onClick={() => onUpdateCliEngine(node.nodeId)}
+                                className="inline-flex h-7 items-center gap-1 rounded-full bg-[#5E92F3] px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                              >
+                                {status?.updating ? (
+                                  <Loader2 size={11.5} className="animate-spin" />
+                                ) : (
+                                  <Download size={11.5} />
+                                )}
+                                <span>{status?.updating ? "静默更新中..." : "静默检查更新"}</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       )}
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
 
-        {/* Tab 2: Appearance */}
-        {tab === "appearance" && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/60 p-4">
-              <div>
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  界面主题外观
-                </div>
-                <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                  当前为{theme === "light" ? "温润暖象牙（浅色）" : "深炭夜色（深色）"}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
-              >
-                {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
-                <span>切换为{theme === "light" ? "深色" : "浅色"}</span>
-              </button>
+                  {/* 2 & 3. Official API Providers */}
+                  {apiProviders.map((prov) => {
+                    const draftKey = keyDrafts[prov.id] ?? "";
+                    const tRes = testResults[prov.id];
+                    return (
+                      <div
+                        key={prov.id}
+                        className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                {prov.name}
+                              </span>
+                              {prov.enabled ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  <CheckCircle2 size={11} />
+                                  已启用
+                                </span>
+                              ) : (
+                                <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                  {prov.hasKey ? "已停用" : "未配置 Key"}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
+                              {prov.description}
+                            </p>
+                          </div>
+
+                          <ToggleSwitch
+                            checked={prov.enabled}
+                            disabled={!prov.hasKey}
+                            onChange={(val) =>
+                              onUpdateProvider({ providerId: prov.id, enabled: val })
+                            }
+                            ariaLabel={`启用 ${prov.name}`}
+                          />
+                        </div>
+
+                        <div className="mt-3 space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="relative min-w-[200px] flex-1">
+                              <KeyRound
+                                size={13}
+                                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[var(--text-muted)]"
+                              />
+                              <input
+                                type="password"
+                                value={draftKey}
+                                onChange={(e) =>
+                                  setKeyDrafts((prev) => ({
+                                    ...prev,
+                                    [prov.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={
+                                  prov.hasKey
+                                    ? `已保存 (${prov.keyPreview})，输入新 Key 可覆盖`
+                                    : `粘贴 ${prov.name} Key...`
+                                }
+                                className="h-8 w-full rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)]"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!draftKey.trim()}
+                              onClick={() => {
+                                onUpdateProvider({
+                                  providerId: prov.id,
+                                  apiKey: draftKey.trim(),
+                                  enabled: true,
+                                });
+                                setKeyDrafts((prev) => ({ ...prev, [prov.id]: "" }));
+                              }}
+                              className="inline-flex h-8 items-center rounded-[10px] bg-[#5E92F3] px-3.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              保存并启用
+                            </button>
+                            {prov.hasKey && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(tRes?.testing)}
+                                  onClick={() => onTestProvider(prov.id)}
+                                  className="inline-flex h-8 items-center gap-1 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                >
+                                  {tRes?.testing ? (
+                                    <Loader2 size={12} className="animate-spin" />
+                                  ) : (
+                                    <Zap size={12} />
+                                  )}
+                                  <span>测试连接</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  title="清除已保存的 API Key"
+                                  onClick={() =>
+                                    onUpdateProvider({
+                                      providerId: prov.id,
+                                      apiKey: "__CLEAR__",
+                                      enabled: false,
+                                    })
+                                  }
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] transition-colors hover:border-red-500/40 hover:text-red-500"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>内置模型：</span>
+                              {prov.models.map((m) => (
+                                <span
+                                  key={m.id}
+                                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                                >
+                                  {m.label}
+                                </span>
+                              ))}
+                            </div>
+                            {prov.docsUrl && (
+                              <a
+                                href={prov.docsUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-0.5 text-[#5E92F3] hover:underline"
+                              >
+                                <span>获取官方 Key</span>
+                                <ExternalLink size={11} />
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              {/* 7. 浏览器 */}
+              {section === "browser" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      浏览器
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      配置 TalkTalk 右侧内置浏览器与智能体网页操控偏好。
+                    </p>
+                  </div>
+
+                  <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          默认在右侧内置浏览器打开链接
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          点击对话中的网页链接时优先在右侧分屏打开（关闭则直接调用系统浏览器）。
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={prefs.openLinksInBuiltin}
+                        onChange={(val) => onUpdatePrefs({ openLinksInBuiltin: val })}
+                        ariaLabel="默认在右侧内置浏览器打开链接"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          允许助理操控右侧浏览器
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          允许智能体通过本机 3108 桥接阅读当前网页、点击元素与截图分析。
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={prefs.allowAgentBrowserControl}
+                        onChange={(val) => onUpdatePrefs({ allowAgentBrowserControl: val })}
+                        ariaLabel="允许助理操控右侧浏览器"
+                      />
+                    </div>
+
+                    <div className="space-y-2 px-4 py-3.5">
+                      <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                        内置浏览器默认主页
+                      </div>
+                      <input
+                        type="text"
+                        value={prefs.browserDefaultHome}
+                        onChange={(e) => onUpdatePrefs({ browserDefaultHome: e.target.value })}
+                        placeholder="https://github.com/saber200/TalkTalk"
+                        className="h-9 w-full rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)]"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* 8. 项目级覆盖 */}
+              {selectedProjectName && (
+                <>
+                  <div>
+                    <div className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+                      <Folder size={12.5} />
+                      <span>项目级设置覆盖</span>
+                    </div>
+                    <h2 className="mt-1 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      {selectedProjectName}
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      针对此项目独立覆盖全局权限与默认模型，优先级高于全局设置。
+                    </p>
+                  </div>
+
+                  <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          项目权限预设
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          覆盖全局权限预设，仅对当前项目生效。
+                        </div>
+                      </div>
+                      <select
+                        value={selectedProjectOverride.permissionPreset || "inherit"}
+                        onChange={(e) =>
+                          updateProjectOverride(selectedProjectName, {
+                            permissionPreset: e.target.value as "inherit" | PermissionPreset,
+                          })
+                        }
+                        className="h-9 min-w-[140px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      >
+                        <option value="inherit">跟随全局</option>
+                        <option value="fast">极速</option>
+                        <option value="balanced">平衡</option>
+                        <option value="strict">严格</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          项目默认模型
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          在此项目新建会话时优先选用的模型。
+                        </div>
+                      </div>
+                      <select
+                        value={selectedProjectOverride.defaultModel || ""}
+                        onChange={(e) =>
+                          updateProjectOverride(selectedProjectName, {
+                            defaultModel: e.target.value,
+                          })
+                        }
+                        className="h-9 max-w-[210px] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      >
+                        <option value="">跟随全局模型</option>
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
-        )}
-
-        {/* Tab 3: Devices & Cloud */}
-        {tab === "cloud" && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/60 p-4">
-              <div>
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  已绑定设备与官方账号管理
-                </div>
-                <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                  当前在线 {nodes.length} 台设备，可管理配对审批、吊销设备或切换账号额度
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenDevices();
-                }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-violet-600 px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-violet-700"
-              >
-                <Cpu size={14} />
-                <span>打开设备管理</span>
-              </button>
-            </div>
-
-            <div className="rounded-[16px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/30 p-4">
-              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-secondary)]">
-                <Cloud size={14} />
-                <span>一键买云部署向导（公开发行版规划中）</span>
-              </div>
-              <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                未来将在这里内置云服务器购买与 1 分钟全自动上云部署向导，让普通用户零命令行即可拥有独立的多端同步与云端记忆中继。
-              </p>
-            </div>
-          </div>
-        )}
+        </section>
       </div>
-    </Dialog>
+    </div>
   );
 }
