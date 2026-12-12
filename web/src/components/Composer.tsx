@@ -719,7 +719,11 @@ export function Composer({
         setSlashManualOpen(false);
         return;
       }
-      if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && !e.nativeEvent.isComposing) {
+      if (
+        (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) &&
+        !e.nativeEvent.isComposing &&
+        (value.trim() === "" || value.startsWith("/"))
+      ) {
         const activeItem = filteredSlashItems[slashActiveIdx] || filteredSlashItems[0];
         if (activeItem && value.trim() !== activeItem.cmd) {
           e.preventDefault();
@@ -1306,7 +1310,13 @@ export function Composer({
             ref={textareaRef}
             rows={1}
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              if (slashManualOpen && nextVal.length > 0 && !nextVal.startsWith("/")) {
+                setSlashManualOpen(false);
+              }
+              onChange(nextVal);
+            }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={placeholder}

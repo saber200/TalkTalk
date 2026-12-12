@@ -220,6 +220,71 @@ function parseQuotedUserText(
   return { quoteSender, quoteBody, body };
 }
 
+function parseCompactResultText(
+  raw: string
+): { heading: string; summary: string } | null {
+  const m = String(raw || "").match(
+    /^(✨\s*\*\*[^*\n]*压缩完成\*\*[^\n]*)(?:\r?\n\r?\n底层旧对话已轻装重置[^\n]*)?\r?\n\r?\n---\r?\n\r?([\s\S]+)$/
+  );
+  if (!m) return null;
+  return {
+    heading: m[1].trim(),
+    summary: m[2].trim(),
+  };
+}
+
+function CompactResultPanel({
+  heading,
+  summary,
+  onOpenLocalDoc,
+  onOpenWebUrl,
+  onLinkContextMenu,
+}: {
+  heading: string;
+  summary: string;
+  onOpenLocalDoc?: (href: string, label: string) => void;
+  onOpenWebUrl?: (url: string) => void;
+  onLinkContextMenu?: (e: React.MouseEvent, info: LinkContextInfo) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="space-y-2.5">
+      <MarkdownContent
+        text={heading}
+        onOpenLocalDoc={onOpenLocalDoc}
+        onOpenWebUrl={onOpenWebUrl}
+        onLinkContextMenu={onLinkContextMenu}
+      />
+      <div className="overflow-hidden rounded-[12px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface-soft)]/60">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+          className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+        >
+          <span>{expanded ? "收起压缩摘要" : "查看压缩摘要"}</span>
+          <span className="ml-auto text-[var(--text-muted)]">
+            {expanded ? <ChevronDown size={13.5} /> : <ChevronRight size={13.5} />}
+          </span>
+        </button>
+        {expanded && (
+          <div className="max-h-80 overflow-y-auto border-t border-[var(--border-subtle)]/70 px-3.5 py-2.5 text-[12.5px]">
+            <MarkdownContent
+              text={summary}
+              onOpenLocalDoc={onOpenLocalDoc}
+              onOpenWebUrl={onOpenWebUrl}
+              onLinkContextMenu={onLinkContextMenu}
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function HandoffContextCard({
   handoff,
   createdAt,
@@ -908,29 +973,42 @@ export const MessageList = memo(
                       </div>
                     )}
                     {msg.text ? (
-                      <>
-                        <MarkdownContent
-                          text={msg.text}
-                          onOpenLocalDoc={(href, label) =>
-                            onOpenLocalDoc({
-                              nodeId: msg.nodeId || session?.nodeId || "",
-                              filePath: href,
-                              label,
-                            })
-                          }
-                          onOpenWebUrl={onOpenWebUrl}
-                          onLinkContextMenu={(e, info) =>
-                            onLinkContextMenu(e, info, msg.nodeId || session?.nodeId || "")
-                          }
-                        />
-                        {!msg.streaming && (
-                          <MediaAttachments
-                            text={msg.text}
-                            nodeId={msg.nodeId || session?.nodeId}
-                            nodeName={msg.nodeName}
-                            token={token}
-                          />
-                        )}
+                      (() => {
+                        const compactParsed = !msg.streaming ? parseCompactResultText(msg.text) : null;
+                        const handleLocalDoc = (href: string, label: string) =>
+                          onOpenLocalDoc({
+                            nodeId: msg.nodeId || session?.nodeId || "",
+                            filePath: href,
+                            label,
+                          });
+                        const handleContextMenu = (e: React.MouseEvent, info: LinkContextInfo) =>
+                          onLinkContextMenu(e, info, msg.nodeId || session?.nodeId || "");
+                        return (
+                          <>
+                            {compactParsed ? (
+                              <CompactResultPanel
+                                heading={compactParsed.heading}
+                                summary={compactParsed.summary}
+                                onOpenLocalDoc={handleLocalDoc}
+                                onOpenWebUrl={onOpenWebUrl}
+                                onLinkContextMenu={handleContextMenu}
+                              />
+                            ) : (
+                              <MarkdownContent
+                                text={msg.text}
+                                onOpenLocalDoc={handleLocalDoc}
+                                onOpenWebUrl={onOpenWebUrl}
+                                onLinkContextMenu={handleContextMenu}
+                              />
+                            )}
+                            {!msg.streaming && !compactParsed && (
+                              <MediaAttachments
+                                text={msg.text}
+                                nodeId={msg.nodeId || session?.nodeId}
+                                nodeName={msg.nodeName}
+                                token={token}
+                              />
+                            )}
                         {msg.proactiveCard && (onCompleteOpenLoop || onDismissOpenLoop) && (
                           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)]/70 pt-2">
                             {onCompleteOpenLoop && (
@@ -990,7 +1068,9 @@ export const MessageList = memo(
                             )}
                           </div>
                         )}
-                      </>
+                          </>
+                        );
+                      })()
                     ) : (
                       <div className="flex items-center gap-1.5 py-1">
                         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--text-muted)] [animation-delay:-0.25s]" />
