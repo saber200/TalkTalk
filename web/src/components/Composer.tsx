@@ -22,6 +22,7 @@ import {
   Loader2,
   Mic,
   Plus,
+  Reply,
   Send,
   Slash,
   Sparkles,
@@ -42,6 +43,7 @@ import type {
   DeviceInfo,
   ModelInfo,
   QueuedMessageItem,
+  QuotedMessage,
   RunnerNode,
   SessionInfo,
 } from "@/types";
@@ -151,6 +153,8 @@ interface ComposerProps {
   sendKey?: "enter" | "mod_enter";
   contextUsage?: ContextUsageInfo | null;
   onCompactSession?: () => void;
+  quotedMessage?: QuotedMessage | null;
+  onClearQuote?: () => void;
 }
 
 type EffortLevel = "low" | "medium" | "high";
@@ -262,8 +266,18 @@ export function Composer({
   sendKey = "enter",
   contextUsage = null,
   onCompactSession,
+  quotedMessage = null,
+  onClearQuote,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (quotedMessage) {
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+  }, [quotedMessage]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
@@ -600,7 +614,7 @@ export function Composer({
   };
 
   const canSend =
-    (Boolean(value.trim()) || attachments.length > 0) &&
+    (Boolean(value.trim()) || attachments.length > 0 || Boolean(quotedMessage)) &&
     uploadingCount === 0 &&
     connected &&
     Boolean(session);
@@ -1097,6 +1111,38 @@ export function Composer({
             }
           }}
         />
+
+        {/* Quoted message preview strip */}
+        {quotedMessage && (
+          <div className="mb-2 flex items-start gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/85 px-3 py-2 text-[12.5px]">
+            <div className="mt-0.5 h-8 w-0.5 shrink-0 rounded-full bg-violet-500/75" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <Reply size={12} strokeWidth={2} className="shrink-0 text-violet-500" />
+                <span className="truncate">引用 {quotedMessage.sender}</span>
+                {quotedMessage.isError && (
+                  <span className="rounded-full bg-red-500/12 px-1.5 py-0 text-[10px] font-medium text-red-600 dark:text-red-400">
+                    报错
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 line-clamp-2 break-words text-[12px] leading-snug text-[var(--text-muted)]">
+                {quotedMessage.text}
+              </div>
+            </div>
+            {onClearQuote && (
+              <button
+                type="button"
+                onClick={onClearQuote}
+                title="取消引用"
+                aria-label="取消引用"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X size={13} strokeWidth={2} />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Pending image attachments strip */}
         {(attachments.length > 0 || uploadingCount > 0) && (

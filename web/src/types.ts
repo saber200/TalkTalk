@@ -202,6 +202,13 @@ export interface ChatAttachment {
   url: string;
 }
 
+export interface QuotedMessage {
+  id: string;
+  sender: string;
+  text: string;
+  isError?: boolean;
+}
+
 export interface QueuedMessageItem {
   id: string;
   text: string;
@@ -404,6 +411,39 @@ export interface ToastItem {
 export type SidebarTab = "sessions" | "assistants";
 export type ThemeMode = "light" | "dark";
 export type MainViewMode = "chat" | "memory";
+export type MobileNavTab = "chat" | "feed" | "ideas" | "goals" | "more";
+
+export interface MobileFeedItem {
+  id: string;
+  icon: string;
+  badgeTone?: string;
+  title: string;
+  summary: string;
+  highlight?: string;
+  source?: string;
+  liked?: boolean;
+  createdAt: number;
+}
+
+export interface MobileIdeaItem {
+  id: string;
+  icon: string;
+  badgeTone?: string;
+  category: string;
+  title: string;
+  summary: string;
+  actionPrompt: string;
+  dismissed?: boolean;
+  createdAt: number;
+}
+
+export interface MobileHubState {
+  feedPrompt: string;
+  lastFeedAt: number | null;
+  lastIdeasAt: number | null;
+  feedItems: MobileFeedItem[];
+  ideaItems: MobileIdeaItem[];
+}
 
 export type MemoryFactType = "observation" | "world" | "experience";
 export type MemoryLinkType = "derived" | "caused_by" | "entity" | "semantic" | "temporal";

@@ -14,6 +14,7 @@ import {
   Download,
   Forward,
   RefreshCw,
+  Reply,
   Sparkles,
   TextSelect,
   X,
@@ -23,7 +24,7 @@ import type { DocViewerTarget } from "@/components/DocViewerDialog";
 import { MarkdownContent, type LinkContextInfo } from "@/components/MarkdownContent";
 import { MediaAttachments } from "@/components/MediaAttachments";
 import { apiUrl, cn, copyTextToClipboard, formatTime } from "@/lib/utils";
-import type { BotInfo, ChatMessage, SessionInfo } from "@/types";
+import type { BotInfo, ChatMessage, QuotedMessage, SessionInfo } from "@/types";
 
 interface MessageListProps {
   session: SessionInfo | null;
@@ -47,6 +48,7 @@ interface MessageListProps {
   onReopenReminder?: (reminderId: string) => void;
   onCompleteOpenLoop?: (loopId: string) => void;
   onDismissOpenLoop?: (loopId: string) => void;
+  onQuoteMessage?: (quote: QuotedMessage) => void;
 }
 
 const WORKSPACE_PROMPTS = [
@@ -186,6 +188,38 @@ function CopyMsgButton({ text }: { text: string }) {
   );
 }
 
+function QuoteMsgButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      title="引用到输入框"
+      aria-label="引用到输入框"
+      className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] opacity-65 transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] md:opacity-0 md:group-hover:opacity-100"
+    >
+      <Reply size={12.5} strokeWidth={1.8} />
+    </button>
+  );
+}
+
+function parseQuotedUserText(
+  raw: string
+): { quoteSender: string; quoteBody: string; body: string } | null {
+  const m = String(raw || "").match(/^> 引用 ([^\n]+)：\r?\n((?:> .*(?:\r?\n|$))+)(?:\r?\n([\s\S]*))?$/);
+  if (!m) return null;
+  const quoteSender = m[1].trim();
+  const quoteBody = m[2]
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^> ?/, ""))
+    .join("\n")
+    .trim();
+  const body = (m[3] || "").trim();
+  return { quoteSender, quoteBody, body };
+}
+
 function HandoffContextCard({
   handoff,
   createdAt,
@@ -315,6 +349,7 @@ export const MessageList = memo(
     onReopenReminder,
     onCompleteOpenLoop,
     onDismissOpenLoop,
+    onQuoteMessage,
   }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -326,6 +361,8 @@ export const MessageList = memo(
   const [bubbleMenu, setBubbleMenu] = useState<{
     msgId: string;
     text: string;
+    sender: string;
+    isError?: boolean;
     x: number;
     y: number;
   } | null>(null);
@@ -355,7 +392,14 @@ export const MessageList = memo(
     if (selectionMode) setBubbleMenu(null);
   }, [selectionMode]);
 
-  const openBubbleMenuAt = (msgId: string, text: string, clientX: number, clientY: number) => {
+  const openBubbleMenuAt = (
+    msgId: string,
+    text: string,
+    sender: string,
+    isError: boolean,
+    clientX: number,
+    clientY: number
+  ) => {
     try {
       window.getSelection()?.removeAllRanges();
     } catch {}
@@ -363,13 +407,19 @@ export const MessageList = memo(
       navigator.vibrate?.(12);
     } catch {}
     const menuW = 152;
-    const menuH = text ? 128 : 48;
+    const menuH = text ? 168 : 48;
     const x = Math.max(12, Math.min(clientX - menuW / 2, window.innerWidth - menuW - 12));
     const y = Math.max(12, Math.min(clientY - menuH - 18, window.innerHeight - menuH - 12));
-    setBubbleMenu({ msgId, text, x, y });
+    setBubbleMenu({ msgId, text, sender, isError, x, y });
   };
 
-  const makeBubblePressHandlers = (msgId: string, text: string, selectable: boolean) => {
+  const makeBubblePressHandlers = (
+    msgId: string,
+    text: string,
+    selectable: boolean,
+    sender = "消息",
+    isError = false
+  ) => {
     if (!selectable || selectionMode) return {};
     return {
       onTouchStart: (e: React.TouchEvent) => {
@@ -382,7 +432,7 @@ export const MessageList = memo(
         touchOriginRef.current = { x: touch.clientX, y: touch.clientY };
         longPressTimerRef.current = window.setTimeout(() => {
           longPressTimerRef.current = null;
-          openBubbleMenuAt(msgId, text, touch.clientX, touch.clientY);
+          openBubbleMenuAt(msgId, text, sender, isError, touch.clientX, touch.clientY);
         }, 450);
       },
       onTouchMove: (e: React.TouchEvent) => {
@@ -402,7 +452,7 @@ export const MessageList = memo(
         const sel = window.getSelection()?.toString();
         if (sel && sel.trim().length > 0) return;
         e.preventDefault();
-        openBubbleMenuAt(msgId, text, e.clientX, e.clientY);
+        openBubbleMenuAt(msgId, text, sender, isError, e.clientX, e.clientY);
       },
     };
   };
@@ -470,7 +520,7 @@ export const MessageList = memo(
       : WORKSPACE_PROMPTS;
 
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-10">
+      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-5 pt-[calc(env(safe-area-inset-top)+88px)] pb-10 md:py-10">
         <div className="flex max-w-[540px] flex-col items-center text-center animate-fade-up">
           {activeBot && (
             <AvatarOrb
@@ -516,14 +566,14 @@ export const MessageList = memo(
     <div
       ref={scrollRef}
       onScroll={handleScroll}
-      className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-4 pb-6 md:px-6"
+      className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-[calc(env(safe-area-inset-top)+92px)] pb-6 md:px-6 md:pt-4"
     >
       <div ref={contentRef} className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-5">
         {messages.map((msg) => {
           if (msg.role === "system") {
             const ref = msg.handoffRef;
             return (
-              <div key={msg.id} className="flex justify-center">
+              <div key={msg.id} className="group flex items-center justify-center gap-1.5">
                 <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-1 text-[12px] text-[var(--text-muted)]">
                   <span>{msg.text}</span>
                   {ref && onJumpToSession && (
@@ -537,6 +587,18 @@ export const MessageList = memo(
                     </button>
                   )}
                 </div>
+                {msg.text && onQuoteMessage && (
+                  <QuoteMsgButton
+                    onClick={() =>
+                      onQuoteMessage({
+                        id: msg.id,
+                        sender: "系统提示",
+                        text: msg.text,
+                        isError: /出错|失败|异常|error|未启用|未配置/i.test(msg.text),
+                      })
+                    }
+                  />
+                )}
               </div>
             );
           }
@@ -556,7 +618,7 @@ export const MessageList = memo(
             const hasContent = String(msg.text || "").trim().length > 0 || imgs.length > 0;
             const selectable = Boolean(hasContent && onEnterSelectMode);
             const isSelected = selectedSet.has(msg.id);
-            const pressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", selectable);
+            const pressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", selectable, "老板", false);
             return (
               <div
                 key={msg.id}
@@ -620,16 +682,46 @@ export const MessageList = memo(
                     })}
                   </div>
                 )}
-                {msg.text && (
-                  <div
-                    {...pressHandlers}
-                    className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
-                    style={{ boxShadow: "var(--shadow-soft)" }}
-                  >
-                    {msg.text}
-                  </div>
-                )}
+                {msg.text && (() => {
+                  const parsedQuote = parseQuotedUserText(msg.text);
+                  return (
+                    <div
+                      {...pressHandlers}
+                      className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
+                      style={{ boxShadow: "var(--shadow-soft)" }}
+                    >
+                      {parsedQuote ? (
+                        <div className="space-y-2">
+                          <div className="rounded-[12px] border border-white/15 bg-black/15 px-2.5 py-1.5 text-[12px] leading-snug text-white/85">
+                            <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium text-white/75">
+                              <Reply size={11} strokeWidth={2} />
+                              <span>引用 {parsedQuote.quoteSender}</span>
+                            </div>
+                            <div className="line-clamp-3 break-words opacity-90">
+                              {parsedQuote.quoteBody}
+                            </div>
+                          </div>
+                          {parsedQuote.body && <div>{parsedQuote.body}</div>}
+                        </div>
+                      ) : (
+                        msg.text
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="mt-1 flex items-center gap-1 pr-1 text-[11px] text-[var(--text-muted)] opacity-70 transition-opacity md:opacity-0 md:group-hover:opacity-100">
+                  {msg.text && onQuoteMessage && (
+                    <QuoteMsgButton
+                      onClick={() => {
+                        const parsed = parseQuotedUserText(msg.text);
+                        onQuoteMessage({
+                          id: msg.id,
+                          sender: "老板",
+                          text: parsed?.body || msg.text,
+                        });
+                      }}
+                    />
+                  )}
                   {msg.text && <CopyMsgButton text={msg.text} />}
                   <span>{formatTime(msg.createdAt)}</span>
                 </div>
@@ -648,7 +740,13 @@ export const MessageList = memo(
               onEnterSelectMode
           );
           const aiSelected = selectedSet.has(msg.id);
-          const aiPressHandlers = makeBubblePressHandlers(msg.id, msg.text || "", aiSelectable);
+          const aiPressHandlers = makeBubblePressHandlers(
+            msg.id,
+            msg.text || "",
+            aiSelectable,
+            displayName,
+            Boolean(msg.error)
+          );
 
           return (
             <div
@@ -738,6 +836,18 @@ export const MessageList = memo(
                   <span className="text-[11px] text-[var(--text-muted)]">
                     {formatTime(msg.createdAt)}
                   </span>
+                  {msg.text && !msg.streaming && onQuoteMessage && (
+                    <QuoteMsgButton
+                      onClick={() =>
+                        onQuoteMessage({
+                          id: msg.id,
+                          sender: displayName,
+                          text: msg.text,
+                          isError: Boolean(msg.error),
+                        })
+                      }
+                    />
+                  )}
                   {msg.text && !msg.streaming && <CopyMsgButton text={msg.text} />}
                 </div>
 
@@ -1066,6 +1176,26 @@ export const MessageList = memo(
           >
             {bubbleMenu.text && (
               <>
+                {onQuoteMessage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const { msgId, text, sender, isError } = bubbleMenu;
+                      setBubbleMenu(null);
+                      const parsed = parseQuotedUserText(text);
+                      onQuoteMessage({
+                        id: msgId,
+                        sender,
+                        text: parsed?.body || text,
+                        isError,
+                      });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    <Reply size={14} strokeWidth={1.8} className="text-[var(--text-secondary)]" />
+                    <span>引用</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={async () => {

@@ -26,6 +26,12 @@ import type { DocViewerTarget } from "@/components/DocViewerDialog";
 import { HandoffDialog } from "@/components/HandoffDialog";
 import type { LinkContextInfo } from "@/components/MarkdownContent";
 import { MemoryNetworkView } from "@/components/MemoryNetworkView";
+import { MobileBottomNav } from "@/components/mobile/MobileBottomNav";
+import { MobileFeedView } from "@/components/mobile/MobileFeedView";
+import { MobileGoalsView } from "@/components/mobile/MobileGoalsView";
+import { MobileIdeasView } from "@/components/mobile/MobileIdeasView";
+import { MobileMoreView } from "@/components/mobile/MobileMoreView";
+import { MobileTopHeader } from "@/components/mobile/MobileTopHeader";
 import { MessageList } from "@/components/MessageList";
 import { PluginsDialog } from "@/components/PluginsDialog";
 import { SettingsDialog } from "@/components/SettingsDialog";
@@ -56,6 +62,9 @@ import type {
   CloudSkillInfo,
   DeviceInfo,
   MainViewMode,
+  MobileFeedItem,
+  MobileHubState,
+  MobileNavTab,
   ModelInfo,
   ModelProviderInfo,
   NodeAccountsState,
@@ -64,6 +73,7 @@ import type {
   PluginRightPanelTab,
   ProactiveBrainState,
   ProjectInfo,
+  QuotedMessage,
   QueuedMessageItem,
   ReminderItem,
   RunnerNode,
@@ -108,6 +118,12 @@ export default function App() {
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [proactive, setProactive] = useState<ProactiveBrainState | null>(null);
+  const [mobileTab, setMobileTab] = useState<MobileNavTab>("chat");
+  const [mobileHub, setMobileHub] = useState<MobileHubState | null>(null);
+  const [mobileFeedLoading, setMobileFeedLoading] = useState(false);
+  const [mobileIdeasLoading, setMobileIdeasLoading] = useState(false);
+  const [mobileGoalCreateTrigger, setMobileGoalCreateTrigger] = useState(0);
+  const mobileInitialEdithAppliedRef = useRef(false);
   const [providers, setProviders] = useState<ModelProviderInfo[]>([]);
   const [engineStatusByNode, setEngineStatusByNode] = useState<
     Record<string, Record<string, CliEngineStatus>>
@@ -243,6 +259,7 @@ export default function App() {
 
   const [inputText, setInputText] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [quotedMessage, setQuotedMessage] = useState<QuotedMessage | null>(null);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageItem[]>>({});
   const [completedBadges, setCompletedBadges] = useState<Record<string, "done" | "error">>(() => {
     try {
@@ -571,6 +588,149 @@ export default function App() {
     [sendWs]
   );
 
+  // ---- Mobile Hub (Feed & Ideas) API Sync ----
+  useEffect(() => {
+    if (!authed || !token) return;
+    let cancelled = false;
+    fetch(apiUrl("/api/mobile/hub"), {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.feedItems)) {
+          setMobileHub(data as MobileHubState);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authed, token]);
+
+  const handleGenerateMobileFeed = useCallback(
+    async (customPrompt?: string) => {
+      if (!token || mobileFeedLoading) return;
+      setMobileFeedLoading(true);
+      try {
+        const resp = await fetch(apiUrl("/api/mobile/feed/generate"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ prompt: customPrompt || "" }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          pushToast(data?.error || "动态生成失败", "error");
+          return;
+        }
+        setMobileHub(data as MobileHubState);
+        pushToast("已为你更新专属动态", "success");
+      } catch (err) {
+        pushToast(`动态刷新失败：${err instanceof Error ? err.message : "网络异常"}`, "error");
+      } finally {
+        setMobileFeedLoading(false);
+      }
+    },
+    [token, mobileFeedLoading, pushToast]
+  );
+
+  const handleToggleLikeMobileFeed = useCallback(
+    async (feedId: string) => {
+      if (!token) return;
+      setMobileHub((prev) =>
+        prev
+          ? {
+              ...prev,
+              feedItems: prev.feedItems.map((it) =>
+                it.id === feedId ? { ...it, liked: !it.liked } : it
+              ),
+            }
+          : prev
+      );
+      try {
+        const resp = await fetch(apiUrl("/api/mobile/feed/like"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ id: feedId }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          setMobileHub(data as MobileHubState);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [token]
+  );
+
+  const handleGenerateMobileIdeas = useCallback(async () => {
+    if (!token || mobileIdeasLoading) return;
+    setMobileIdeasLoading(true);
+    try {
+      const resp = await fetch(apiUrl("/api/mobile/ideas/generate"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        pushToast(data?.error || "点子生成失败", "error");
+        return;
+      }
+      setMobileHub(data as MobileHubState);
+      pushToast("已为你构思一批新点子", "success");
+    } catch (err) {
+      pushToast(`点子刷新失败：${err instanceof Error ? err.message : "网络异常"}`, "error");
+    } finally {
+      setMobileIdeasLoading(false);
+    }
+  }, [token, mobileIdeasLoading, pushToast]);
+
+  const handleDismissMobileIdea = useCallback(
+    async (ideaId: string) => {
+      if (!token) return;
+      setMobileHub((prev) =>
+        prev
+          ? { ...prev, ideaItems: prev.ideaItems.filter((it) => it.id !== ideaId) }
+          : prev
+      );
+      try {
+        await fetch(apiUrl("/api/mobile/ideas/dismiss"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ id: ideaId }),
+        });
+      } catch {
+        // ignore
+      }
+    },
+    [token]
+  );
+
+  const handleDiscussMobileFeedItem = useCallback((item: MobileFeedItem) => {
+    setInputText(`我们来聊聊这条动态：「${item.title}」\n${item.summary}\n你怎么看？`);
+    setMainView("chat");
+    setMobileTab("chat");
+  }, []);
+
+  const handleExecuteMobilePrompt = useCallback((prompt: string) => {
+    setInputText(prompt);
+    setMainView("chat");
+    setMobileTab("chat");
+  }, []);
+
   const handleReopenReminder = useCallback(
     (reminderId: string, triggerAt?: number) => {
       sendWs({ type: "reopen_reminder", reminderId, triggerAt });
@@ -869,6 +1029,7 @@ export default function App() {
     (sess: SessionInfo, syncTab = true) => {
       setDraftSession(null);
       setActiveSessionId(sess.id);
+    setQuotedMessage(null);
       localStorage.setItem(SESSION_KEY, sess.id);
       if (sess.kind === "workspace") {
         lastWorkspaceIdRef.current = sess.id;
@@ -932,9 +1093,41 @@ export default function App() {
 
   // Ensure valid active selection whenever sessions / bots change
   useEffect(() => {
+    const isMobileViewport =
+      typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches;
+
+    // Mobile cold-start / fresh open: always land directly on Edith (assistant) main conversation
+    if (isMobileViewport && authed && !mobileInitialEdithAppliedRef.current) {
+      if (!sessions.length && !connected) return;
+      const edithBot = bots.find((b) => b.id === "edith") || bots[0] || null;
+      const edithSessions = edithBot
+        ? sessions
+            .filter((s) => s.kind === "assistant" && !s.archived && s.botId === edithBot.id)
+            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        : [];
+      if (edithSessions[0]) {
+        mobileInitialEdithAppliedRef.current = true;
+        setDraftSession(null);
+        setMainView("chat");
+        setMobileTab("chat");
+        selectSession(edithSessions[0], false);
+        return;
+      }
+      if (edithBot && connected) {
+        mobileInitialEdithAppliedRef.current = true;
+        const fallbackNode =
+          selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+        setMainView("chat");
+        setMobileTab("chat");
+        openDraftSession({ kind: "assistant", botId: edithBot.id, nodeId: fallbackNode });
+        return;
+      }
+      return;
+    }
+
     if (draftSession) return;
     if (!sessions.length) {
-      if (authed) {
+      if (authed && connected) {
         const fallbackNode =
           selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
         if (sidebarTab === "assistants") {
@@ -990,6 +1183,7 @@ export default function App() {
   }, [
     draftSession,
     authed,
+    connected,
     sessions,
     bots,
     activeSessionId,
@@ -1670,9 +1864,22 @@ export default function App() {
     dispatchChatMessage(activeSession, nextItem.text, nextItem.attachments, false);
   }, [activeSession, activeTaskId, connected, queuedBySession, dispatchChatMessage]);
 
+  const formatQuotedPayload = (q: QuotedMessage, body: string) => {
+    const trimmedBody = body.trim();
+    const rawSnippet = q.text.trim();
+    const clipped = rawSnippet.length > 1500 ? `${rawSnippet.slice(0, 1500)}…` : rawSnippet;
+    const quoteLines = clipped
+      .split(/\r?\n/)
+      .map((line) => `> ${line}`)
+      .join("\n");
+    const header = `> 引用 ${q.sender}${q.isError ? "（报错）" : ""}：`;
+    return trimmedBody ? `${header}\n${quoteLines}\n\n${trimmedBody}` : `${header}\n${quoteLines}`;
+  };
+
   const handleSend = () => {
-    const text = inputText.trim();
-    if ((!text && pendingAttachments.length === 0) || !activeSession || !connected) return;
+    const rawText = inputText.trim();
+    if ((!rawText && pendingAttachments.length === 0 && !quotedMessage) || !activeSession || !connected) return;
+    const text = quotedMessage ? formatQuotedPayload(quotedMessage, rawText) : rawText;
 
     // Workspace mode: respect user's queueMode preference ("queue" vs "interrupt")
     if (activeSession.kind === "workspace" && activeTaskId && prefsRef.current.queueMode === "queue") {
@@ -1688,6 +1895,7 @@ export default function App() {
       }));
       setInputText("");
       setPendingAttachments([]);
+      setQuotedMessage(null);
       return;
     }
 
@@ -1696,6 +1904,7 @@ export default function App() {
     dispatchChatMessage(activeSession, text, pendingAttachments, shouldInterrupt);
     setInputText("");
     setPendingAttachments([]);
+    setQuotedMessage(null);
   };
 
   const handleSendQueuedNow = (queuedId: string) => {
@@ -2008,14 +2217,18 @@ export default function App() {
         pendingPairings={pendingPairings}
         onSelectSession={(id) => {
           setMainView("chat");
+          setMobileTab("chat");
           const s = sessions.find((x) => x.id === id);
           if (s) selectSession(s, true);
         }}
         onSelectAssistant={(botId, nodeId) => {
           setMainView("chat");
+          setMobileTab("chat");
           handleSelectAssistant(botId, nodeId);
         }}
         onCreateWorkspaceSession={(nodeId, project, projectPath) => {
+          setMainView("chat");
+          setMobileTab("chat");
           openDraftSession({
             kind: "workspace",
             nodeId: nodeId || effectiveDeviceId || selectedNodeId || null,
@@ -2181,9 +2394,52 @@ export default function App() {
           </div>
         )}
 
-        {/* Glass Top Header */}
+        {/* Mobile Liquid-Glass Floating Top Header (< 768px) */}
+        <MobileTopHeader
+          activeTab={mobileTab}
+          activeBot={activeBot}
+          activeSession={activeSession}
+          isBusy={Boolean(activeTaskId)}
+          pendingPairingsCount={pendingPairings.length}
+          theme={theme}
+          feedLoading={mobileFeedLoading}
+          ideasLoading={mobileIdeasLoading}
+          onOpenSidebar={() => setSidebarOpen(true)}
+          onTapHeroAvatar={() => {
+            if (mobileTab !== "chat") {
+              setMobileTab("chat");
+            } else {
+              setSidebarOpen(true);
+            }
+          }}
+          onOpenMemoryNetwork={() => setMainView("memory")}
+          onNewChat={() => {
+            if (activeSession?.kind === "assistant" && (activeSession.botId || activeAssistantId)) {
+              openDraftSession({
+                kind: "assistant",
+                botId: activeSession.botId || activeAssistantId,
+                nodeId: activeSession.nodeId || effectiveDeviceId || null,
+              });
+            } else {
+              openDraftSession({
+                kind: "workspace",
+                nodeId: effectiveDeviceId || selectedNodeId || null,
+                project: activeSession?.project || null,
+                projectPath: activeSession?.projectPath || null,
+              });
+            }
+          }}
+          onRefreshFeed={() => void handleGenerateMobileFeed()}
+          onRefreshIdeas={() => void handleGenerateMobileIdeas()}
+          onOpenNewGoal={() => setMobileGoalCreateTrigger((n) => n + 1)}
+          onToggleTheme={() =>
+            updatePrefs({ themePreference: theme === "light" ? "dark" : "light" })
+          }
+        />
+
+        {/* Glass Top Header (Desktop Only) */}
         <header
-          className="relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 backdrop-blur-md md:gap-3 md:px-6 md:py-3"
+          className="relative z-20 hidden shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 backdrop-blur-md md:flex md:gap-3 md:px-6 md:py-3"
           style={{ backgroundColor: "var(--glass-bg)" }}
         >
           <div className="flex min-w-0 items-center gap-3">
@@ -2298,9 +2554,9 @@ export default function App() {
           </div>
         </header>
 
-        {/* Assistant Dedicated Multi-Session Tabs Bar */}
+        {/* Assistant Dedicated Multi-Session Tabs Bar (Desktop Only) */}
         {activeSession?.kind === "assistant" && (
-          <div className="relative z-10 flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-2 backdrop-blur-sm md:px-6">
+          <div className="relative z-10 hidden shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-2 backdrop-blur-sm md:flex md:px-6">
             <div className="no-scrollbar flex flex-1 items-center gap-1.5 overflow-x-auto">
               {assistantSessions.map((s) => {
                 const isActive = s.id === activeSession.id;
@@ -2393,8 +2649,13 @@ export default function App() {
           </div>
         )}
 
-        {/* Messages Stream */}
-        <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+        {/* Messages Stream (always visible on desktop; visible on mobile when mobileTab === 'chat') */}
+        <div
+          className={cn(
+            "relative z-10 min-h-0 flex-1 flex-col",
+            mobileTab === "chat" ? "flex" : "hidden md:flex"
+          )}
+        >
           <MessageList
             session={activeSession}
             messages={activeMessages}
@@ -2416,6 +2677,7 @@ export default function App() {
             onReopenReminder={handleReopenReminder}
             onCompleteOpenLoop={handleCompleteOpenLoop}
             onDismissOpenLoop={handleDismissOpenLoop}
+            onQuoteMessage={setQuotedMessage}
             onJumpToSession={(targetSessionId) => {
               const target = sessions.find((s) => s.id === targetSessionId);
               if (target) {
@@ -2472,6 +2734,8 @@ export default function App() {
             value={inputText}
             onChange={setInputText}
             onSend={handleSend}
+            quotedMessage={quotedMessage}
+            onClearQuote={() => setQuotedMessage(null)}
             onStop={() => {
               if (activeTaskId && connected) {
                 sendWs({ type: "cancel_task", taskId: activeTaskId });
@@ -2530,6 +2794,105 @@ export default function App() {
           />
           )}
         </div>
+
+        {/* Mobile Secondary Tabs (< 768px only) */}
+        {mobileTab === "feed" && (
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col md:hidden">
+            <MobileFeedView
+              feedPrompt={mobileHub?.feedPrompt || ""}
+              feedItems={mobileHub?.feedItems || []}
+              loading={mobileFeedLoading}
+              onGenerateFeed={handleGenerateMobileFeed}
+              onToggleLike={(id) => void handleToggleLikeMobileFeed(id)}
+              onDiscussItem={handleDiscussMobileFeedItem}
+            />
+          </div>
+        )}
+
+        {mobileTab === "ideas" && (
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col md:hidden">
+            <MobileIdeasView
+              openLoops={proactive?.loops || []}
+              ideas={mobileHub?.ideaItems || []}
+              loading={mobileIdeasLoading}
+              onRefreshIdeas={handleGenerateMobileIdeas}
+              onRunProactiveSweep={() => {
+                if (connected) {
+                  sendWs({ type: "run_proactive_sweep" });
+                  pushToast("已触发主动大脑巡检", "info");
+                }
+              }}
+              onExecutePrompt={handleExecuteMobilePrompt}
+              onCompleteOpenLoop={handleCompleteOpenLoop}
+              onDismissOpenLoop={handleDismissOpenLoop}
+              onDismissIdea={(id) => void handleDismissMobileIdea(id)}
+            />
+          </div>
+        )}
+
+        {mobileTab === "goals" && (
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col md:hidden">
+            <MobileGoalsView
+              reminders={reminders}
+              externalCreateTrigger={mobileGoalCreateTrigger}
+              onCreateReminder={(payload) => {
+                sendWs({
+                  type: "create_reminder",
+                  sessionId: activeSession?.id || "",
+                  botId: activeBot?.id || "edith",
+                  ...payload,
+                });
+                pushToast(`已加入追踪：${payload.title}`, "success");
+              }}
+              onCompleteReminder={handleCompleteReminder}
+              onReopenReminder={handleReopenReminder}
+              onDeleteReminder={(reminderId) =>
+                sendWs({ type: "delete_reminder", reminderId })
+              }
+              onAskAssistantForGoal={(cat) => {
+                handleExecuteMobilePrompt(
+                  `我想设定一个「${cat}」方面的目标，请帮我制定一套可以动态调整的个性化追踪方案。`
+                );
+              }}
+            />
+          </div>
+        )}
+
+        {mobileTab === "more" && (
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col md:hidden">
+            <MobileMoreView
+              bots={bots}
+              activeBotId={activeBot?.id || null}
+              nodes={nodes}
+              enabledPluginCount={enabledPluginCount}
+              totalPluginCount={plugins.length}
+              theme={theme}
+              onSelectAssistant={(botId) => {
+                setMainView("chat");
+                setMobileTab("chat");
+                handleSelectAssistant(botId, effectiveDeviceId || null);
+              }}
+              onOpenMemoryNetwork={() => setMainView("memory")}
+              onOpenDevices={() => setDevicesOpen(true)}
+              onOpenPlugins={() => setPluginsOpen(true)}
+              onOpenSettings={() => {
+                setSettingsOpen(true);
+                if (connected) sendWs({ type: "check_cli_engine", engineId: "antigravity" });
+              }}
+              onToggleTheme={() =>
+                updatePrefs({ themePreference: theme === "light" ? "dark" : "light" })
+              }
+            />
+          </div>
+        )}
+
+        {/* Mobile Liquid-Glass Bottom 5-Tab Floating Capsule (< 768px) */}
+        <MobileBottomNav
+          activeTab={mobileTab}
+          onSelectTab={setMobileTab}
+          ideasBadgeCount={(proactive?.loops || []).filter((l) => l.status === "open").length}
+          goalsBadgeCount={reminders.filter((r) => r.status === "pending").length}
+        />
       </main>
       )}
 
