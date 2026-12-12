@@ -47,6 +47,73 @@ function quotaTone(pct: number | null): string {
   return "bg-red-500";
 }
 
+function parseResetDate(raw?: string | null): Date | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  let d = new Date(s);
+  if (Number.isNaN(d.getTime()) && /^\d{2}-\d{2}T/.test(s)) {
+    const year = new Date().getUTCFullYear();
+    d = new Date(`${year}-${s}`);
+    if (!Number.isNaN(d.getTime()) && d.getTime() < Date.now() - 180 * 86400 * 1000) {
+      d = new Date(`${year + 1}-${s}`);
+    }
+  }
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatResetCountdown(raw?: string | null, nowMs = Date.now()): { short: string; exact: string } | null {
+  const d = parseResetDate(raw);
+  if (!d) return null;
+  const diffMs = d.getTime() - nowMs;
+  const exact = `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (diffMs <= 60_000) return { short: "即将重置", exact };
+  const totalMin = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return { short: `${days}d${hours > 0 ? `${hours}h` : ""}`, exact };
+  if (hours > 0) return { short: `${hours}h${mins > 0 ? `${mins}m` : ""}`, exact };
+  return { short: `${mins}m`, exact };
+}
+
+interface GroupedQuotaRow {
+  group: string;
+  fiveHour?: { percentage: number | null; resetTime?: string | null };
+  weekly?: { percentage: number | null; resetTime?: string | null };
+  allFull: boolean;
+}
+
+function groupAccountQuotas(
+  quotas: Array<{ name: string; percentage: number | null; resetTime?: string | null }>
+): GroupedQuotaRow[] {
+  const map = new Map<string, GroupedQuotaRow>();
+  for (const q of quotas) {
+    const isWeekly = /周额|weekly/i.test(q.name);
+    const is5h = /5h|five/i.test(q.name);
+    const group = /gemini/i.test(q.name)
+      ? "Gemini"
+      : /claude|gpt/i.test(q.name)
+        ? "Claude"
+        : q.name.replace(/\s*(周额|5h)$/i, "").trim() || "其他";
+    let row = map.get(group);
+    if (!row) {
+      row = { group, allFull: true };
+      map.set(group, row);
+    }
+    if (is5h) row.fiveHour = { percentage: q.percentage, resetTime: q.resetTime };
+    else if (isWeekly) row.weekly = { percentage: q.percentage, resetTime: q.resetTime };
+    else if (!row.fiveHour) row.fiveHour = { percentage: q.percentage, resetTime: q.resetTime };
+  }
+  const rows = Array.from(map.values());
+  for (const r of rows) {
+    const fFull = !r.fiveHour || r.fiveHour.percentage === 100;
+    const wFull = !r.weekly || r.weekly.percentage === 100;
+    r.allFull = fFull && wFull;
+  }
+  return rows;
+}
+
 export function DevicesDialog({
   open,
   onClose,
@@ -72,6 +139,14 @@ export function DevicesDialog({
   const [expandedAccountsMap, setExpandedAccountsMap] = useState<Record<string, boolean>>({});
   // nodeId -> previous updatedAt timestamp when refresh was clicked
   const [refreshingMap, setRefreshingMap] = useState<Record<string, number>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [open]);
 
   // Auto-clear refreshing & switching spinners ONLY when real updated state arrives from server
   useEffect(() => {
@@ -442,33 +517,94 @@ export function DevicesDialog({
                                         <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                                           {acc.email || acc.name}
                                         </span>
-                                        {acc.tier && (
-                                          <span className="shrink-0 rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10.5px] text-[var(--text-muted)]">
-                                            {acc.tier}
+                                        {acc.tier && /默认/.test(acc.tier) && (
+                                          <span className="shrink-0 rounded-full bg-[var(--bg-surface-soft)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]">
+                                            默认
                                           </span>
                                         )}
                                       </div>
                                       {acc.quotas && acc.quotas.length > 0 && (
-                                        <div className="mt-1.5 flex flex-wrap gap-1.5">
-                                          {acc.quotas.slice(0, 4).map((q) => (
-                                            <span
-                                              key={q.name}
-                                              className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-soft)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
-                                            >
-                                              <span
-                                                className={cn(
-                                                  "h-1.5 w-1.5 rounded-full",
-                                                  quotaTone(q.percentage)
-                                                )}
-                                              />
-                                              <span className="max-w-[90px] truncate">{q.name}</span>
-                                              {q.percentage !== null && (
-                                                <span className="font-mono font-medium">
-                                                  {q.percentage}%
+                                        <div className="mt-1.5 space-y-1">
+                                          {groupAccountQuotas(acc.quotas).map((row) => {
+                                            if (row.allFull) {
+                                              return (
+                                                <div
+                                                  key={row.group}
+                                                  className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]"
+                                                >
+                                                  <span className="w-11 shrink-0 text-[10.5px] opacity-80">
+                                                    {row.group}
+                                                  </span>
+                                                  <span className="inline-flex items-center gap-1">
+                                                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/80" />
+                                                    <span>满额 100%</span>
+                                                  </span>
+                                                </div>
+                                              );
+                                            }
+                                            const fReset =
+                                              row.fiveHour && row.fiveHour.percentage !== 100
+                                                ? formatResetCountdown(row.fiveHour.resetTime, nowMs)
+                                                : null;
+                                            const wReset =
+                                              row.weekly && row.weekly.percentage !== 100
+                                                ? formatResetCountdown(row.weekly.resetTime, nowMs)
+                                                : null;
+                                            return (
+                                              <div
+                                                key={row.group}
+                                                className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums"
+                                              >
+                                                <span className="w-11 shrink-0 text-[10.5px] font-medium text-[var(--text-muted)]">
+                                                  {row.group}
                                                 </span>
-                                              )}
-                                            </span>
-                                          ))}
+                                                {row.fiveHour && (
+                                                  <span
+                                                    title={fReset ? `5h 额度重置时间：${fReset.exact}` : undefined}
+                                                    className="inline-flex items-center gap-1 text-[var(--text-secondary)]"
+                                                  >
+                                                    <span
+                                                      className={cn(
+                                                        "h-1.5 w-1.5 rounded-full",
+                                                        quotaTone(row.fiveHour.percentage)
+                                                      )}
+                                                    />
+                                                    <span className="text-[var(--text-muted)]">5h</span>
+                                                    <span className="font-mono font-medium text-[var(--text-primary)]">
+                                                      {row.fiveHour.percentage ?? "--"}%
+                                                    </span>
+                                                    {fReset && (
+                                                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                                                        · {fReset.short}
+                                                      </span>
+                                                    )}
+                                                  </span>
+                                                )}
+                                                {row.weekly && (
+                                                  <span
+                                                    title={wReset ? `周额度重置时间：${wReset.exact}` : undefined}
+                                                    className="inline-flex items-center gap-1 text-[var(--text-secondary)]"
+                                                  >
+                                                    <span
+                                                      className={cn(
+                                                        "h-1.5 w-1.5 rounded-full",
+                                                        quotaTone(row.weekly.percentage)
+                                                      )}
+                                                    />
+                                                    <span className="text-[var(--text-muted)]">周</span>
+                                                    <span className="font-mono font-medium text-[var(--text-primary)]">
+                                                      {row.weekly.percentage ?? "--"}%
+                                                    </span>
+                                                    {wReset && (
+                                                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                                                        · {wReset.short}
+                                                      </span>
+                                                    )}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            );
+                                          })}
                                         </div>
                                       )}
                                     </div>
