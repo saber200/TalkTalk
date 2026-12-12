@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { buildEnrichedEnv, getExtraBinDirs, resolveNpmBin } from "./npm-utils.js";
 
 const IS_WIN = process.platform === "win32";
 
@@ -29,7 +30,10 @@ export function resolveOpenCodeBin() {
   const candidates = [];
 
   if (IS_WIN) {
-    const pathDirs = String(process.env.PATH || "").split(";").filter(Boolean);
+    const pathDirs = [
+      ...getExtraBinDirs(),
+      ...String(process.env.PATH || process.env.Path || "").split(";").filter(Boolean),
+    ];
     for (const dir of pathDirs) {
       candidates.push(path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe"));
       candidates.push(path.join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe"));
@@ -434,10 +438,12 @@ export function createOpenCodeEngine() {
   }
 
   function update({ onProgress, onDone }) {
-    const npmBin = IS_WIN ? "npm.cmd" : "npm";
+    const npmBin = resolveNpmBin();
+    const env = buildEnrichedEnv();
     const registryArgs = ["--registry=https://registry.npmmirror.com"];
     onProgress?.("正在后台静默安装/更新可选引擎 OpenCode CLI (@opencode/cli)...");
     const child = spawn(npmBin, ["install", "-g", "@opencode/cli@latest", ...registryArgs], {
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: IS_WIN,
@@ -459,9 +465,11 @@ export function createOpenCodeEngine() {
   }
 
   function uninstall({ onProgress, onDone }) {
-    const npmBin = IS_WIN ? "npm.cmd" : "npm";
+    const npmBin = resolveNpmBin();
+    const env = buildEnrichedEnv();
     onProgress?.("正在后台静默卸载可选引擎 OpenCode CLI...");
     const child = spawn(npmBin, ["uninstall", "-g", "@opencode/cli", "opencode-ai"], {
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: IS_WIN,

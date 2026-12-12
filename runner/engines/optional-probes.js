@@ -1,16 +1,34 @@
+import fs from "node:fs";
+import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { buildEnrichedEnv, getExtraBinDirs, resolveNpmBin } from "./npm-utils.js";
 
 const IS_WIN = process.platform === "win32";
 
 function probeBinary(binName) {
+  const dirs = getExtraBinDirs();
+  const exts = IS_WIN ? [".cmd", ".exe", ".bat"] : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, `${binName}${ext}`);
+      try {
+        if (fs.existsSync(full)) return full;
+      } catch {}
+    }
+  }
   try {
     const res = spawnSync(IS_WIN ? "where" : "which", [binName], {
+      env: buildEnrichedEnv(),
       encoding: "utf8",
       windowsHide: true,
       timeout: 3000,
     });
     if (res.status === 0 && res.stdout) {
-      return res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0] || "";
+      const lines = res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const preferred = IS_WIN
+        ? lines.find((l) => /\.(cmd|exe|bat)$/i.test(l)) || lines[0]
+        : lines[0];
+      return preferred || "";
     }
   } catch {}
   return "";
@@ -35,6 +53,7 @@ function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, desc
 
     return await new Promise((resolve) => {
       const proc = spawn(binPath, ["--version"], {
+        env: buildEnrichedEnv(),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
@@ -97,12 +116,14 @@ function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, desc
         onDone?.({ ok: false, summary: `请手动运行可选安装命令：${installCmd}` });
         return;
       }
-      const npmBin = IS_WIN ? "npm.cmd" : "npm";
+      const npmBin = resolveNpmBin();
+      const env = buildEnrichedEnv();
       onProgress?.(`正在后台静默安装/更新可选引擎 ${name} (${npmPkg})...`);
       const child = spawn(
         npmBin,
         ["install", "-g", `${npmPkg}@latest`, "--registry=https://registry.npmmirror.com"],
         {
+          env,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
           shell: IS_WIN,
@@ -128,9 +149,11 @@ function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, desc
         onDone?.({ ok: false, summary: `不支持自动卸载 ${name}` });
         return;
       }
-      const npmBin = IS_WIN ? "npm.cmd" : "npm";
+      const npmBin = resolveNpmBin();
+      const env = buildEnrichedEnv();
       onProgress?.(`正在后台静默卸载可选引擎 ${name} (${npmPkg})...`);
       const child = spawn(npmBin, ["uninstall", "-g", npmPkg], {
+        env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: IS_WIN,
