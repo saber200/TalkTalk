@@ -1,6 +1,6 @@
 import { createOpenCodeEngine } from "./opencode.js";
 import { createCodexEngine } from "./codex.js";
-import { createOptionalCliProbes } from "./optional-probes.js";
+import { createClaudeEngine } from "./claude.js";
 
 /**
  * Pluggable CLI Engine Registry (zero hard-coupling to any single CLI).
@@ -15,12 +15,11 @@ export function createEngineRegistry({ agyAdapter }) {
   const openCode = createOpenCodeEngine();
   engines.set(openCode.id, openCode);
 
+  const claude = createClaudeEngine();
+  engines.set(claude.id, claude);
+
   const codex = createCodexEngine();
   engines.set(codex.id, codex);
-
-  for (const probe of createOptionalCliProbes()) {
-    engines.set(probe.id, probe);
-  }
 
   function listEngines() {
     return Array.from(engines.values());
@@ -58,6 +57,7 @@ export function createEngineRegistry({ agyAdapter }) {
     if (explicit && engines.has(explicit)) return engines.get(explicit);
     const modelStr = String(msg?.model || "").trim();
     if (modelStr.startsWith("codex:") && engines.has("codex")) return engines.get("codex");
+    if (modelStr.startsWith("claude:") && engines.has("claude")) return engines.get("claude");
     if (msg?.apiProviderConfig?.apiKey) return engines.get("opencode");
     return engines.get("antigravity") || listEngines()[0] || null;
   }

@@ -1774,11 +1774,12 @@ function runTask(msg) {
     effectiveUserText = `[调用云端统一托管技能：${cloudSkill.name}（分类：${cloudSkill.category || "自建技能"}）]\n请先调用 read_file 读取以下从云端同步的最新 SKILL.md 规范并严格执行：\n- ${localCloudSkillPath}\n\n[老板的具体任务]\n${taskBody}${attachmentNote}`;
   }
 
-  // Pluggable OpenCode / Codex CLI execution path
+  // Pluggable OpenCode / Codex / Claude Code CLI execution path
   const targetEngine = engineRegistry.resolveEngineForTask({ engineId, model, apiProviderConfig });
-  if (targetEngine && (targetEngine.id === "opencode" || targetEngine.id === "codex")) {
+  if (targetEngine && (targetEngine.id === "opencode" || targetEngine.id === "codex" || targetEngine.id === "claude")) {
     const isCodex = targetEngine.id === "codex";
-    const sessionField = isCodex ? "codexSessionId" : "opencodeSessionId";
+    const isClaude = targetEngine.id === "claude";
+    const sessionField = isCodex ? "codexSessionId" : isClaude ? "claudeSessionId" : "opencodeSessionId";
     const existingSubSid = entry[sessionField] || null;
     const subPrompt = buildPrompt({
       bot,
@@ -1795,7 +1796,7 @@ function runTask(msg) {
     });
 
     const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
-    const engineLabel = isCodex ? "Codex" : "OpenCode";
+    const engineLabel = isCodex ? "Codex" : isClaude ? "Claude Code" : "OpenCode";
     const modelLabel = apiProviderConfig?.label || model || engineLabel;
     sendJson({
       type: "task_status",
@@ -1816,7 +1817,7 @@ function runTask(msg) {
       envExtra: effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {},
       onSessionId: (sid) => {
         if (!sid) return;
-        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, claudeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
         if (cur[sessionField] !== sid) {
           sessions[sessionKey] = { ...cur, [sessionField]: sid };
           saveSessions();

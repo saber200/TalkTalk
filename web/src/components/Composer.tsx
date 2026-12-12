@@ -172,6 +172,9 @@ const FAMILY_HINTS: Record<string, string> = {
   "codex:gpt-5.4": "OpenAI Codex 旗舰 · 全能编程",
   "codex:gpt-5.3-codex": "OpenAI Codex 专精 · 工程代码",
   "codex:gpt-5.4-mini": "OpenAI Codex 轻量 · 快速响应",
+  "claude:opus": "Claude Code 旗舰 · 深度架构",
+  "claude:sonnet": "Claude Code 主力 · 均衡全能",
+  "claude:haiku": "Claude Code 轻量 · 极速快答",
   "deepseek:deepseek-v4-pro": "DeepSeek 官方旗舰 · 深度推理",
   "deepseek:deepseek-flash": "DeepSeek 官方极速 · 离线直连",
   "deepseek:deepseek-v4.1-flash": "DeepSeek 官方极速 · 离线直连",
@@ -539,7 +542,11 @@ export function Composer({
           label: formatFamilyLabel(family, m.label),
           hint:
             FAMILY_HINTS[family] ||
-            (family.startsWith("codex:") ? "OpenAI Codex · 按当前账号套餐动态同步" : "通用模型"),
+            (family.startsWith("codex:")
+              ? "OpenAI Codex · 按当前账号套餐动态同步"
+              : family.startsWith("claude:")
+                ? "Claude Code · 按当前账号套餐动态同步"
+                : "通用模型"),
           hasEffort: hasEffortSuffix,
           provider,
         });

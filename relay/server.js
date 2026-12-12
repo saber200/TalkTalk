@@ -1666,6 +1666,26 @@ function getCodexModelsFromRunners() {
   return buildCodexModelsFromCatalog(catalog);
 }
 
+function getClaudeModelsFromRunners() {
+  const seen = new Set();
+  const list = [];
+  for (const r of runners.values()) {
+    const st = engineStatusByNode[r.nodeId]?.claude;
+    if (!st?.installed || !st?.loggedIn) continue;
+    for (const m of Array.isArray(st.models) ? st.models : []) {
+      const slug = String(m?.slug || "").trim();
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      list.push({
+        id: `claude:${slug}`,
+        label: m.label || `Claude ${slug} · Claude Code`,
+        provider: "claude",
+      });
+    }
+  }
+  return list;
+}
+
 function getDynamicEnabledModels() {
   const list = [...providersMgr.getEnabledModels()];
   if (hasAnyOnlineRunnerWithEngine("codex")) {
@@ -1674,6 +1694,9 @@ function getDynamicEnabledModels() {
     for (const m of codexModels) {
       list.push(m);
     }
+  }
+  for (const m of getClaudeModelsFromRunners()) {
+    list.push(m);
   }
   return list;
 }
@@ -2321,6 +2344,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
   const effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
   const isCodexModel = String(effectiveModelId).startsWith("codex:");
+  const isClaudeModel = String(effectiveModelId).startsWith("claude:");
 
   let runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   if (isCodexModel && (!runner || !engineStatusByNode[runner.nodeId]?.codex?.installed)) {
@@ -2329,6 +2353,14 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     );
     if (codexRunner && !lockedNodeId) {
       runner = codexRunner;
+    }
+  }
+  if (isClaudeModel && (!runner || !engineStatusByNode[runner.nodeId]?.claude?.installed)) {
+    const claudeRunner = Array.from(runners.values()).find(
+      (r) => engineStatusByNode[r.nodeId]?.claude?.installed
+    );
+    if (claudeRunner && !lockedNodeId) {
+      runner = claudeRunner;
     }
   }
 
@@ -2721,9 +2753,11 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     nodeId: runner.nodeId,
     nodeName: isCodexModel
       ? `${runner.nodeName} · Codex`
-      : routeApiViaOpenCode
-        ? `${runner.nodeName} · OpenCode`
-        : runner.nodeName,
+      : isClaudeModel
+        ? `${runner.nodeName} · Claude Code`
+        : routeApiViaOpenCode
+          ? `${runner.nodeName} · OpenCode`
+          : runner.nodeName,
     model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
@@ -2834,7 +2868,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     sessionKey,
     botId: bot ? bot.id : null,
     model: botMsg.model,
-    engineId: isCodexModel ? "codex" : routeApiViaOpenCode ? "opencode" : "antigravity",
+    engineId: isCodexModel ? "codex" : isClaudeModel ? "claude" : routeApiViaOpenCode ? "opencode" : "antigravity",
     apiProviderConfig: routeApiViaOpenCode
       ? {
           providerId: resolvedApi.providerId,
