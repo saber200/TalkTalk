@@ -2462,6 +2462,7 @@ function getOrCreateShortcutVoiceConfig(userId) {
     cfg = {
       token: `sv_${crypto.randomBytes(16).toString("hex")}`,
       botId: cfg?.botId || "edith",
+      nodeId: cfg?.nodeId || "",
       updatedAt: Date.now(),
     };
     store[userId] = cfg;
@@ -5264,7 +5265,13 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       token: cfg.token,
       botId: cfg.botId || "edith",
+      nodeId: cfg.nodeId || "",
       bots: BOTS.map((b) => ({ id: b.id, name: b.name, role: b.role })),
+      devices: publicDevices().map((d) => ({
+        nodeId: d.nodeId,
+        nodeName: d.nodeName,
+        online: Boolean(d.online),
+      })),
     });
     return;
   }
@@ -5283,19 +5290,28 @@ const server = http.createServer(async (req, res) => {
         typeof body.botId === "string" && BOTS.some((b) => b.id === body.botId)
           ? body.botId
           : cur.botId || "edith";
+      const nextNodeId =
+        typeof body.nodeId === "string" ? body.nodeId.trim() : cur.nodeId || "";
       const nextToken = body.resetToken
         ? `sv_${crypto.randomBytes(16).toString("hex")}`
         : cur.token;
       store[user.id] = {
         token: nextToken,
         botId: nextBotId,
+        nodeId: nextNodeId,
         updatedAt: Date.now(),
       };
       saveShortcutVoiceStore(store);
       sendJson(res, 200, {
         token: nextToken,
         botId: nextBotId,
+        nodeId: nextNodeId,
         bots: BOTS.map((b) => ({ id: b.id, name: b.name, role: b.role })),
+        devices: publicDevices().map((d) => ({
+          nodeId: d.nodeId,
+          nodeName: d.nodeName,
+          online: Boolean(d.online),
+        })),
       });
     } catch (err) {
       sendJson(res, 400, { error: err.message || "配置更新失败" });
@@ -5367,24 +5383,41 @@ const server = http.createServer(async (req, res) => {
         voiceCfg?.botId ||
         "edith";
       const targetBot = BOTS.find((b) => b.id === targetBotId) || BOTS[0];
-      const onlineRunner = pickRunner(null);
+      const preferredNodeId = String(
+        parsed.searchParams.get("nodeId") || voiceCfg?.nodeId || ""
+      ).trim();
 
-      // Pick the most recent active assistant session for this bot (preferring online node if available)
+      if (preferredNodeId && !runners.has(preferredNodeId)) {
+        const dev = devices.find((d) => d.nodeId === preferredNodeId);
+        const devName = dev?.nodeName || preferredNodeId;
+        const offlineMsg = `你指定的设备「${devName}」当前不在线，请先打开那台电脑上的 TalkTalk，或在设置里把一键语音目标设备切回自动。`;
+        if (wantJson) sendJson(res, 503, { ok: false, error: offlineMsg });
+        else {
+          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(offlineMsg);
+        }
+        return;
+      }
+
+      const onlineRunner = preferredNodeId ? runners.get(preferredNodeId) : pickRunner(null);
+
+      // Pick the most recent active assistant session for this bot (matching preferred node when specified)
       const candidates = sessionsList
         .filter((s) => s.kind === "assistant" && s.botId === targetBot.id && !s.archived)
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      let sess =
-        (onlineRunner
-          ? candidates.find((s) => !s.nodeId || s.nodeId === onlineRunner.nodeId)
-          : null) ||
-        candidates[0] ||
-        null;
+      let sess = preferredNodeId
+        ? candidates.find((s) => s.nodeId === preferredNodeId) || null
+        : (onlineRunner
+            ? candidates.find((s) => !s.nodeId || s.nodeId === onlineRunner.nodeId)
+            : null) ||
+          candidates[0] ||
+          null;
 
       if (!sess) {
         sess = createSessionObj({
           kind: "assistant",
           botId: targetBot.id,
-          nodeId: onlineRunner?.nodeId || null,
+          nodeId: preferredNodeId || onlineRunner?.nodeId || null,
           title: "主会话",
         });
         sessionsList.push(sess);
@@ -5404,7 +5437,7 @@ const server = http.createServer(async (req, res) => {
 
       const dispatchRes = await dispatchTurn({
         session: sess,
-        nodeId: sess.nodeId || onlineRunner?.nodeId || null,
+        nodeId: preferredNodeId || sess.nodeId || onlineRunner?.nodeId || null,
         model: parsed.searchParams.get("model") || targetBot.defaultModel || "gemini-4-neon-medium",
         userText: inputText,
         userSeq: userMsg.seq,

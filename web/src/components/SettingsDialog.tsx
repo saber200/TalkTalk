@@ -266,7 +266,9 @@ export function SettingsDialog({
   const [voiceCfg, setVoiceCfg] = useState<{
     token: string;
     botId: string;
+    nodeId: string;
     bots: Array<{ id: string; name: string; role?: string }>;
+    devices: Array<{ nodeId: string; nodeName: string; online: boolean }>;
   } | null>(null);
   const [voiceLoading, setVoiceLoading] = useState(false);
   const [voiceCopied, setVoiceCopied] = useState(false);
@@ -302,7 +304,9 @@ export function SettingsDialog({
           setVoiceCfg({
             token: j.token,
             botId: j.botId || "edith",
+            nodeId: j.nodeId || "",
             bots: Array.isArray(j.bots) ? j.bots : [],
+            devices: Array.isArray(j.devices) ? j.devices : [],
           });
         }
       })
@@ -315,7 +319,7 @@ export function SettingsDialog({
     };
   }, [open, section, authToken]);
 
-  const updateVoiceConfig = async (patch: { botId?: string; resetToken?: boolean }) => {
+  const updateVoiceConfig = async (patch: { botId?: string; nodeId?: string; resetToken?: boolean }) => {
     if (!authToken) return;
     setVoiceLoading(true);
     try {
@@ -332,9 +336,12 @@ export function SettingsDialog({
       setVoiceCfg({
         token: j.token,
         botId: j.botId || "edith",
+        nodeId: j.nodeId || "",
         bots: Array.isArray(j.bots) ? j.bots : voiceCfg?.bots || [],
+        devices: Array.isArray(j.devices) ? j.devices : voiceCfg?.devices || [],
       });
       if (patch.resetToken) onToast("已重置专属语音链接，旧链接已失效", "success");
+      else if (patch.nodeId !== undefined) onToast("目标执行设备已保存", "success");
       else onToast("默认接听助理已保存", "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "更新失败", "error");
@@ -2125,6 +2132,36 @@ export function SettingsDialog({
                         }
                         onChange={(val) => updateVoiceConfig({ botId: val })}
                         minWidthClass="min-w-[126px]"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          目标执行设备
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          指定由家里掌机还是公司 Mac 接听语音指令，选「自动」则优先分配给在线设备。
+                        </div>
+                      </div>
+                      <SettingSelect
+                        value={voiceCfg?.nodeId || ""}
+                        options={[
+                          { value: "", label: "自动（优先在线）" },
+                          ...(voiceCfg?.devices?.length
+                            ? voiceCfg.devices
+                            : nodes.map((n) => ({
+                                nodeId: n.nodeId,
+                                nodeName: n.nodeName,
+                                online: true,
+                              }))
+                          ).map((d) => ({
+                            value: d.nodeId,
+                            label: `${cleanNodeName(d.nodeName)}${d.online ? "" : "（离线）"}`,
+                          })),
+                        ]}
+                        onChange={(val) => updateVoiceConfig({ nodeId: val })}
+                        minWidthClass="min-w-[152px]"
                       />
                     </div>
 
