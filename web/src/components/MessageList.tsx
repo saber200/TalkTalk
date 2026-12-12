@@ -752,7 +752,7 @@ export const MessageList = memo(
                   return (
                     <div
                       {...pressHandlers}
-                      className="max-w-[85%] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
+                      className="max-w-[85%] break-words [overflow-wrap:anywhere] rounded-[22px] rounded-br-[6px] bg-[var(--bg-bubble-user)] px-4.5 py-3 text-[14.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-bubble-user)] md:max-w-[72%]"
                       style={{ boxShadow: "var(--shadow-soft)" }}
                     >
                       {parsedQuote ? (

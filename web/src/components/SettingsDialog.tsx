@@ -2196,37 +2196,59 @@ export function SettingsDialog({
                     </div>
                   </div>
 
-                  {/* Step 3: Foolproof iPhone Shortcut Guide */}
+                  {/* Step 3: One-Click Signed iCloud Shortcut Installer */}
                   <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 px-4 py-3.5">
-                    <div className="mb-2 text-[13.5px] font-medium text-[var(--text-primary)]">
-                      第 3 步 · 绑定到 iPhone 侧面操作按钮
-                    </div>
-                    <p className="mb-2.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                      打开 iPhone 自带 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">快捷指令</code> 点右上角 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">+</code>：
-                    </p>
-                    <div className="space-y-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                      <div className="rounded-[10px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)]/70 p-2.5">
-                        <div className="font-medium text-[var(--text-primary)]">
-                          方法 A（最新 iOS 26/27 苹果智能）：直接让它自动搭
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          第 3 步 · 一键安装官方快捷指令（无需手建）
                         </div>
-                        <div className="mt-1 text-[12px] text-[var(--text-muted)]">
-                          在新建对话框里直接描述：「先听写文本，再用 POST 方法把听写文本作为 JSON 的 text 字段发送获取 URL 内容到上方复制的链接，最后朗读文本结果」。
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          已通过苹果官方签名，点击直接导入，弹窗时把第 2 步复制的专属链接贴进去即可。
                         </div>
-                      </div>
-                      <div className="rounded-[10px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)]/70 p-2.5">
-                        <div className="font-medium text-[var(--text-primary)]">
-                          方法 B（手动搜 3 个动作）：
-                        </div>
-                        <ol className="mt-1 space-y-1 text-[12px] text-[var(--text-muted)]">
-                          <li>1. 搜并添加 <code className="text-[var(--text-primary)]">听写文本</code></li>
-                          <li>2. 搜并添加 <code className="text-[var(--text-primary)]">获取 URL 内容</code>（贴入链接 → 展开把方法改 POST、请求体选 JSON、键填 text、值选「听写的文本」）</li>
-                          <li>3. 搜并添加 <code className="text-[var(--text-primary)]">朗读文本</code></li>
-                        </ol>
-                      </div>
-                      <div className="text-[12px] text-[var(--text-muted)]">
-                        最后去 iPhone <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-primary)]">设置 → 操作按钮 → 快捷指令</code> 选中它即可，熄屏长按就能直接说话！
                       </div>
                     </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <a
+                        href="https://www.icloud.com/shortcuts/942aa93fc2424ec5a152a0623e124a1a"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-violet-600 px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-violet-700"
+                      >
+                        <Download size={14} strokeWidth={2} />
+                        <span>一键安装 TalkTalk 语音快捷指令</span>
+                        <ExternalLink size={12.5} strokeWidth={2} className="opacity-80" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(
+                            "https://www.icloud.com/shortcuts/942aa93fc2424ec5a152a0623e124a1a"
+                          );
+                          if (ok) onToast("已复制 iCloud 快捷指令安装链接，可发到 iPhone 打开", "success");
+                        }}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Copy size={13} />
+                        <span>复制安装链接</span>
+                      </button>
+                    </div>
+
+                    <ol className="mt-3 space-y-1.5 border-t border-[var(--border-subtle)]/70 pt-3 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      <li>
+                        <span className="font-medium text-[var(--text-primary)]">1. </span>
+                        先在上方第 2 步点「复制链接」备好你的专属语音链接。
+                      </li>
+                      <li>
+                        <span className="font-medium text-[var(--text-primary)]">2. </span>
+                        用 iPhone 点上方蓝色按钮（或把安装链接发到手机点开）→ 点「获取快捷指令」→ 弹窗时直接粘贴专属链接点「添加」。
+                      </li>
+                      <li>
+                        <span className="font-medium text-[var(--text-primary)]">3. </span>
+                        去 iPhone <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-primary)]">设置 → 操作按钮 → 快捷指令</code> 选中它，以后熄屏长按就能直接说话！
+                      </li>
+                    </ol>
                   </div>
                 </>
               )}
