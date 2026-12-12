@@ -3120,6 +3120,9 @@ export default function App() {
         onLoginCliEngine={(nodeId, engineId) =>
           sendWs({ type: "login_cli_engine", nodeId, engineId })
         }
+        onConfigureClaudeSafeguard={(payload) =>
+          sendWs({ type: "configure_claude_safeguard", ...payload })
+        }
         onOpenDevices={() => {
           setDevicesOpen(true);
           if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });

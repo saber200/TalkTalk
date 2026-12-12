@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { buildEnrichedEnv, getExtraBinDirs, resolveNpmBin } from "./npm-utils.js";
+import {
+  buildSanitizedClaudeEnv,
+  enforceClaudePreFlight,
+  loadSafeguardState,
+  probeClaudeEgress,
+  publicSafeguardView,
+  saveSafeguardState,
+  updateClaudeSafeguardConfig,
+} from "./claude-safeguard.js";
 
 const IS_WIN = process.platform === "win32";
 
@@ -95,11 +104,12 @@ export function createClaudeEngine() {
   const installCmd = "npm install -g @anthropic-ai/claude-code";
   const description = "可选 Anthropic 官方 CLI：登录 Claude Pro / Max 或 Console 账号后即可直接调用 Claude Opus / Sonnet / Haiku。";
 
-  async function checkLoginStatus(binPath) {
+  async function checkLoginStatus(binPath, state) {
     if (!binPath) return { loggedIn: false, authSummary: "未安装", subscriptionType: "" };
+    const { env } = buildSanitizedClaudeEnv(buildEnrichedEnv(), state);
     return await new Promise((resolve) => {
       const proc = spawn(binPath, ["auth", "status"], {
-        env: buildEnrichedEnv(),
+        env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
@@ -142,7 +152,19 @@ export function createClaudeEngine() {
     });
   }
 
-  async function detect() {
+  async function getFreshOrCachedSafeguard(forceProbe = false) {
+    const st = loadSafeguardState();
+    const ageMs = st.lastAudit?.checkedAt ? Date.now() - st.lastAudit.checkedAt : Infinity;
+    if (forceProbe || !st.lastAudit || ageMs > 5 * 60 * 1000) {
+      const audit = await probeClaudeEgress(st);
+      st.lastAudit = audit;
+      saveSafeguardState(st);
+    }
+    return { state: st, safeguard: publicSafeguardView(st) };
+  }
+
+  async function detect({ forceAudit = false } = {}) {
+    const { state: sgState, safeguard } = await getFreshOrCachedSafeguard(forceAudit);
     const binPath = resolveClaudeBin();
     if (!binPath) {
       return {
@@ -153,6 +175,7 @@ export function createClaudeEngine() {
         loggedIn: false,
         authSummary: "",
         models: [],
+        safeguard,
         installCmd,
         description,
         installed: false,
@@ -194,6 +217,7 @@ export function createClaudeEngine() {
         loggedIn: false,
         authSummary: "",
         models: [],
+        safeguard,
         installCmd,
         description,
         installed: false,
@@ -203,7 +227,7 @@ export function createClaudeEngine() {
       };
     }
 
-    const auth = await checkLoginStatus(binPath);
+    const auth = await checkLoginStatus(binPath, sgState);
     const models = buildModelsForSubscription(auth.loggedIn, auth.subscriptionType);
     return {
       engineId: id,
@@ -213,6 +237,7 @@ export function createClaudeEngine() {
       loggedIn: auth.loggedIn,
       authSummary: auth.authSummary,
       models,
+      safeguard,
       installCmd,
       description,
       installed: true,
@@ -228,15 +253,27 @@ export function createClaudeEngine() {
     return ["claude:opus", "claude:sonnet", "claude:haiku"];
   }
 
-  function login({ onProgress, onDone }) {
+  async function login({ onProgress, onDone }) {
     const binPath = resolveClaudeBin();
     if (!binPath) {
       onDone?.({ ok: false, summary: "请先安装 Claude Code CLI" });
       return;
     }
-    onProgress?.("正在打开浏览器进行 Anthropic / Claude 官方 OAuth 登录...");
+    onProgress?.("🛡️ 防封护盾正在预检出口地区与代理纯净度...");
+    const pre = await enforceClaudePreFlight();
+    if (!pre.allowed) {
+      onDone?.({
+        ok: false,
+        summary: `🛡️ ${pre.audit.summary}`,
+      });
+      return;
+    }
+    const { env } = buildSanitizedClaudeEnv(buildEnrichedEnv(), pre.state);
+    onProgress?.(
+      `🛡️ 护盾放行 [${pre.audit.country} · ${pre.audit.ip}]，正在打开浏览器进行 Anthropic 官方 OAuth 登录...`
+    );
     const child = spawn(binPath, ["auth", "login"], {
-      env: buildEnrichedEnv(),
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
@@ -298,128 +335,158 @@ export function createClaudeEngine() {
       args.push("--resume", String(sessionId));
     }
 
-    const child = spawn(binPath, args, {
-      cwd: workDir,
-      env: buildEnrichedEnv(envExtra),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
-    });
-
-    try {
-      child.stdin.write(String(prompt || "").trim() + "\n");
-      child.stdin.end();
-    } catch {}
-
-    let stdoutBuf = "";
-    let stderrBuf = "";
-    let textAcc = "";
-    let thinkingAcc = "";
-    let doneSent = false;
-
-    const handleJsonEvent = (ev) => {
-      if (!ev || typeof ev !== "object") return;
-      if (ev.session_id) {
-        onSessionId?.(String(ev.session_id));
-      }
-
-      if (ev.type === "system" && ev.subtype === "init") {
-        onStatus?.(`Claude (${rawModel}) 正在思考...`);
-        return;
-      }
-
-      if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
-        for (const block of ev.message.content) {
-          if (!block || typeof block !== "object") continue;
-          if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-            const full = block.thinking;
-            const diff = full.startsWith(thinkingAcc) ? full.slice(thinkingAcc.length) : full;
-            if (diff) {
-              thinkingAcc = full.startsWith(thinkingAcc) ? full : thinkingAcc + full;
-              onThinking?.(diff);
-            }
-          } else if (block.type === "tool_use") {
-            onStatus?.(describeClaudeTool(block.name));
-          } else if (block.type === "text" && typeof block.text === "string" && block.text) {
-            const full = block.text;
-            const diff = full.startsWith(textAcc) ? full.slice(textAcc.length) : full;
-            if (diff) {
-              textAcc = full.startsWith(textAcc) ? full : textAcc + diff;
-              onDelta?.(diff);
-            }
-          }
-        }
-        return;
-      }
-
-      if (ev.type === "result") {
-        if (ev.is_error) {
-          if (!doneSent) {
-            doneSent = true;
-            onError?.(`Claude Code 执行出错：${ev.result || "未知错误"}`);
-          }
-        } else if (typeof ev.result === "string" && ev.result && !textAcc) {
-          textAcc = ev.result;
-          onDelta?.(ev.result);
-        }
-      }
+    const handle = {
+      child: null,
+      cancelled: false,
+      cancel: () => {
+        handle.cancelled = true;
+        if (handle.child) killChildTree(handle.child);
+      },
     };
 
-    child.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk.toString("utf8");
-      const lines = stdoutBuf.split(/\r?\n/);
-      stdoutBuf = lines.pop() || "";
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || !line.startsWith("{")) continue;
-        try {
-          handleJsonEvent(JSON.parse(line));
-        } catch {}
+    (async () => {
+      onStatus?.("🛡️ Claude 防封护盾正在预检出口 IP 与地区锁...");
+      const pre = await enforceClaudePreFlight();
+      if (handle.cancelled) return;
+      if (!pre.allowed) {
+        onError?.(`🛡️ ${pre.audit.summary}`);
+        return;
       }
-    });
 
-    child.stderr.on("data", (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-    });
-
-    child.on("error", (err) => {
-      if (doneSent) return;
-      doneSent = true;
-      onError?.(`无法启动 Claude Code CLI：${err.message}`);
-    });
-
-    child.on("close", (code, signal) => {
-      if (stdoutBuf.trim().startsWith("{")) {
-        try {
-          handleJsonEvent(JSON.parse(stdoutBuf.trim()));
-        } catch {}
-      }
-      if (doneSent) return;
-      doneSent = true;
-      const durationSec = Math.max(0.1, (Date.now() - startTs) / 1000);
-      if (code === 0) {
-        onDone?.({
-          text: textAcc.trim() || "（Claude Code 执行完成，无文本输出）",
-          durationSec,
-        });
+      const { env, strippedVars } = buildSanitizedClaudeEnv(buildEnrichedEnv(envExtra), pre.state);
+      if (strippedVars.length > 0) {
+        onStatus?.(`🛡️ 已自动剥离高危第三方反代环境变量 (${strippedVars.join(", ")})，正在唤醒 Claude...`);
       } else {
-        const detail = (stderrBuf || stdoutBuf || "").trim().slice(-600);
-        if (/login|unauthorized|401|not logged in|authentication/i.test(detail)) {
-          onError?.("Claude Code 尚未登录或授权已过期，请前往「设置中心 → 模型」点击「登录账号」后再试。");
-        } else {
-          onError?.(
-            signal
-              ? `任务已中止 (${signal})`
-              : `Claude Code 执行失败 (code ${code})${detail ? `：${detail}` : ""}`
-          );
-        }
+        onStatus?.(`🛡️ 护盾已锁定 [${pre.audit.country}] 出口，正在唤醒 Claude (${rawModel})...`);
       }
+
+      const child = spawn(binPath, args, {
+        cwd: workDir,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
+      });
+      handle.child = child;
+      if (handle.cancelled) {
+        killChildTree(child);
+        return;
+      }
+
+      try {
+        child.stdin.write(String(prompt || "").trim() + "\n");
+        child.stdin.end();
+      } catch {}
+
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      let textAcc = "";
+      let thinkingAcc = "";
+      let doneSent = false;
+
+      const handleJsonEvent = (ev) => {
+        if (!ev || typeof ev !== "object") return;
+        if (ev.session_id) {
+          onSessionId?.(String(ev.session_id));
+        }
+
+        if (ev.type === "system" && ev.subtype === "init") {
+          onStatus?.(`Claude (${rawModel}) 正在思考...`);
+          return;
+        }
+
+        if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
+          for (const block of ev.message.content) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+              const full = block.thinking;
+              const diff = full.startsWith(thinkingAcc) ? full.slice(thinkingAcc.length) : full;
+              if (diff) {
+                thinkingAcc = full.startsWith(thinkingAcc) ? full : thinkingAcc + full;
+                onThinking?.(diff);
+              }
+            } else if (block.type === "tool_use") {
+              onStatus?.(describeClaudeTool(block.name));
+            } else if (block.type === "text" && typeof block.text === "string" && block.text) {
+              const full = block.text;
+              const diff = full.startsWith(textAcc) ? full.slice(textAcc.length) : full;
+              if (diff) {
+                textAcc = full.startsWith(textAcc) ? full : textAcc + diff;
+                onDelta?.(diff);
+              }
+            }
+          }
+          return;
+        }
+
+        if (ev.type === "result") {
+          if (ev.is_error) {
+            if (!doneSent) {
+              doneSent = true;
+              onError?.(`Claude Code 执行出错：${ev.result || "未知错误"}`);
+            }
+          } else if (typeof ev.result === "string" && ev.result && !textAcc) {
+            textAcc = ev.result;
+            onDelta?.(ev.result);
+          }
+        }
+      };
+
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith("{")) continue;
+          try {
+            handleJsonEvent(JSON.parse(line));
+          } catch {}
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+
+      child.on("error", (err) => {
+        if (doneSent) return;
+        doneSent = true;
+        onError?.(`无法启动 Claude Code CLI：${err.message}`);
+      });
+
+      child.on("close", (code, signal) => {
+        if (stdoutBuf.trim().startsWith("{")) {
+          try {
+            handleJsonEvent(JSON.parse(stdoutBuf.trim()));
+          } catch {}
+        }
+        if (doneSent) return;
+        doneSent = true;
+        const durationSec = Math.max(0.1, (Date.now() - startTs) / 1000);
+        if (code === 0) {
+          onDone?.({
+            text: textAcc.trim() || "（Claude Code 执行完成，无文本输出）",
+            durationSec,
+          });
+        } else {
+          const detail = (stderrBuf || stdoutBuf || "").trim().slice(-600);
+          if (/login|unauthorized|401|not logged in|authentication/i.test(detail)) {
+            onError?.("Claude Code 尚未登录或授权已过期，请前往「设置中心 → 模型」点击「登录账号」后再试。");
+          } else {
+            onError?.(
+              signal
+                ? `任务已中止 (${signal})`
+                : `Claude Code 执行失败 (code ${code})${detail ? `：${detail}` : ""}`
+            );
+          }
+        }
+      });
+    })().catch((err) => {
+      onError?.(`Claude 防封护盾预检异常：${err?.message || err}`);
     });
 
-    return {
-      child,
-      cancel: () => killChildTree(child),
-    };
+    return handle;
   }
 
   function cancel(child) {
@@ -482,6 +549,10 @@ export function createClaudeEngine() {
     });
   }
 
+  async function configureSafeguard(patch = {}) {
+    return await updateClaudeSafeguardConfig(patch);
+  }
+
   return {
     id,
     name,
@@ -497,5 +568,6 @@ export function createClaudeEngine() {
     summarize,
     update,
     uninstall,
+    configureSafeguard,
   };
 }

@@ -149,6 +149,35 @@ export interface ModelProviderInfo {
   models: ModelInfo[];
 }
 
+export interface ClaudeSafeguardAudit {
+  ok: boolean;
+  allowed: boolean;
+  level: "green" | "yellow" | "orange" | "red";
+  reasonCode: string;
+  ip: string;
+  country: string;
+  city?: string;
+  org?: string;
+  isDatacenter?: boolean;
+  proxySource?: string;
+  proxyPreview?: string;
+  detectedLocalProxy?: string;
+  lockedCountry?: string;
+  lockedIp?: string;
+  summary: string;
+  checkedAt?: number;
+}
+
+export interface ClaudeSafeguardView {
+  hasDedicatedProxy: boolean;
+  dedicatedProxyPreview: string;
+  lockedCountry: string;
+  lockedIp: string;
+  lockedOrg?: string;
+  lockedAt?: number;
+  lastAudit: ClaudeSafeguardAudit | null;
+}
+
 export interface CliEngineStatus {
   engineId: string;
   name?: string;
@@ -156,6 +185,7 @@ export interface CliEngineStatus {
   supportsLogin?: boolean;
   loggedIn?: boolean;
   authSummary?: string;
+  safeguard?: ClaudeSafeguardView | null;
   installCmd?: string;
   description?: string;
   installed: boolean;

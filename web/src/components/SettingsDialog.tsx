@@ -82,6 +82,11 @@ interface SettingsDialogProps {
   onUpdateCliEngine: (nodeId?: string, engineId?: string) => void;
   onUninstallCliEngine?: (nodeId: string, engineId: string) => void;
   onLoginCliEngine?: (nodeId: string, engineId: string) => void;
+  onConfigureClaudeSafeguard?: (payload: {
+    nodeId: string;
+    dedicatedProxy?: string;
+    resetRegionLock?: boolean;
+  }) => void;
   onOpenDevices: () => void;
   onTestNotification: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
@@ -239,6 +244,7 @@ export function SettingsDialog({
   onUpdateCliEngine,
   onUninstallCliEngine,
   onLoginCliEngine,
+  onConfigureClaudeSafeguard,
   onOpenDevices,
   onTestNotification,
   onToast,
@@ -251,6 +257,7 @@ export function SettingsDialog({
   const [section, setSection] = useState<ActiveSection>("general");
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [claudeProxyDrafts, setClaudeProxyDrafts] = useState<Record<string, string>>({});
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [archivedQuery, setArchivedQuery] = useState("");
 
@@ -1659,11 +1666,15 @@ export function SettingsDialog({
                                       : eid === "claude"
                                         ? "npm install -g @anthropic-ai/claude-code"
                                         : "npm install -g @openai/codex");
+                                  const sg = eid === "claude" ? st?.safeguard : null;
+                                  const audit = sg?.lastAudit || null;
+                                  const proxyDraft = claudeProxyDrafts[node.nodeId] ?? "";
                                   return (
                                     <div
                                       key={eid}
-                                      className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px]"
+                                      className="rounded-[10px] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px]"
                                     >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
                                       <div className="min-w-0 flex-1">
                                         <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
                                           <span>{label}</span>
@@ -1752,6 +1763,161 @@ export function SettingsDialog({
                                           </button>
                                         )}
                                       </div>
+                                      </div>
+
+                                      {/* Claude 4-Gate Anti-Ban Shield Subpanel */}
+                                      {eid === "claude" && onConfigureClaudeSafeguard && (
+                                        <div className="mt-2.5 space-y-2 border-t border-[var(--border-subtle)]/75 pt-2.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)]">
+                                                <ShieldCheck size={13} className="text-emerald-500" />
+                                                <span>Claude 订阅 4 道防封护盾</span>
+                                              </span>
+                                              {audit ? (
+                                                <span
+                                                  className={cn(
+                                                    "rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                                                    audit.level === "green"
+                                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                                      : audit.level === "yellow"
+                                                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                                        : audit.level === "orange"
+                                                          ? "bg-orange-500/15 text-orange-700 dark:text-orange-300"
+                                                          : "bg-red-500/15 text-red-700 dark:text-red-300"
+                                                  )}
+                                                >
+                                                  {audit.level === "green"
+                                                    ? `纯净 ISP · ${audit.country}`
+                                                    : audit.level === "yellow"
+                                                      ? `合规地区（机房 IP）· ${audit.country}`
+                                                      : audit.level === "orange"
+                                                        ? `跨国跳 IP 已拦截 (${sg?.lockedCountry} → ${audit.country})`
+                                                        : `危险出口已熔断${audit.country ? ` · ${audit.country}` : ""}`}
+                                                </span>
+                                              ) : (
+                                                <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                                  待体检
+                                                </span>
+                                              )}
+                                              {sg?.lockedCountry && (
+                                                <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                                                  已锁地区: {sg.lockedCountry}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="flex items-center gap-1.5">
+                                              {sg?.lockedCountry && (
+                                                <button
+                                                  type="button"
+                                                  disabled={Boolean(st?.updating)}
+                                                  onClick={() =>
+                                                    onConfigureClaudeSafeguard({
+                                                      nodeId: node.nodeId,
+                                                      resetRegionLock: true,
+                                                    })
+                                                  }
+                                                  className="inline-flex h-6 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50"
+                                                >
+                                                  重置地区锁
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                disabled={Boolean(st?.updating)}
+                                                onClick={() =>
+                                                  onConfigureClaudeSafeguard({
+                                                    nodeId: node.nodeId,
+                                                  })
+                                                }
+                                                className="inline-flex h-6 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50"
+                                              >
+                                                <Zap size={10.5} />
+                                                <span>防封体检</span>
+                                              </button>
+                                            </div>
+                                          </div>
+
+                                          {audit?.summary && (
+                                            <div
+                                              className={cn(
+                                                "rounded-[8px] px-2.5 py-1.5 text-[11px] leading-relaxed",
+                                                audit.allowed
+                                                  ? "bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                                                  : "border border-red-500/30 bg-red-500/8 text-red-600 dark:text-red-300"
+                                              )}
+                                            >
+                                              {audit.summary}
+                                            </div>
+                                          )}
+
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <input
+                                              type="text"
+                                              value={proxyDraft}
+                                              onChange={(e) =>
+                                                setClaudeProxyDrafts((prev) => ({
+                                                  ...prev,
+                                                  [node.nodeId]: e.target.value,
+                                                }))
+                                              }
+                                              placeholder={
+                                                sg?.hasDedicatedProxy
+                                                  ? `已锁定专属代理 (${sg.dedicatedProxyPreview})，输入新地址可覆盖`
+                                                  : "可选：绑定 Claude 专属固定静态住宅代理 (如 http://user:pass@ip:port 或 http://127.0.0.1:7897)"
+                                              }
+                                              className="h-7 min-w-[210px] flex-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)]"
+                                            />
+                                            <button
+                                              type="button"
+                                              disabled={!proxyDraft.trim() || Boolean(st?.updating)}
+                                              onClick={() => {
+                                                onConfigureClaudeSafeguard({
+                                                  nodeId: node.nodeId,
+                                                  dedicatedProxy: proxyDraft.trim(),
+                                                });
+                                                setClaudeProxyDrafts((prev) => ({
+                                                  ...prev,
+                                                  [node.nodeId]: "",
+                                                }));
+                                              }}
+                                              className="inline-flex h-7 items-center rounded-[8px] bg-[#5E92F3] px-2.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                                            >
+                                              锁定代理并体检
+                                            </button>
+                                            {!sg?.hasDedicatedProxy && audit?.detectedLocalProxy && (
+                                              <button
+                                                type="button"
+                                                disabled={Boolean(st?.updating)}
+                                                onClick={() =>
+                                                  onConfigureClaudeSafeguard({
+                                                    nodeId: node.nodeId,
+                                                    dedicatedProxy: audit.detectedLocalProxy,
+                                                  })
+                                                }
+                                                className="inline-flex h-7 items-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                              >
+                                                一键绑本机 {audit.detectedLocalProxy.replace(/^https?:\/\//, "")}
+                                              </button>
+                                            )}
+                                            {sg?.hasDedicatedProxy && (
+                                              <button
+                                                type="button"
+                                                disabled={Boolean(st?.updating)}
+                                                onClick={() =>
+                                                  onConfigureClaudeSafeguard({
+                                                    nodeId: node.nodeId,
+                                                    dedicatedProxy: "__CLEAR__",
+                                                  })
+                                                }
+                                                className="inline-flex h-7 items-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-muted)] hover:border-red-500/40 hover:text-red-500"
+                                              >
+                                                解除绑定
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })}

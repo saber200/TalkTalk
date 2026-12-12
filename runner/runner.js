@@ -1644,7 +1644,12 @@ function maybeAutoCompactSession(sessionKey, kind, actorName) {
 const supersededTasks = new Set();
 
 function forceKillChild(child) {
-  if (!child || child.killed) return;
+  if (!child) return;
+  if (typeof child.cancel === "function" && !child.pid) {
+    try { child.cancel(); } catch {}
+    return;
+  }
+  if (child.killed) return;
   try {
     if (process.platform === "win32" && child.pid) {
       spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
@@ -1855,11 +1860,14 @@ function runTask(msg) {
       onError: (errMsg) => {
         runningChildren.delete(taskId);
         sendJson({ type: "task_error", taskId, error: errMsg });
+        if (isClaude) {
+          reportCliEngineStatus("claude").catch(() => {});
+        }
         finishSessionTask(sessionKey, kind, displayActor);
       },
     });
-    if (handle?.child) {
-      runningChildren.set(taskId, handle.child);
+    if (handle?.child || typeof handle?.cancel === "function") {
+      runningChildren.set(taskId, handle.child || handle);
     }
     return;
   }
@@ -2487,13 +2495,13 @@ const agyAdapter = {
 
 const engineRegistry = createEngineRegistry({ agyAdapter });
 
-async function reportCliEngineStatus(targetEngineId = null) {
+async function reportCliEngineStatus(targetEngineId = null, opts = {}) {
   const list = targetEngineId
     ? [engineRegistry.getEngine(targetEngineId)].filter(Boolean)
     : engineRegistry.listEngines();
   await Promise.all(
     list.map(async (eng) => {
-      const st = await eng.detect();
+      const st = await eng.detect(opts);
       sendJson({
         type: "cli_engine_status",
         ...st,
@@ -2501,6 +2509,45 @@ async function reportCliEngineStatus(targetEngineId = null) {
       });
     })
   );
+}
+
+async function handleConfigureClaudeSafeguard(msg) {
+  const eng = engineRegistry.getEngine("claude");
+  if (!eng || typeof eng.configureSafeguard !== "function") return;
+  sendJson({
+    type: "cli_engine_status",
+    engineId: "claude",
+    name: eng.name,
+    optional: true,
+    supportsLogin: true,
+    updating: true,
+    lastOutput: "🛡️ 正在执行 Claude 订阅防封出口体检...",
+  });
+  try {
+    const { audit } = await eng.configureSafeguard({
+      dedicatedProxy: typeof msg.dedicatedProxy === "string" ? msg.dedicatedProxy : undefined,
+      resetRegionLock: Boolean(msg.resetRegionLock),
+    });
+    const st = await eng.detect({ forceAudit: false });
+    sendJson({
+      type: "cli_engine_status",
+      ...st,
+      updating: false,
+    });
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: "claude",
+      ok: Boolean(audit?.allowed),
+      message: `${NODE_NAME} 🛡️ ${audit?.summary || "防封体检完成"}`,
+    });
+  } catch (err) {
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: "claude",
+      ok: false,
+      message: `${NODE_NAME} 防封护盾配置失败：${err?.message || err}`,
+    });
+  }
 }
 
 function runSilentCliEngineUpdate(engineId = "antigravity") {
@@ -2816,7 +2863,12 @@ async function connectRelay() {
     }
 
     if (msg.type === "check_cli_engine") {
-      reportCliEngineStatus(msg.engineId === "all" ? null : msg.engineId || null).catch(() => {});
+      reportCliEngineStatus(msg.engineId === "all" ? null : msg.engineId || null, { forceAudit: true }).catch(() => {});
+      return;
+    }
+
+    if (msg.type === "configure_claude_safeguard") {
+      handleConfigureClaudeSafeguard(msg).catch(() => {});
       return;
     }
 

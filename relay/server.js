@@ -2342,7 +2342,12 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
   const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
   const sessionKey = session.kind === "assistant" ? `${sessionId}::${bot ? bot.id : "assistant"}` : `${sessionId}::workspace`;
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
-  const effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
+  const isAutomatedTurn = senderLabel !== "老板" || Boolean(reminderCard) || Boolean(proactiveCard);
+  let effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
+  if (isAutomatedTurn && String(effectiveModelId).startsWith("claude:")) {
+    // Gate 4 Anti-Ban Hard Lock: NEVER use a consumer Claude Pro/Max subscription for background cron/proactive tasks
+    effectiveModelId = "gemini-4-neon-medium";
+  }
   const isCodexModel = String(effectiveModelId).startsWith("codex:");
   const isClaudeModel = String(effectiveModelId).startsWith("claude:");
 
@@ -2758,7 +2763,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
         : routeApiViaOpenCode
           ? `${runner.nodeName} · OpenCode`
           : runner.nodeName,
-    model: model || bot?.defaultModel || "gemini-4-neon-medium",
+    model: effectiveModelId,
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
     reminderCard: reminderCard || undefined,
@@ -2931,6 +2936,7 @@ function handleRunnerEvent(runner, msg) {
       version: String(msg.version || ""),
       binPath: String(msg.binPath || ""),
       models: Array.isArray(msg.models) ? msg.models.slice(0, 60) : [],
+      safeguard: msg.safeguard && typeof msg.safeguard === "object" ? msg.safeguard : (engineStatusByNode[runner.nodeId]?.[msg.engineId]?.safeguard || null),
       platform: runner.platform,
       nodeName: runner.nodeName,
       updating: Boolean(msg.updating),
@@ -4247,6 +4253,21 @@ function handleClientEvent(ws, user, msg) {
     };
     broadcastEngineStatus();
     safeSend(targetRunner.ws, { type: "login_cli_engine", engineId });
+    return;
+  }
+
+  if (msg.type === "configure_claude_safeguard") {
+    const targetNodeId = String(msg.nodeId || "").trim();
+    const targetRunner = targetNodeId ? runners.get(targetNodeId) : pickRunner(null);
+    if (!targetRunner) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法配置防封护盾" });
+      return;
+    }
+    safeSend(targetRunner.ws, {
+      type: "configure_claude_safeguard",
+      dedicatedProxy: typeof msg.dedicatedProxy === "string" ? msg.dedicatedProxy : undefined,
+      resetRegionLock: Boolean(msg.resetRegionLock),
+    });
     return;
   }
 
