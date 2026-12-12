@@ -153,6 +153,9 @@ export interface CliEngineStatus {
   engineId: string;
   name?: string;
   optional?: boolean;
+  supportsLogin?: boolean;
+  loggedIn?: boolean;
+  authSummary?: string;
   installCmd?: string;
   description?: string;
   installed: boolean;

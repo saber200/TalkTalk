@@ -101,10 +101,34 @@ function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, desc
     id,
     name,
     optional: true,
+    supportsLogin: id === "claude",
     installCmd,
     description,
     detect,
     listModels: () => [],
+    login: ({ onProgress, onDone }) => {
+      const binPath = probeBinary(binName);
+      if (!binPath) {
+        onDone?.({ ok: false, summary: `请先安装 ${name}` });
+        return;
+      }
+      onProgress?.(`正在唤起 ${name} 官方登录流程...`);
+      const child = spawn(binPath, ["auth", "login"], {
+        env: buildEnrichedEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", (e) => onDone?.({ ok: false, summary: `启动登录失败：${e.message}` }));
+      child.on("close", (code) => {
+        const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+        onDone?.({ ok: code === 0, summary: summary || (code === 0 ? `${name} 登录完成` : `退出码 ${code}`) });
+      });
+    },
     runTurn: ({ onError }) => {
       onError?.(`${name} 当前仅作可选探测插槽，尚未启用直接执行`);
       return { child: null, cancel: () => {} };
@@ -185,14 +209,6 @@ export function createOptionalCliProbes() {
       npmPkg: "@anthropic-ai/claude-code",
       installCmd: "npm install -g @anthropic-ai/claude-code",
       description: "可选 CLI 引擎插槽（探测本机是否已装 Anthropic Claude Code，非必装）。",
-    }),
-    createOptionalProbeEngine({
-      id: "codex",
-      name: "OpenAI Codex CLI",
-      binName: "codex",
-      npmPkg: "@openai/codex",
-      installCmd: "npm install -g @openai/codex",
-      description: "可选 CLI 引擎插槽（探测本机是否已装 OpenAI Codex CLI，非必装）。",
     }),
   ];
 }

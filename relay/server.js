@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
 import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
-import { createModelProvidersManager } from "./model-providers.js";
+import { createModelProvidersManager, CODEX_CLI_MODELS } from "./model-providers.js";
 import { createProactiveBrain } from "./proactive-brain.js";
 import { createMobileHub } from "./mobile-hub.js";
 
@@ -1643,11 +1643,28 @@ let lastAssistantUserChatAt = 0;
 
 const providersMgr = createModelProvidersManager({ dataDir: DATA_DIR });
 
+function hasAnyOnlineRunnerWithEngine(engineId) {
+  for (const r of runners.values()) {
+    if (engineStatusByNode[r.nodeId]?.[engineId]?.installed) return true;
+  }
+  return false;
+}
+
+function getDynamicEnabledModels() {
+  const list = [...providersMgr.getEnabledModels()];
+  if (hasAnyOnlineRunnerWithEngine("codex")) {
+    for (const m of CODEX_CLI_MODELS) {
+      list.push(m);
+    }
+  }
+  return list;
+}
+
 function broadcastProvidersAndModels() {
   broadcastClients({
     type: "providers_update",
     providers: providersMgr.publicProviders(),
-    models: providersMgr.getEnabledModels(),
+    models: getDynamicEnabledModels(),
   });
 }
 
@@ -2279,13 +2296,24 @@ function pickRunner(preferredNodeId) {
 
 async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, senderLabel = "老板", attachments = [], interrupt = false, reminderCard = null, proactiveCard = null, permissionPreset = "fast" }) {
   const lockedNodeId = session.nodeId || null;
-  const runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
   const sessionId = session.id;
   const effectiveBotId = session.kind === "assistant" ? session.botId : session.invokeBotId || null;
   const bot = effectiveBotId ? BOTS.find((b) => b.id === effectiveBotId) || null : null;
   const sessionKey = session.kind === "assistant" ? `${sessionId}::${bot ? bot.id : "assistant"}` : `${sessionId}::workspace`;
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
   const effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
+  const isCodexModel = String(effectiveModelId).startsWith("codex:");
+
+  let runner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(nodeId);
+  if (isCodexModel && (!runner || !engineStatusByNode[runner.nodeId]?.codex?.installed)) {
+    const codexRunner = Array.from(runners.values()).find(
+      (r) => engineStatusByNode[r.nodeId]?.codex?.installed
+    );
+    if (codexRunner && !lockedNodeId) {
+      runner = codexRunner;
+    }
+  }
+
   const resolvedApi = providersMgr.resolveApiModel(effectiveModelId);
   const runnerHasOpenCode = Boolean(runner && engineStatusByNode[runner.nodeId]?.opencode?.installed);
   const routeApiViaOpenCode = Boolean(
@@ -2673,7 +2701,11 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     botAvatar: bot ? bot.avatar : "💻",
     invokedAssistant,
     nodeId: runner.nodeId,
-    nodeName: routeApiViaOpenCode ? `${runner.nodeName} · OpenCode` : runner.nodeName,
+    nodeName: isCodexModel
+      ? `${runner.nodeName} · Codex`
+      : routeApiViaOpenCode
+        ? `${runner.nodeName} · OpenCode`
+        : runner.nodeName,
     model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
@@ -2784,7 +2816,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     sessionKey,
     botId: bot ? bot.id : null,
     model: botMsg.model,
-    engineId: routeApiViaOpenCode ? "opencode" : "antigravity",
+    engineId: isCodexModel ? "codex" : routeApiViaOpenCode ? "opencode" : "antigravity",
     apiProviderConfig: routeApiViaOpenCode
       ? {
           providerId: resolvedApi.providerId,
@@ -2838,6 +2870,9 @@ function handleRunnerEvent(runner, msg) {
       engineId: msg.engineId,
       name: String(msg.name || msg.engineId),
       optional: msg.optional !== false,
+      supportsLogin: Boolean(msg.supportsLogin),
+      loggedIn: Boolean(msg.loggedIn),
+      authSummary: String(msg.authSummary || ""),
       installCmd: String(msg.installCmd || ""),
       description: String(msg.description || ""),
       installed: Boolean(msg.installed),
@@ -2850,6 +2885,9 @@ function handleRunnerEvent(runner, msg) {
       updatedAt: Date.now(),
     };
     broadcastEngineStatus();
+    if (msg.engineId === "codex" || msg.engineId === "claude") {
+      broadcastProvidersAndModels();
+    }
     return;
   }
 
@@ -4136,6 +4174,26 @@ function handleClientEvent(ws, user, msg) {
     };
     broadcastEngineStatus();
     safeSend(targetRunner.ws, { type: "uninstall_cli_engine", engineId });
+    return;
+  }
+
+  if (msg.type === "login_cli_engine") {
+    const targetNodeId = String(msg.nodeId || "").trim();
+    const engineId = String(msg.engineId || "").trim();
+    const targetRunner = targetNodeId ? runners.get(targetNodeId) : pickRunner(null);
+    if (!targetRunner || !engineId) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法发起登录" });
+      return;
+    }
+    if (!engineStatusByNode[targetRunner.nodeId]) engineStatusByNode[targetRunner.nodeId] = {};
+    engineStatusByNode[targetRunner.nodeId][engineId] = {
+      ...(engineStatusByNode[targetRunner.nodeId][engineId] || { engineId }),
+      updating: true,
+      lastOutput: `正在打开浏览器进行 ${engineId} 登录授权...`,
+      updatedAt: Date.now(),
+    };
+    broadcastEngineStatus();
+    safeSend(targetRunner.ws, { type: "login_cli_engine", engineId });
     return;
   }
 
@@ -5537,7 +5595,7 @@ server.on("upgrade", (req, socket, head) => {
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
         accountsByNode,
-        models: providersMgr.getEnabledModels(),
+        models: getDynamicEnabledModels(),
         providers: providersMgr.publicProviders(),
         engineStatusByNode,
         nodes: publicNodes(),
@@ -5733,7 +5791,7 @@ io.on("connection", (rawSocket) => {
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
       accountsByNode,
-      models: providersMgr.getEnabledModels(),
+      models: getDynamicEnabledModels(),
       providers: providersMgr.publicProviders(),
       engineStatusByNode,
       nodes: publicNodes(),

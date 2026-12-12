@@ -3117,6 +3117,9 @@ export default function App() {
         onUninstallCliEngine={(nodeId, engineId) =>
           sendWs({ type: "uninstall_cli_engine", nodeId, engineId })
         }
+        onLoginCliEngine={(nodeId, engineId) =>
+          sendWs({ type: "login_cli_engine", nodeId, engineId })
+        }
         onOpenDevices={() => {
           setDevicesOpen(true);
           if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });

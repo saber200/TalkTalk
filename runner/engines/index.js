@@ -1,4 +1,5 @@
 import { createOpenCodeEngine } from "./opencode.js";
+import { createCodexEngine } from "./codex.js";
 import { createOptionalCliProbes } from "./optional-probes.js";
 
 /**
@@ -13,6 +14,9 @@ export function createEngineRegistry({ agyAdapter }) {
   }
   const openCode = createOpenCodeEngine();
   engines.set(openCode.id, openCode);
+
+  const codex = createCodexEngine();
+  engines.set(codex.id, codex);
 
   for (const probe of createOptionalCliProbes()) {
     engines.set(probe.id, probe);
@@ -52,6 +56,8 @@ export function createEngineRegistry({ agyAdapter }) {
   function resolveEngineForTask(msg) {
     const explicit = String(msg?.engineId || "").trim();
     if (explicit && engines.has(explicit)) return engines.get(explicit);
+    const modelStr = String(msg?.model || "").trim();
+    if (modelStr.startsWith("codex:") && engines.has("codex")) return engines.get("codex");
     if (msg?.apiProviderConfig?.apiKey) return engines.get("opencode");
     return engines.get("antigravity") || listEngines()[0] || null;
   }

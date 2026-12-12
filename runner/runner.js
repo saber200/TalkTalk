@@ -1774,11 +1774,13 @@ function runTask(msg) {
     effectiveUserText = `[调用云端统一托管技能：${cloudSkill.name}（分类：${cloudSkill.category || "自建技能"}）]\n请先调用 read_file 读取以下从云端同步的最新 SKILL.md 规范并严格执行：\n- ${localCloudSkillPath}\n\n[老板的具体任务]\n${taskBody}${attachmentNote}`;
   }
 
-  // Pluggable OpenCode CLI execution path for generic official APIs (DeepSeek / GLM)
-  const targetEngine = engineRegistry.resolveEngineForTask({ engineId, apiProviderConfig });
-  if (targetEngine && targetEngine.id === "opencode") {
-    const existingOcSid = entry.opencodeSessionId || null;
-    const ocPrompt = buildPrompt({
+  // Pluggable OpenCode / Codex CLI execution path
+  const targetEngine = engineRegistry.resolveEngineForTask({ engineId, model, apiProviderConfig });
+  if (targetEngine && (targetEngine.id === "opencode" || targetEngine.id === "codex")) {
+    const isCodex = targetEngine.id === "codex";
+    const sessionField = isCodex ? "codexSessionId" : "opencodeSessionId";
+    const existingSubSid = entry[sessionField] || null;
+    const subPrompt = buildPrompt({
       bot,
       sessionKind: kind,
       userText: effectiveUserText,
@@ -1786,36 +1788,37 @@ function runTask(msg) {
       senderLabel: senderLabel || "老板",
       missedMessages,
       totalMissedCount,
-      hasExistingConversation: Boolean(existingOcSid),
+      hasExistingConversation: Boolean(existingSubSid),
       lastInvokedBotId,
       projectName: project || "",
       effectiveCwd,
     });
 
     const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
-    const modelLabel = apiProviderConfig?.label || model || "OpenCode";
+    const engineLabel = isCodex ? "Codex" : "OpenCode";
+    const modelLabel = apiProviderConfig?.label || model || engineLabel;
     sendJson({
       type: "task_status",
       taskId,
       statusText:
         syncCount > 0
-          ? `${NODE_NAME} (OpenCode · ${modelLabel}) 已接力 ${syncCount} 条上下文，正在执行...`
-          : `${NODE_NAME} (OpenCode · ${modelLabel}) 正在唤醒 ${displayActor}...`,
+          ? `${NODE_NAME} (${engineLabel} · ${modelLabel}) 已接力 ${syncCount} 条上下文，正在执行...`
+          : `${NODE_NAME} (${engineLabel} · ${modelLabel}) 正在唤醒 ${displayActor}...`,
     });
 
     const handle = targetEngine.runTurn({
       taskId,
       model,
-      prompt: ocPrompt,
+      prompt: subPrompt,
       cwd: effectiveCwd,
-      sessionId: existingOcSid,
+      sessionId: existingSubSid,
       apiProviderConfig,
       envExtra: effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {},
       onSessionId: (sid) => {
         if (!sid) return;
-        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
-        if (cur.opencodeSessionId !== sid) {
-          sessions[sessionKey] = { ...cur, opencodeSessionId: sid };
+        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+        if (cur[sessionField] !== sid) {
+          sessions[sessionKey] = { ...cur, [sessionField]: sid };
           saveSessions();
         }
       },
@@ -1830,7 +1833,7 @@ function runTask(msg) {
       },
       onDone: ({ text, durationSec }) => {
         runningChildren.delete(taskId);
-        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
         const nextSeq = typeof targetSeq === "number" && targetSeq > (cur.lastSeenSeq || 0) ? targetSeq : cur.lastSeenSeq || 0;
         sessions[sessionKey] = {
           ...cur,
@@ -2546,6 +2549,60 @@ function runSilentCliEngineUpdate(engineId = "antigravity") {
   });
 }
 
+function runSilentCliEngineLogin(engineId) {
+  const eng = engineRegistry.getEngine(engineId);
+  if (!eng || typeof eng.login !== "function") {
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: String(engineId || ""),
+      ok: false,
+      message: `${NODE_NAME} 该引擎无需或不支持浏览器登录`,
+    });
+    return;
+  }
+  sendJson({
+    type: "cli_engine_status",
+    engineId: eng.id,
+    name: eng.name,
+    optional: eng.optional !== false,
+    supportsLogin: true,
+    installed: true,
+    updating: true,
+    lastOutput: `正在唤起 ${eng.name} 官方登录，请在弹出的浏览器窗口中完成授权...`,
+  });
+  eng.login({
+    onProgress: (msg) => {
+      sendJson({
+        type: "cli_engine_status",
+        engineId: eng.id,
+        name: eng.name,
+        optional: eng.optional !== false,
+        supportsLogin: true,
+        installed: true,
+        updating: true,
+        lastOutput: msg,
+      });
+    },
+    onDone: async ({ ok, summary }) => {
+      const st = await eng.detect();
+      sendJson({
+        type: "cli_engine_status",
+        ...st,
+        updating: false,
+        lastOutput: summary || st.lastOutput,
+      });
+      sendJson({
+        type: "cli_engine_action_result",
+        engineId: eng.id,
+        ok: Boolean(ok),
+        message: ok
+          ? `${NODE_NAME} ${eng.name} 登录成功！`
+          : `${NODE_NAME} ${eng.name} 登录未完成：${summary || "请重试"}`,
+      });
+    },
+  });
+}
+
 function runSilentCliEngineUninstall(engineId) {
   const eng = engineRegistry.getEngine(engineId);
   if (!eng || typeof eng.uninstall !== "function") {
@@ -2769,6 +2826,11 @@ async function connectRelay() {
 
     if (msg.type === "uninstall_cli_engine") {
       runSilentCliEngineUninstall(msg.engineId || "");
+      return;
+    }
+
+    if (msg.type === "login_cli_engine") {
+      runSilentCliEngineLogin(msg.engineId || "");
       return;
     }
 

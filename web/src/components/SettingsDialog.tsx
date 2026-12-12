@@ -81,6 +81,7 @@ interface SettingsDialogProps {
   onCheckCliEngine: (nodeId?: string, engineId?: string) => void;
   onUpdateCliEngine: (nodeId?: string, engineId?: string) => void;
   onUninstallCliEngine?: (nodeId: string, engineId: string) => void;
+  onLoginCliEngine?: (nodeId: string, engineId: string) => void;
   onOpenDevices: () => void;
   onTestNotification: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
@@ -237,6 +238,7 @@ export function SettingsDialog({
   onCheckCliEngine,
   onUpdateCliEngine,
   onUninstallCliEngine,
+  onLoginCliEngine,
   onOpenDevices,
   onTestNotification,
   onToast,
@@ -1666,9 +1668,22 @@ export function SettingsDialog({
                                         <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
                                           <span>{label}</span>
                                           {st?.installed ? (
-                                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] text-emerald-700 dark:text-emerald-300">
-                                              已就绪 {st.version ? `· ${st.version}` : ""}
-                                            </span>
+                                            <>
+                                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                                                已就绪 {st.version ? `· ${st.version}` : ""}
+                                              </span>
+                                              {(st.supportsLogin || eid === "codex" || eid === "claude") && (
+                                                st.loggedIn ? (
+                                                  <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10.5px] text-sky-700 dark:text-sky-300">
+                                                    已登录
+                                                  </span>
+                                                ) : (
+                                                  <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-700 dark:text-amber-300">
+                                                    未登录
+                                                  </span>
+                                                )
+                                              )}
+                                            </>
                                           ) : (
                                             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
                                               未安装（可选）
@@ -1679,7 +1694,25 @@ export function SettingsDialog({
                                           {st?.installed ? st.lastOutput || st.binPath : `可选安装：${cmd}`}
                                         </div>
                                       </div>
-                                      <div className="flex shrink-0 items-center gap-1.5">
+                                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                        {st?.installed &&
+                                          (st.supportsLogin || eid === "codex" || eid === "claude") &&
+                                          onLoginCliEngine && (
+                                            <button
+                                              type="button"
+                                              disabled={Boolean(st?.updating)}
+                                              onClick={() => onLoginCliEngine(node.nodeId, eid)}
+                                              className={cn(
+                                                "inline-flex h-7 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium transition-colors disabled:opacity-50",
+                                                st.loggedIn
+                                                  ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                                  : "bg-emerald-600 text-white hover:opacity-90"
+                                              )}
+                                            >
+                                              <KeyRound size={11.5} />
+                                              <span>{st.loggedIn ? "切换登录" : "登录账号"}</span>
+                                            </button>
+                                          )}
                                         <button
                                           type="button"
                                           disabled={Boolean(st?.updating)}

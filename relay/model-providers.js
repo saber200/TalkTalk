@@ -13,6 +13,18 @@ export const ANTIGRAVITY_MODELS = [
   { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", provider: "antigravity" },
 ];
 
+export const CODEX_CLI_MODELS = [
+  { id: "codex:gpt-5.4-low", label: "GPT-5.4 · Codex (Low)", provider: "codex" },
+  { id: "codex:gpt-5.4-medium", label: "GPT-5.4 · Codex (Medium)", provider: "codex" },
+  { id: "codex:gpt-5.4-high", label: "GPT-5.4 · Codex (High)", provider: "codex" },
+  { id: "codex:gpt-5.3-codex-low", label: "GPT-5.3 Codex (Low)", provider: "codex" },
+  { id: "codex:gpt-5.3-codex-medium", label: "GPT-5.3 Codex (Medium)", provider: "codex" },
+  { id: "codex:gpt-5.3-codex-high", label: "GPT-5.3 Codex (High)", provider: "codex" },
+  { id: "codex:gpt-5.4-mini-low", label: "GPT-5.4 Mini · Codex (Low)", provider: "codex" },
+  { id: "codex:gpt-5.4-mini-medium", label: "GPT-5.4 Mini · Codex (Medium)", provider: "codex" },
+  { id: "codex:gpt-5.4-mini-high", label: "GPT-5.4 Mini · Codex (High)", provider: "codex" },
+];
+
 export const OFFICIAL_API_PROVIDERS = {
   deepseek: {
     id: "deepseek",
