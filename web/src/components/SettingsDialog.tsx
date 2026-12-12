@@ -14,6 +14,7 @@ import {
   Folder,
   KeyRound,
   Loader2,
+  Mic,
   Monitor,
   Moon,
   RefreshCw,
@@ -40,7 +41,7 @@ import {
   type ThemeColorPreset,
   type ThemePreference,
 } from "@/lib/preferences";
-import { cleanNodeName, cn, copyTextToClipboard, formatShortDate } from "@/lib/utils";
+import { apiUrl, cleanNodeName, cn, copyTextToClipboard, formatShortDate } from "@/lib/utils";
 import type {
   CliEngineStatus,
   ModelInfo,
@@ -105,6 +106,7 @@ type BuiltinSection =
   | "notifications"
   | "models"
   | "browser"
+  | "voice"
   | "archived";
 
 type ActiveSection = BuiltinSection | `project:${string}`;
@@ -117,6 +119,7 @@ const NAV_ITEMS: Array<{ id: BuiltinSection; label: string }> = [
   { id: "notifications", label: "通知" },
   { id: "models", label: "模型" },
   { id: "browser", label: "浏览器" },
+  { id: "voice", label: "一键语音" },
   { id: "archived", label: "已归档会话" },
 ];
 
@@ -260,6 +263,102 @@ export function SettingsDialog({
   const [claudeProxyDrafts, setClaudeProxyDrafts] = useState<Record<string, string>>({});
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [archivedQuery, setArchivedQuery] = useState("");
+  const [voiceCfg, setVoiceCfg] = useState<{
+    token: string;
+    botId: string;
+    bots: Array<{ id: string; name: string; role?: string }>;
+  } | null>(null);
+  const [voiceLoading, setVoiceLoading] = useState(false);
+  const [voiceCopied, setVoiceCopied] = useState(false);
+  const [voiceTesting, setVoiceTesting] = useState(false);
+  const [voiceTestReply, setVoiceTestReply] = useState<string | null>(null);
+
+  const authToken =
+    typeof window !== "undefined" ? localStorage.getItem("talktalk_token") || "" : "";
+
+  const shortcutVoiceUrl = useMemo(() => {
+    if (!voiceCfg?.token) return "";
+    const rel = apiUrl(`/api/shortcut/voice?key=${encodeURIComponent(voiceCfg.token)}`);
+    if (typeof window !== "undefined") {
+      try {
+        return new URL(rel, window.location.origin).toString();
+      } catch {}
+    }
+    return rel;
+  }, [voiceCfg?.token]);
+
+  useEffect(() => {
+    if (!open || section !== "voice" || !authToken) return;
+    let cancelled = false;
+    setVoiceLoading(true);
+    fetch(apiUrl("/api/shortcut/voice/config"), {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then((r) => r.json())
+      .then((j) => {
+        if (!cancelled && j?.token) {
+          setVoiceCfg({
+            token: j.token,
+            botId: j.botId || "edith",
+            bots: Array.isArray(j.bots) ? j.bots : [],
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setVoiceLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, section, authToken]);
+
+  const updateVoiceConfig = async (patch: { botId?: string; resetToken?: boolean }) => {
+    if (!authToken) return;
+    setVoiceLoading(true);
+    try {
+      const resp = await fetch(apiUrl("/api/shortcut/voice/config"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      const j = await resp.json();
+      if (!resp.ok) throw new Error(j?.error || "更新失败");
+      setVoiceCfg({
+        token: j.token,
+        botId: j.botId || "edith",
+        bots: Array.isArray(j.bots) ? j.bots : voiceCfg?.bots || [],
+      });
+      if (patch.resetToken) onToast("已重置专属语音链接，旧链接已失效", "success");
+      else onToast("默认接听助理已保存", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更新失败", "error");
+    } finally {
+      setVoiceLoading(false);
+    }
+  };
+
+  const handleTestShortcutVoice = async () => {
+    if (!shortcutVoiceUrl || voiceTesting) return;
+    setVoiceTesting(true);
+    setVoiceTestReply(null);
+    try {
+      const resp = await fetch(shortcutVoiceUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "测试一下，我现在刚按下手机操作按钮，用一句话简短回应我就行" }),
+      });
+      const txt = await resp.text();
+      setVoiceTestReply(txt || "（无返回内容）");
+    } catch (err) {
+      setVoiceTestReply(`测试失败：${err instanceof Error ? err.message : "网络异常"}`);
+    } finally {
+      setVoiceTesting(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -1992,7 +2091,141 @@ export function SettingsDialog({
                 </>
               )}
 
-              {/* 8. 已归档会话 */}
+              {/* 8. 一键语音（iPhone 操作按钮傻瓜配置） */}
+              {section === "voice" && (
+                <>
+                  <div>
+                    <h2 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+                      iPhone 操作按钮 · 一键语音
+                    </h2>
+                    <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+                      按下手机侧面操作按钮直接说话，松口即答并自动同步回聊天记录，彻底告别误触发和繁琐打开步骤。
+                    </p>
+                  </div>
+
+                  {/* Step 1 & 2: Pick Assistant + Copy Link */}
+                  <div className="divide-y divide-[var(--border-subtle)] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55">
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div>
+                        <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                          第 1 步 · 默认接听助理
+                        </div>
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          按操作按钮说话时，默认由哪位助理的当前主会话接听并同步记录。
+                        </div>
+                      </div>
+                      <SettingSelect
+                        value={voiceCfg?.botId || "edith"}
+                        options={
+                          (voiceCfg?.bots?.length ? voiceCfg.bots : [{ id: "edith", name: "伊迪丝" }]).map(
+                            (b) => ({ value: b.id, label: b.name })
+                          )
+                        }
+                        onChange={(val) => updateVoiceConfig({ botId: val })}
+                        minWidthClass="min-w-[126px]"
+                      />
+                    </div>
+
+                    <div className="space-y-2.5 px-4 py-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                            第 2 步 · 复制你的专属语音链接
+                          </div>
+                          <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                            链接已内置安全口令，无需填密码或 Token，直接粘贴到 iPhone 快捷指令即可。
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={voiceLoading}
+                          onClick={() => updateVoiceConfig({ resetToken: true })}
+                          className="shrink-0 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                        >
+                          重置链接
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={voiceLoading && !shortcutVoiceUrl ? "正在生成专属链接..." : shortcutVoiceUrl}
+                          className="h-9 min-w-0 flex-1 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-secondary)] outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!shortcutVoiceUrl}
+                          onClick={async () => {
+                            const ok = await copyTextToClipboard(shortcutVoiceUrl);
+                            if (ok) {
+                              setVoiceCopied(true);
+                              onToast("已复制专属语音链接", "success");
+                              setTimeout(() => setVoiceCopied(false), 1800);
+                            }
+                          }}
+                          className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] bg-[var(--bg-bubble-user)] px-3.5 text-[12.5px] font-medium text-[var(--text-bubble-user)] transition-opacity hover:opacity-90 disabled:opacity-45"
+                        >
+                          {voiceCopied ? <Check size={14} /> : <Copy size={14} />}
+                          <span>{voiceCopied ? "已复制" : "复制链接"}</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={!shortcutVoiceUrl || voiceTesting}
+                          onClick={handleTestShortcutVoice}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+                        >
+                          {voiceTesting ? (
+                            <Loader2 size={13} className="animate-spin text-violet-500" />
+                          ) : (
+                            <Mic size={13} className="text-violet-500" />
+                          )}
+                          <span>{voiceTesting ? "正在测试联通..." : "点此先测试通不通"}</span>
+                        </button>
+                        {voiceTestReply && (
+                          <span className="text-[12px] text-emerald-600 dark:text-emerald-400">
+                            回复：{voiceTestReply}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Step 3: Foolproof 3-block iPhone Shortcut Guide */}
+                  <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 px-4 py-3.5">
+                    <div className="mb-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
+                      第 3 步 · iPhone「快捷指令」照抄这 3 个积木（全程 1 分钟）
+                    </div>
+                    <ol className="space-y-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                      <li>
+                        <span className="font-semibold text-[var(--text-primary)]">1. 打开 iPhone 自带「快捷指令」App</span>
+                        {" "}→ 点右上角 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">+</code> 新建一个快捷指令，改名比如「问伊迪丝」。
+                      </li>
+                      <li>
+                        <span className="font-semibold text-[var(--text-primary)]">2. 添加第 1 个动作：听写文本</span>
+                        {" "}（点开小箭头「展开」→ 停止聆听选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">停顿后</code>，说完自动停）。
+                      </li>
+                      <li>
+                        <span className="font-semibold text-[var(--text-primary)]">3. 添加第 2 个动作：获取 URL 内容</span>
+                        {" "}→ 粘贴上面复制的链接 → 点开「展开」→ 方法选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">POST</code> → 请求体选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">JSON</code> → 点「添加新字段」选「文本」：键填 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">text</code>，值点一下选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">听写的文本</code>。
+                      </li>
+                      <li>
+                        <span className="font-semibold text-[var(--text-primary)]">4. 添加第 3 个动作：朗读文本</span>
+                        {" "}→ 确认它默认连接了上一步的 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">URL 的内容</code>。
+                      </li>
+                      <li>
+                        <span className="font-semibold text-[var(--text-primary)]">5. 绑定侧面按钮：</span>
+                        去 iPhone <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">设置 → 操作按钮 → 快捷指令</code>，选中「问伊迪丝」，搞定！以后熄屏长按就能直接说话。
+                      </li>
+                    </ol>
+                  </div>
+                </>
+              )}
+
+              {/* 9. 已归档会话 */}
               {section === "archived" && (
                 <>
                   <div>

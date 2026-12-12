@@ -29,6 +29,7 @@ const PROJECTS_FILE = path.join(DATA_DIR, "projects.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
 const SECRET_FILE = path.join(DATA_DIR, "session_secret");
+const SHORTCUT_VOICE_FILE = path.join(DATA_DIR, "shortcut-voice.json");
 
 const PORT = Number(process.env.TALKTALK_PORT || 3100);
 const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, "");
@@ -2434,7 +2435,93 @@ function safeSend(ws, payload) {
   }
 }
 
+const shortcutVoiceWaiters = new Map();
+
+function loadShortcutVoiceStore() {
+  try {
+    if (fs.existsSync(SHORTCUT_VOICE_FILE)) {
+      const obj = JSON.parse(fs.readFileSync(SHORTCUT_VOICE_FILE, "utf8"));
+      if (obj && typeof obj === "object") return obj;
+    }
+  } catch {}
+  return {};
+}
+
+function saveShortcutVoiceStore(store) {
+  try {
+    fs.writeFileSync(SHORTCUT_VOICE_FILE, JSON.stringify(store, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.warn("[relay] failed to save shortcut voice config:", err.message);
+  }
+}
+
+function getOrCreateShortcutVoiceConfig(userId) {
+  const store = loadShortcutVoiceStore();
+  let cfg = store[userId];
+  if (!cfg || !cfg.token) {
+    cfg = {
+      token: `sv_${crypto.randomBytes(16).toString("hex")}`,
+      botId: cfg?.botId || "edith",
+      updatedAt: Date.now(),
+    };
+    store[userId] = cfg;
+    saveShortcutVoiceStore(store);
+  }
+  return cfg;
+}
+
+function findUserByShortcutVoiceToken(token) {
+  const clean = String(token || "").trim();
+  if (!clean) return null;
+  const store = loadShortcutVoiceStore();
+  for (const [userId, cfg] of Object.entries(store)) {
+    if (cfg && cfg.token === clean) {
+      const user = users.find((u) => u.id === userId) || null;
+      if (user) return { user, cfg };
+    }
+  }
+  return null;
+}
+
+function formatReplyForSpeech(raw) {
+  let s = String(raw || "").trim();
+  s = s.replace(/```[\s\S]*?```/g, "（代码片段略）");
+  s = s.replace(/`([^`]+)`/g, "$1");
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  s = s.replace(/^#{1,6}\s+/gm, "");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+  s = s.replace(/\*([^*]+)\*/g, "$1");
+  s = s.replace(/^\s*[-*+]\s+/gm, "");
+  s = s.replace(/\n{3,}/g, "\n\n").trim();
+  return s;
+}
+
+function readRawBody(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
 function broadcastClients(payload) {
+  if (payload && payload.type === "message_done" && payload.taskId && shortcutVoiceWaiters.has(payload.taskId)) {
+    const waiter = shortcutVoiceWaiters.get(payload.taskId);
+    shortcutVoiceWaiters.delete(payload.taskId);
+    try {
+      waiter({ ok: !payload.error, text: payload.text || "" });
+    } catch {}
+  }
   const data = JSON.stringify(payload);
   for (const ws of clients) {
     if (ws.__isSocketIO) {
@@ -5162,6 +5249,213 @@ const server = http.createServer(async (req, res) => {
       }
     } catch (err) {
       sendJson(res, 500, { error: err.message || "语音转文字失败" });
+    }
+    return;
+  }
+
+  // ---- iPhone Action Button / Shortcut Voice APIs ----
+  if (relPath === "/api/shortcut/voice/config" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    const cfg = getOrCreateShortcutVoiceConfig(user.id);
+    sendJson(res, 200, {
+      token: cfg.token,
+      botId: cfg.botId || "edith",
+      bots: BOTS.map((b) => ({ id: b.id, name: b.name, role: b.role })),
+    });
+    return;
+  }
+
+  if (relPath === "/api/shortcut/voice/config" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const store = loadShortcutVoiceStore();
+      const cur = getOrCreateShortcutVoiceConfig(user.id);
+      const nextBotId =
+        typeof body.botId === "string" && BOTS.some((b) => b.id === body.botId)
+          ? body.botId
+          : cur.botId || "edith";
+      const nextToken = body.resetToken
+        ? `sv_${crypto.randomBytes(16).toString("hex")}`
+        : cur.token;
+      store[user.id] = {
+        token: nextToken,
+        botId: nextBotId,
+        updatedAt: Date.now(),
+      };
+      saveShortcutVoiceStore(store);
+      sendJson(res, 200, {
+        token: nextToken,
+        botId: nextBotId,
+        bots: BOTS.map((b) => ({ id: b.id, name: b.name, role: b.role })),
+      });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message || "配置更新失败" });
+    }
+    return;
+  }
+
+  if (relPath === "/api/shortcut/voice" && (req.method === "POST" || req.method === "GET")) {
+    const key = parsed.searchParams.get("key") || "";
+    const wantJson = parsed.searchParams.get("format") === "json";
+    let authUser = null;
+    let voiceCfg = null;
+    if (key) {
+      const matched = findUserByShortcutVoiceToken(key);
+      if (matched) {
+        authUser = matched.user;
+        voiceCfg = matched.cfg;
+      }
+    }
+    if (!authUser) {
+      const bearerUser = getBearerUser(req);
+      if (bearerUser) {
+        authUser = bearerUser;
+        voiceCfg = getOrCreateShortcutVoiceConfig(bearerUser.id);
+      }
+    }
+    if (!authUser) {
+      if (wantJson) sendJson(res, 401, { ok: false, error: "专属语音口令无效或已重置，请在 TalkTalk 设置里重新复制" });
+      else {
+        res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("专属语音口令无效或已重置，请在 TalkTalk 设置里重新复制链接。");
+      }
+      return;
+    }
+
+    try {
+      let inputText = String(parsed.searchParams.get("text") || "").trim();
+      if (!inputText && req.method === "POST") {
+        const raw = await readRawBody(req, 128 * 1024);
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (ct.includes("application/json")) {
+          const j = JSON.parse(raw || "{}");
+          inputText = String(j.text || j.prompt || j.message || "").trim();
+        } else if (ct.includes("application/x-www-form-urlencoded")) {
+          const sp = new URLSearchParams(raw);
+          inputText = String(sp.get("text") || sp.get("prompt") || "").trim();
+        } else {
+          try {
+            const j = JSON.parse(raw);
+            inputText = String(j.text || j.prompt || raw || "").trim();
+          } catch {
+            inputText = String(raw || "").trim();
+          }
+        }
+      }
+
+      if (!inputText) {
+        const msg = "没有听清内容，请再说一次。";
+        if (wantJson) sendJson(res, 400, { ok: false, error: msg });
+        else {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(msg);
+        }
+        return;
+      }
+
+      const targetBotId =
+        parsed.searchParams.get("botId") ||
+        voiceCfg?.botId ||
+        "edith";
+      const targetBot = BOTS.find((b) => b.id === targetBotId) || BOTS[0];
+      const onlineRunner = pickRunner(null);
+
+      // Pick the most recent active assistant session for this bot (preferring online node if available)
+      const candidates = sessionsList
+        .filter((s) => s.kind === "assistant" && s.botId === targetBot.id && !s.archived)
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      let sess =
+        (onlineRunner
+          ? candidates.find((s) => !s.nodeId || s.nodeId === onlineRunner.nodeId)
+          : null) ||
+        candidates[0] ||
+        null;
+
+      if (!sess) {
+        sess = createSessionObj({
+          kind: "assistant",
+          botId: targetBot.id,
+          nodeId: onlineRunner?.nodeId || null,
+          title: "主会话",
+        });
+        sessionsList.push(sess);
+        scheduleSaveSessions();
+        broadcastSessions();
+      }
+
+      const userMsg = appendMessage(sess.id, {
+        id: crypto.randomUUID(),
+        sessionId: sess.id,
+        roomId: sess.id,
+        role: "user",
+        text: inputText,
+        createdAt: Date.now(),
+      });
+      broadcastClients({ type: "message_new", message: userMsg });
+
+      const dispatchRes = await dispatchTurn({
+        session: sess,
+        nodeId: sess.nodeId || onlineRunner?.nodeId || null,
+        model: parsed.searchParams.get("model") || targetBot.defaultModel || "gemini-4-neon-medium",
+        userText: inputText,
+        userSeq: userMsg.seq,
+        senderLabel: "老板",
+        interrupt: true,
+      });
+
+      if (!dispatchRes?.taskId) {
+        const fallbackMsg = "当前没有在线的电脑节点，请先打开电脑上的 TalkTalk 桌面端再试。";
+        if (wantJson) sendJson(res, 503, { ok: false, error: fallbackMsg, sessionId: sess.id });
+        else {
+          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(fallbackMsg);
+        }
+        return;
+      }
+
+      const result = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          shortcutVoiceWaiters.delete(dispatchRes.taskId);
+          resolve({
+            ok: false,
+            text: "思考超时了，我会在聊天窗口继续处理，你稍后打开 TalkTalk 看结果就行。",
+          });
+        }, 90000);
+        shortcutVoiceWaiters.set(dispatchRes.taskId, (resObj) => {
+          clearTimeout(timer);
+          resolve(resObj);
+        });
+      });
+
+      const speechText = formatReplyForSpeech(result.text) || "处理完成了。";
+      if (wantJson) {
+        sendJson(res, 200, {
+          ok: Boolean(result.ok),
+          reply: speechText,
+          rawReply: result.text,
+          sessionId: sess.id,
+          botName: targetBot.name,
+        });
+      } else {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(speechText);
+      }
+    } catch (err) {
+      const errMsg = `语音请求出错：${err.message || "未知错误"}`;
+      if (wantJson) sendJson(res, 500, { ok: false, error: errMsg });
+      else {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(errMsg);
+      }
     }
     return;
   }
