@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Forward, MessageSquare, MessageSquarePlus, Sparkles } from "lucide-react";
+import { Check, Forward, Laptop, MessageSquare, MessageSquarePlus, Sparkles } from "lucide-react";
 import { AvatarOrb } from "@/components/AvatarOrb";
 import { Dialog } from "@/components/ui/Dialog";
-import { cn, formatShortDate } from "@/lib/utils";
-import type { BotInfo, SessionInfo } from "@/types";
+import { cleanNodeName, cn, formatShortDate } from "@/lib/utils";
+import type { BotInfo, DeviceInfo, RunnerNode, SessionInfo } from "@/types";
 
 interface HandoffDialogProps {
   open: boolean;
@@ -12,10 +12,13 @@ interface HandoffDialogProps {
   sourceMessageCount: number;
   bots: BotInfo[];
   sessions: SessionInfo[];
+  nodes?: RunnerNode[];
+  devices?: DeviceInfo[];
   currentNodeId?: string | null;
   onConfirm: (payload: {
     sourceSessionId: string;
     targetBotId: string;
+    targetNodeId?: string | null;
     targetSessionMode: "existing" | "new";
     targetSessionId?: string | null;
     note: string;
@@ -32,17 +35,50 @@ export function HandoffDialog({
   sourceMessageCount,
   bots,
   sessions,
+  nodes = [],
+  devices = [],
   currentNodeId = null,
   onConfirm,
 }: HandoffDialogProps) {
   const [selectedBotId, setSelectedBotId] = useState<string>("");
+  const [selectedTargetNodeId, setSelectedTargetNodeId] = useState<string>("");
   const [mode, setMode] = useState<"existing" | "new">("existing");
   const [selectedTargetSessionId, setSelectedTargetSessionId] = useState<string | null>(null);
   const [note, setNote] = useState("");
 
+  const availableTargets = useMemo(() => {
+    const map = new Map<string, { nodeId: string; name: string; online: boolean }>();
+    for (const d of devices) {
+      if (!d.nodeId) continue;
+      map.set(d.nodeId, {
+        nodeId: d.nodeId,
+        name: cleanNodeName(d.nodeName || d.nodeId),
+        online: Boolean(d.online),
+      });
+    }
+    for (const n of nodes) {
+      if (!n.nodeId) continue;
+      const existing = map.get(n.nodeId);
+      map.set(n.nodeId, {
+        nodeId: n.nodeId,
+        name: cleanNodeName(n.nodeName || existing?.name || n.nodeId),
+        online: true,
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.nodeId === currentNodeId) return -1;
+      if (b.nodeId === currentNodeId) return 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [devices, nodes, currentNodeId]);
+
   useEffect(() => {
     if (!open) return;
     setNote("");
+    const initialNode =
+      currentNodeId || sourceSession?.nodeId || availableTargets[0]?.nodeId || "";
+    setSelectedTargetNodeId(initialNode);
     if (bots.length > 0) {
       const preferred =
         (sourceSession?.invokeBotId && bots.find((b) => b.id === sourceSession.invokeBotId)?.id) ||
@@ -50,16 +86,21 @@ export function HandoffDialog({
         bots[0].id;
       setSelectedBotId(preferred);
     }
-  }, [open, bots, sourceSession?.id, sourceSession?.invokeBotId, sourceSession?.botId]);
+  }, [open, bots, sourceSession?.id, sourceSession?.invokeBotId, sourceSession?.botId, sourceSession?.nodeId, currentNodeId, availableTargets]);
 
   const selectedBot = useMemo(
     () => bots.find((b) => b.id === selectedBotId) || null,
     [bots, selectedBotId]
   );
 
+  const selectedNodeInfo = useMemo(
+    () => availableTargets.find((t) => t.nodeId === selectedTargetNodeId) || null,
+    [availableTargets, selectedTargetNodeId]
+  );
+
   const activeTargetSessions = useMemo(() => {
     if (!selectedBotId) return [];
-    const targetNodeId = currentNodeId || sourceSession?.nodeId || null;
+    const targetNodeId = selectedTargetNodeId || currentNodeId || sourceSession?.nodeId || null;
     return sessions
       .filter((s) => {
         if (s.kind !== "assistant" || s.botId !== selectedBotId || s.archived) return false;
@@ -73,7 +114,7 @@ export function HandoffDialog({
         if (aMain !== bMain) return bMain - aMain;
         return (b.updatedAt || 0) - (a.updatedAt || 0);
       });
-  }, [sessions, selectedBotId, currentNodeId, sourceSession?.id, sourceSession?.nodeId]);
+  }, [sessions, selectedBotId, selectedTargetNodeId, currentNodeId, sourceSession?.id, sourceSession?.nodeId]);
 
   useEffect(() => {
     if (!open) return;
@@ -88,7 +129,7 @@ export function HandoffDialog({
       setMode("new");
       setSelectedTargetSessionId(null);
     }
-  }, [open, selectedBotId, activeTargetSessions]);
+  }, [open, selectedBotId, selectedTargetNodeId, activeTargetSessions]);
 
   const handleSubmit = () => {
     if (!sourceSession || !selectedBotId) return;
@@ -99,6 +140,7 @@ export function HandoffDialog({
     onConfirm({
       sourceSessionId: sourceSession.id,
       targetBotId: selectedBotId,
+      targetNodeId: selectedTargetNodeId || null,
       targetSessionMode: chosenId ? "existing" : "new",
       targetSessionId: chosenId,
       note: note.trim(),
@@ -119,6 +161,46 @@ export function HandoffDialog({
       maxWidthClass="max-w-lg"
     >
       <div className="space-y-4">
+        {/* Target Device Picker */}
+        {availableTargets.length > 0 && (
+          <div>
+            <label className="mb-2 block text-[12.5px] font-medium text-[var(--text-secondary)]">
+              选择目标设备
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {availableTargets.map((dev) => {
+                const active = dev.nodeId === selectedTargetNodeId;
+                return (
+                  <button
+                    key={dev.nodeId}
+                    type="button"
+                    onClick={() => setSelectedTargetNodeId(dev.nodeId)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12.5px] transition-all",
+                      active
+                        ? "border-[var(--border-strong)] bg-[var(--bg-surface-soft)] font-medium text-[var(--text-primary)] shadow-xs"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
+                    )}
+                  >
+                    <Laptop size={13} strokeWidth={1.85} className="shrink-0 opacity-80" />
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        dev.online ? "bg-emerald-500" : "bg-stone-400"
+                      )}
+                    />
+                    <span className="max-w-[140px] truncate">{dev.name}</span>
+                    {!dev.online && (
+                      <span className="text-[10.5px] text-[var(--text-muted)]">离线</span>
+                    )}
+                    {active && <Check size={12.5} strokeWidth={2.2} className="text-emerald-500" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Target Assistant Picker */}
         <div>
           <label className="mb-2 block text-[12.5px] font-medium text-[var(--text-secondary)]">
@@ -164,6 +246,11 @@ export function HandoffDialog({
           <div className="mb-2 flex items-center justify-between">
             <label className="text-[12.5px] font-medium text-[var(--text-secondary)]">
               投递到哪个会话
+              {selectedNodeInfo ? (
+                <span className="ml-1.5 text-[11px] font-normal text-[var(--text-muted)]">
+                  · {selectedNodeInfo.name}
+                </span>
+              ) : null}
             </label>
             {activeTargetSessions.length > 0 && (
               <span className="text-[11px] text-[var(--text-muted)]">

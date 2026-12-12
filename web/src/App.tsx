@@ -3175,7 +3175,9 @@ export default function App() {
         }
         bots={bots}
         sessions={sessions}
-        currentNodeId={selectedNodeId}
+        nodes={nodes}
+        devices={devices}
+        currentNodeId={effectiveDeviceId || selectedNodeId}
         onConfirm={(payload) => {
           if (!connected) {
             pushToast("当前未连接到中继服务，请稍后重试", "error");
@@ -3192,7 +3194,7 @@ export default function App() {
                 ? handoffTargetMessageIds
                 : undefined,
             note: payload.note,
-            nodeId: selectedNodeId || undefined,
+            nodeId: payload.targetNodeId || effectiveDeviceId || selectedNodeId || undefined,
             model: selectedModel || undefined,
           });
           setHandoffTargetMessageIds(null);
