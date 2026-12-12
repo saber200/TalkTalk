@@ -2410,60 +2410,6 @@ function scanIdeActiveConversations() {
   return out.slice(0, 30);
 }
 
-let reconnectTimer = null;
-
-function scheduleReconnect(delayMs) {
-  if (reconnectTimer) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connectRelay();
-  }, delayMs);
-}
-
-async function connectRelay() {
-  if (!activeToken) {
-    await waitForCloudApproval();
-  }
-
-  if (ws) {
-    try { ws.removeAllListeners(); ws.disconnect(); } catch {}
-    ws = null;
-  }
-
-  const httpBase = new URL(RELAY_HTTP_BASE);
-  const ioPath = `${httpBase.pathname.replace(/\/+$/, "")}/socket.io`;
-  const origin = httpBase.origin;
-
-  console.log(`[runner] connecting [socket.io] to ${origin}${ioPath} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
-  let authRejected = false;
-  let lastHeardAt = Date.now();
-  let watchdogTimer = null;
-
-  const currentWs = socketIO(origin, {
-    path: ioPath,
-    transports: ["websocket", "polling"],
-    auth: {
-      role: "runner",
-      token: activeToken,
-      nodeId: NODE_ID,
-      nodeName: NODE_NAME,
-      platform: `${os.platform()}/${os.arch()}`,
-    },
-    reconnection: true,
-    reconnectionAttempts: Infinity,
-    reconnectionDelay: 1500,
-    reconnectionDelayMax: 10000,
-    timeout: 20000,
-  });
-  ws = currentWs;
-
-  const clearTimers = () => {
-    if (watchdogTimer) {
-      clearInterval(watchdogTimer);
-      watchdogTimer = null;
-    }
-  };
-
 const agyAdapter = {
   id: "antigravity",
   name: "Antigravity (agy)",
@@ -2599,6 +2545,60 @@ function runSilentCliEngineUpdate(engineId = "antigravity") {
     },
   });
 }
+
+let reconnectTimer = null;
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectRelay();
+  }, delayMs);
+}
+
+async function connectRelay() {
+  if (!activeToken) {
+    await waitForCloudApproval();
+  }
+
+  if (ws) {
+    try { ws.removeAllListeners(); ws.disconnect(); } catch {}
+    ws = null;
+  }
+
+  const httpBase = new URL(RELAY_HTTP_BASE);
+  const ioPath = `${httpBase.pathname.replace(/\/+$/, "")}/socket.io`;
+  const origin = httpBase.origin;
+
+  console.log(`[runner] connecting [socket.io] to ${origin}${ioPath} as ${NODE_NAME} (${NODE_ID})${EPHEMERAL_MODE ? " [ephemeral]" : ""}...`);
+  let authRejected = false;
+  let lastHeardAt = Date.now();
+  let watchdogTimer = null;
+
+  const currentWs = socketIO(origin, {
+    path: ioPath,
+    transports: ["websocket", "polling"],
+    auth: {
+      role: "runner",
+      token: activeToken,
+      nodeId: NODE_ID,
+      nodeName: NODE_NAME,
+      platform: `${os.platform()}/${os.arch()}`,
+    },
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 1500,
+    reconnectionDelayMax: 10000,
+    timeout: 20000,
+  });
+  ws = currentWs;
+
+  const clearTimers = () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
 
   currentWs.on("connect", () => {
     reconnectDelay = 1500;

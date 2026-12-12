@@ -1320,8 +1320,8 @@ export function SettingsDialog({
                         options={models.map((m) => ({ value: m.id, label: m.label }))}
                       />
                     </div>
-                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)]/70 pt-3.5">
-                      <div>
+                    <div className="mt-3.5 flex items-center justify-between gap-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
+                      <div className="min-w-0 flex-1">
                         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                           上下文自动压缩上限
                         </div>
@@ -1329,24 +1329,26 @@ export function SettingsDialog({
                           按所选模型官方窗口计算（Gemini 1M / Claude 200k / DeepSeek & GLM 128k），到达阈值后自动生成结构化交接单并轻装重置。
                         </div>
                       </div>
-                      <SettingSelect<string>
-                        value={String(prefs.autoCompactThreshold ?? 85)}
-                        minWidthClass="min-w-[190px]"
-                        onChange={(val) => onUpdatePrefs({ autoCompactThreshold: Number(val) })}
-                        options={[
-                          { value: "85", label: "85%（推荐，对齐官方）" },
-                          { value: "75", label: "75%（均衡）" },
-                          { value: "60", label: "60%（省额度快响应）" },
-                          { value: "0", label: "关闭自动压缩" },
-                        ]}
-                      />
+                      <div className="shrink-0">
+                        <SettingSelect<string>
+                          value={String(prefs.autoCompactThreshold ?? 85)}
+                          minWidthClass="min-w-[190px]"
+                          onChange={(val) => onUpdatePrefs({ autoCompactThreshold: Number(val) })}
+                          options={[
+                            { value: "85", label: "85%（推荐，对齐官方）" },
+                            { value: "75", label: "75%（均衡）" },
+                            { value: "60", label: "60%（省额度快响应）" },
+                            { value: "0", label: "关闭自动压缩" },
+                          ]}
+                        />
+                      </div>
                     </div>
                   </div>
 
                   {/* 1. Gemini Official Antigravity (Compliant CLI) */}
                   <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] font-semibold text-[var(--text-primary)]">
                             {antigravityProvider?.name || "Gemini 官方 Antigravity"}
@@ -1459,8 +1461,8 @@ export function SettingsDialog({
                         key={prov.id}
                         className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="space-y-1">
+                        <div className="flex items-start justify-between gap-4">
+                          <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[14px] font-semibold text-[var(--text-primary)]">
                                 {prov.name}
@@ -1594,8 +1596,8 @@ export function SettingsDialog({
 
                   {/* 4. Pluggable Optional CLI Engines (OpenCode / Claude Code / Codex) */}
                   <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] font-semibold text-[var(--text-primary)]">
                             可选本机 CLI 引擎插槽（解耦 · 非必装）
@@ -1604,14 +1606,14 @@ export function SettingsDialog({
                             按需安装
                           </span>
                         </div>
-                        <p className="text-[12px] text-[var(--text-muted)]">
+                        <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
                           TalkTalk 仅作为统一外壳，不强制绑定任何 CLI。安装 <strong>OpenCode CLI</strong> 后，DeepSeek / 智谱 GLM 将自动隐性托管到本机执行（完整文件/终端/部署能力）；未安装或设备离线时自动无感降级为云端纯聊。
                         </p>
                       </div>
                       <button
                         type="button"
                         onClick={() => onCheckCliEngine(undefined, "all")}
-                        className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                       >
                         <RefreshCw size={11.5} />
                         <span>重新探测</span>
@@ -1675,27 +1677,28 @@ export function SettingsDialog({
                                           {st?.installed ? st.lastOutput || st.binPath : `可选安装：${cmd}`}
                                         </div>
                                       </div>
-                                      {eid === "opencode" && (
-                                        <button
-                                          type="button"
-                                          disabled={Boolean(st?.updating)}
-                                          onClick={() => onUpdateCliEngine(node.nodeId, "opencode")}
-                                          className="inline-flex h-7 items-center gap-1 rounded-full bg-violet-600 px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                                        >
-                                          {st?.updating ? (
-                                            <Loader2 size={11.5} className="animate-spin" />
-                                          ) : (
-                                            <Download size={11.5} />
-                                          )}
-                                          <span>
-                                            {st?.updating
-                                              ? "后台安装中..."
-                                              : st?.installed
-                                                ? "静默更新"
-                                                : "一键可选安装"}
-                                          </span>
-                                        </button>
-                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(st?.updating)}
+                                        onClick={() => onUpdateCliEngine(node.nodeId, eid)}
+                                        className={cn(
+                                          "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50",
+                                          st?.installed ? "bg-[#5E92F3]" : "bg-violet-600"
+                                        )}
+                                      >
+                                        {st?.updating ? (
+                                          <Loader2 size={11.5} className="animate-spin" />
+                                        ) : (
+                                          <Download size={11.5} />
+                                        )}
+                                        <span>
+                                          {st?.updating
+                                            ? "后台安装中..."
+                                            : st?.installed
+                                              ? "静默更新"
+                                              : "下载安装"}
+                                        </span>
+                                      </button>
                                     </div>
                                   );
                                 })}

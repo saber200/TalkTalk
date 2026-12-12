@@ -16,7 +16,7 @@ function probeBinary(binName) {
   return "";
 }
 
-function createOptionalProbeEngine({ id, name, binName, installCmd, description }) {
+function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, description }) {
   async function detect() {
     const binPath = probeBinary(binName);
     if (!binPath) {
@@ -92,8 +92,36 @@ function createOptionalProbeEngine({ id, name, binName, installCmd, description 
     },
     cancel: () => {},
     summarize: async () => ({ supported: false }),
-    update: ({ onDone }) => {
-      onDone?.({ ok: false, summary: `请手动运行可选安装命令：${installCmd}` });
+    update: ({ onProgress, onDone }) => {
+      if (!npmPkg) {
+        onDone?.({ ok: false, summary: `请手动运行可选安装命令：${installCmd}` });
+        return;
+      }
+      const npmBin = IS_WIN ? "npm.cmd" : "npm";
+      onProgress?.(`正在后台静默安装/更新可选引擎 ${name} (${npmPkg})...`);
+      const child = spawn(
+        npmBin,
+        ["install", "-g", `${npmPkg}@latest`, "--registry=https://registry.npmmirror.com"],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          shell: IS_WIN,
+        }
+      );
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", (e) => {
+        onDone?.({ ok: false, summary: `安装/更新失败：${e.message}` });
+      });
+      child.on("close", (code) => {
+        const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+        onDone?.({
+          ok: code === 0,
+          summary: summary || (code === 0 ? `${name} 安装/更新完成` : `退出码 ${code}`),
+        });
+      });
     },
   };
 }
@@ -104,6 +132,7 @@ export function createOptionalCliProbes() {
       id: "claude",
       name: "Claude Code CLI",
       binName: "claude",
+      npmPkg: "@anthropic-ai/claude-code",
       installCmd: "npm install -g @anthropic-ai/claude-code",
       description: "可选 CLI 引擎插槽（探测本机是否已装 Anthropic Claude Code，非必装）。",
     }),
@@ -111,6 +140,7 @@ export function createOptionalCliProbes() {
       id: "codex",
       name: "OpenAI Codex CLI",
       binName: "codex",
+      npmPkg: "@openai/codex",
       installCmd: "npm install -g @openai/codex",
       description: "可选 CLI 引擎插槽（探测本机是否已装 OpenAI Codex CLI，非必装）。",
     }),
