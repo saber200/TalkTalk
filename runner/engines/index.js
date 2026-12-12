@@ -1,0 +1,65 @@
+import { createOpenCodeEngine } from "./opencode.js";
+import { createOptionalCliProbes } from "./optional-probes.js";
+
+/**
+ * Pluggable CLI Engine Registry (zero hard-coupling to any single CLI).
+ * Each adapter implements the 6-method EngineAdapter contract:
+ *   detect(), listModels(), runTurn(), cancel(), summarize(), update()
+ */
+export function createEngineRegistry({ agyAdapter }) {
+  const engines = new Map();
+  if (agyAdapter) {
+    engines.set(agyAdapter.id, agyAdapter);
+  }
+  const openCode = createOpenCodeEngine();
+  engines.set(openCode.id, openCode);
+
+  for (const probe of createOptionalCliProbes()) {
+    engines.set(probe.id, probe);
+  }
+
+  function listEngines() {
+    return Array.from(engines.values());
+  }
+
+  function getEngine(engineId) {
+    return engines.get(String(engineId || "").trim()) || null;
+  }
+
+  async function detectAll() {
+    const all = listEngines();
+    return await Promise.all(
+      all.map(async (eng) => {
+        try {
+          return await eng.detect();
+        } catch (err) {
+          return {
+            engineId: eng.id,
+            name: eng.name,
+            optional: eng.optional !== false,
+            installCmd: eng.installCmd || "",
+            description: eng.description || "",
+            installed: false,
+            version: "",
+            binPath: "",
+            lastOutput: err?.message || "探测失败",
+          };
+        }
+      })
+    );
+  }
+
+  function resolveEngineForTask(msg) {
+    const explicit = String(msg?.engineId || "").trim();
+    if (explicit && engines.has(explicit)) return engines.get(explicit);
+    if (msg?.apiProviderConfig?.apiKey) return engines.get("opencode");
+    return engines.get("antigravity") || listEngines()[0] || null;
+  }
+
+  return {
+    listEngines,
+    getEngine,
+    detectAll,
+    resolveEngineForTask,
+  };
+}

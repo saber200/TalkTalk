@@ -78,8 +78,8 @@ interface SettingsDialogProps {
     baseUrl?: string;
   }) => void;
   onTestProvider: (providerId: string) => void;
-  onCheckCliEngine: (nodeId?: string) => void;
-  onUpdateCliEngine: (nodeId?: string) => void;
+  onCheckCliEngine: (nodeId?: string, engineId?: string) => void;
+  onUpdateCliEngine: (nodeId?: string, engineId?: string) => void;
   onOpenDevices: () => void;
   onTestNotification: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
@@ -1433,7 +1433,7 @@ export function SettingsDialog({
                               <button
                                 type="button"
                                 disabled={Boolean(status?.updating)}
-                                onClick={() => onUpdateCliEngine(node.nodeId)}
+                                onClick={() => onUpdateCliEngine(node.nodeId, "antigravity")}
                                 className="inline-flex h-7 items-center gap-1 rounded-full bg-[#5E92F3] px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                               >
                                 {status?.updating ? (
@@ -1591,6 +1591,121 @@ export function SettingsDialog({
                       </div>
                     );
                   })}
+
+                  {/* 4. Pluggable Optional CLI Engines (OpenCode / Claude Code / Codex) */}
+                  <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+                            可选本机 CLI 引擎插槽（解耦 · 非必装）
+                          </span>
+                          <span className="rounded-full bg-violet-500/12 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+                            按需安装
+                          </span>
+                        </div>
+                        <p className="text-[12px] text-[var(--text-muted)]">
+                          TalkTalk 仅作为统一外壳，不强制绑定任何 CLI。安装 <strong>OpenCode CLI</strong> 后，DeepSeek / 智谱 GLM 将自动隐性托管到本机执行（完整文件/终端/部署能力）；未安装或设备离线时自动无感降级为云端纯聊。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onCheckCliEngine(undefined, "all")}
+                        className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                      >
+                        <RefreshCw size={11.5} />
+                        <span>重新探测</span>
+                      </button>
+                    </div>
+
+                    {nodes.length === 0 ? (
+                      <div className="mt-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
+                        当前无在线设备；设备上线后会自动探测本机可选 CLI 引擎（OpenCode / Claude Code / Codex）。
+                      </div>
+                    ) : (
+                      <div className="mt-3 space-y-2.5">
+                        {nodes.map((node) => {
+                          const nodeMap = engineStatusByNode[node.nodeId] || {};
+                          const optionalIds = ["opencode", "claude", "codex"];
+                          return (
+                            <div
+                              key={node.nodeId}
+                              className="space-y-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3"
+                            >
+                              <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                                <span>{cleanNodeName(node.nodeName)}</span>
+                              </div>
+                              <div className="space-y-1.5">
+                                {optionalIds.map((eid) => {
+                                  const st = nodeMap[eid];
+                                  const label =
+                                    st?.name ||
+                                    (eid === "opencode"
+                                      ? "OpenCode CLI"
+                                      : eid === "claude"
+                                        ? "Claude Code CLI"
+                                        : "OpenAI Codex CLI");
+                                  const cmd =
+                                    st?.installCmd ||
+                                    (eid === "opencode"
+                                      ? "npm install -g @opencode/cli"
+                                      : eid === "claude"
+                                        ? "npm install -g @anthropic-ai/claude-code"
+                                        : "npm install -g @openai/codex");
+                                  return (
+                                    <div
+                                      key={eid}
+                                      className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px]"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                                          <span>{label}</span>
+                                          {st?.installed ? (
+                                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                                              已就绪 {st.version ? `· ${st.version}` : ""}
+                                            </span>
+                                          ) : (
+                                            <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                              未安装（可选）
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                          {st?.installed ? st.lastOutput || st.binPath : `可选安装：${cmd}`}
+                                        </div>
+                                      </div>
+                                      {eid === "opencode" && (
+                                        <button
+                                          type="button"
+                                          disabled={Boolean(st?.updating)}
+                                          onClick={() => onUpdateCliEngine(node.nodeId, "opencode")}
+                                          className="inline-flex h-7 items-center gap-1 rounded-full bg-violet-600 px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                                        >
+                                          {st?.updating ? (
+                                            <Loader2 size={11.5} className="animate-spin" />
+                                          ) : (
+                                            <Download size={11.5} />
+                                          )}
+                                          <span>
+                                            {st?.updating
+                                              ? "后台安装中..."
+                                              : st?.installed
+                                                ? "静默更新"
+                                                : "一键可选安装"}
+                                          </span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
 

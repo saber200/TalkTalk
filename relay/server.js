@@ -2287,9 +2287,15 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
   const invokedAssistant = session.kind === "workspace" && Boolean(bot);
   const effectiveModelId = model || bot?.defaultModel || "gemini-4-neon-medium";
   const resolvedApi = providersMgr.resolveApiModel(effectiveModelId);
+  const runnerHasOpenCode = Boolean(runner && engineStatusByNode[runner.nodeId]?.opencode?.installed);
+  const routeApiViaOpenCode = Boolean(
+    resolvedApi && resolvedApi.enabled && resolvedApi.apiKey && runnerHasOpenCode
+  );
 
-  // Cloud Official API path (DeepSeek / GLM): runs directly from cloud relay, works even when all local devices are offline!
-  if (resolvedApi) {
+  // Cloud Official API path (DeepSeek / GLM):
+  // - If online runner has optional OpenCode CLI installed, route to local Runner via OpenCode for full agent tools!
+  // - Otherwise gracefully degrade to direct cloud API chat (works even when all local devices are offline).
+  if (resolvedApi && !routeApiViaOpenCode) {
     if (!resolvedApi.enabled || !resolvedApi.apiKey) {
       const errMsg = appendMessage(sessionId, {
         id: crypto.randomUUID(),
@@ -2667,7 +2673,7 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     botAvatar: bot ? bot.avatar : "💻",
     invokedAssistant,
     nodeId: runner.nodeId,
-    nodeName: runner.nodeName,
+    nodeName: routeApiViaOpenCode ? `${runner.nodeName} · OpenCode` : runner.nodeName,
     model: model || bot?.defaultModel || "gemini-4-neon-medium",
     syncedCount: missedMessages.length,
     recalledCount: recalledCount > 0 ? recalledCount : undefined,
@@ -2778,6 +2784,17 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     sessionKey,
     botId: bot ? bot.id : null,
     model: botMsg.model,
+    engineId: routeApiViaOpenCode ? "opencode" : "antigravity",
+    apiProviderConfig: routeApiViaOpenCode
+      ? {
+          providerId: resolvedApi.providerId,
+          providerName: resolvedApi.providerName,
+          baseUrl: resolvedApi.baseUrl,
+          apiKey: resolvedApi.apiKey,
+          rawModel: resolvedApi.rawModel,
+          label: resolvedApi.label,
+        }
+      : undefined,
     project: session.project || null,
     projectPath: session.projectPath || null,
     userText,
@@ -2819,6 +2836,10 @@ function handleRunnerEvent(runner, msg) {
     if (!engineStatusByNode[runner.nodeId]) engineStatusByNode[runner.nodeId] = {};
     engineStatusByNode[runner.nodeId][msg.engineId] = {
       engineId: msg.engineId,
+      name: String(msg.name || msg.engineId),
+      optional: msg.optional !== false,
+      installCmd: String(msg.installCmd || ""),
+      description: String(msg.description || ""),
       installed: Boolean(msg.installed),
       version: String(msg.version || ""),
       binPath: String(msg.binPath || ""),

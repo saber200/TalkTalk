@@ -2302,7 +2302,7 @@ export default function App() {
         onOpenSettings={() => {
           setSettingsOpen(true);
           setSidebarOpen(false);
-          if (connected) sendWs({ type: "check_cli_engine", engineId: "antigravity" });
+          if (connected) sendWs({ type: "check_cli_engine", engineId: "all" });
         }}
         onLogout={handleLogout}
       />
@@ -2877,7 +2877,7 @@ export default function App() {
               onOpenPlugins={() => setPluginsOpen(true)}
               onOpenSettings={() => {
                 setSettingsOpen(true);
-                if (connected) sendWs({ type: "check_cli_engine", engineId: "antigravity" });
+                if (connected) sendWs({ type: "check_cli_engine", engineId: "all" });
               }}
               onToggleTheme={() =>
                 updatePrefs({ themePreference: theme === "light" ? "dark" : "light" })
@@ -3108,11 +3108,11 @@ export default function App() {
           }));
           sendWs({ type: "test_model_provider", providerId });
         }}
-        onCheckCliEngine={(nodeId) =>
-          sendWs({ type: "check_cli_engine", nodeId, engineId: "antigravity" })
+        onCheckCliEngine={(nodeId, engineId) =>
+          sendWs({ type: "check_cli_engine", nodeId, engineId: engineId || "all" })
         }
-        onUpdateCliEngine={(nodeId) =>
-          sendWs({ type: "update_cli_engine", nodeId, engineId: "antigravity" })
+        onUpdateCliEngine={(nodeId, engineId) =>
+          sendWs({ type: "update_cli_engine", nodeId, engineId: engineId || "antigravity" })
         }
         onOpenDevices={() => {
           setDevicesOpen(true);

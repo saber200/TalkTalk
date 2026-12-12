@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { io as socketIO } from "socket.io-client";
+import { createEngineRegistry } from "./engines/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -1742,12 +1743,12 @@ function cancelQueuedTask(taskId) {
 }
 
 function runTask(msg) {
-  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, userText, recalledContext, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
+  const { taskId, sessionId, roomId, sessionKind, sessionKey: providedKey, botId, model, engineId, apiProviderConfig, userText, recalledContext, attachments, cloudSkill, senderLabel, targetSeq, missedMessages, totalMissedCount, project, projectPath } = msg;
   const effectiveSessionId = sessionId || roomId;
   const kind = sessionKind === "workspace" ? "workspace" : "assistant";
   const bot = botId ? BOTS.get(botId) || { id: botId, name: botId, defaultModel: "gemini-4-neon-medium" } : null;
   const sessionKey = providedKey || (kind === "workspace" ? `${effectiveSessionId}::workspace` : `${effectiveSessionId}::${botId || "assistant"}`);
-  const entry = sessions[sessionKey] || { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+  const entry = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
   const existingConvId = entry.conversationId || null;
   const lastInvokedBotId = entry.lastInvokedBotId || null;
   const displayActor = bot ? bot.name : "工作台";
@@ -1771,6 +1772,92 @@ function runTask(msg) {
         ? `\n\n[随消息附带的图片路径，请先用 read_file 查看]\n${savedAttachments.map((a, idx) => `${idx + 1}. ${a.path} (${a.filename})`).join("\n")}`
         : "";
     effectiveUserText = `[调用云端统一托管技能：${cloudSkill.name}（分类：${cloudSkill.category || "自建技能"}）]\n请先调用 read_file 读取以下从云端同步的最新 SKILL.md 规范并严格执行：\n- ${localCloudSkillPath}\n\n[老板的具体任务]\n${taskBody}${attachmentNote}`;
+  }
+
+  // Pluggable OpenCode CLI execution path for generic official APIs (DeepSeek / GLM)
+  const targetEngine = engineRegistry.resolveEngineForTask({ engineId, apiProviderConfig });
+  if (targetEngine && targetEngine.id === "opencode") {
+    const existingOcSid = entry.opencodeSessionId || null;
+    const ocPrompt = buildPrompt({
+      bot,
+      sessionKind: kind,
+      userText: effectiveUserText,
+      recalledContext,
+      senderLabel: senderLabel || "老板",
+      missedMessages,
+      totalMissedCount,
+      hasExistingConversation: Boolean(existingOcSid),
+      lastInvokedBotId,
+      projectName: project || "",
+      effectiveCwd,
+    });
+
+    const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
+    const modelLabel = apiProviderConfig?.label || model || "OpenCode";
+    sendJson({
+      type: "task_status",
+      taskId,
+      statusText:
+        syncCount > 0
+          ? `${NODE_NAME} (OpenCode · ${modelLabel}) 已接力 ${syncCount} 条上下文，正在执行...`
+          : `${NODE_NAME} (OpenCode · ${modelLabel}) 正在唤醒 ${displayActor}...`,
+    });
+
+    const handle = targetEngine.runTurn({
+      taskId,
+      model,
+      prompt: ocPrompt,
+      cwd: effectiveCwd,
+      sessionId: existingOcSid,
+      apiProviderConfig,
+      envExtra: effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {},
+      onSessionId: (sid) => {
+        if (!sid) return;
+        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+        if (cur.opencodeSessionId !== sid) {
+          sessions[sessionKey] = { ...cur, opencodeSessionId: sid };
+          saveSessions();
+        }
+      },
+      onStatus: (statusText) => {
+        sendJson({ type: "task_status", taskId, statusText });
+      },
+      onThinking: (thinking) => {
+        sendJson({ type: "task_thinking", taskId, thinking });
+      },
+      onDelta: (delta) => {
+        sendJson({ type: "task_delta", taskId, delta, statusText: "" });
+      },
+      onDone: ({ text, durationSec }) => {
+        runningChildren.delete(taskId);
+        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
+        const nextSeq = typeof targetSeq === "number" && targetSeq > (cur.lastSeenSeq || 0) ? targetSeq : cur.lastSeenSeq || 0;
+        sessions[sessionKey] = {
+          ...cur,
+          lastSeenSeq: nextSeq,
+          lastInvokedBotId: kind === "workspace" ? (bot ? bot.id : null) : cur.lastInvokedBotId,
+        };
+        saveSessions();
+        syncCursorsToRelay();
+        uploadReferencedDocsFromText(text).catch(() => {});
+        sendJson({
+          type: "task_done",
+          taskId,
+          text,
+          durationSec,
+        });
+        finishSessionTask(sessionKey, kind, displayActor);
+      },
+      onError: (errMsg) => {
+        runningChildren.delete(taskId);
+        sendJson({ type: "task_error", taskId, error: errMsg });
+        finishSessionTask(sessionKey, kind, displayActor);
+      },
+    });
+    if (handle?.child) {
+      runningChildren.set(taskId, handle.child);
+    }
+    return;
   }
 
   // Pass built-in slash commands (/plan, /boost, /goal, etc.) raw at the start so agy expands them natively
@@ -2377,73 +2464,139 @@ async function connectRelay() {
     }
   };
 
-function reportAntigravityEngineStatus(updating = false, lastOutput = "") {
-  const proc = spawn(AGY_BIN, ["--version"], {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    shell: false,
-  });
-  let out = "";
-  let err = "";
-  proc.stdout.on("data", (d) => (out += d.toString("utf8")));
-  proc.stderr.on("data", (d) => (err += d.toString("utf8")));
-  proc.on("error", () => {
-    sendJson({
-      type: "cli_engine_status",
-      engineId: "antigravity",
-      installed: false,
-      version: "",
-      binPath: AGY_BIN,
-      updating,
-      lastOutput: lastOutput || "未检测到官方 agy CLI",
+const agyAdapter = {
+  id: "antigravity",
+  name: "Antigravity (agy)",
+  optional: true,
+  installCmd: "Antigravity 官方安装包自带 agy CLI",
+  description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
+  detect: () =>
+    new Promise((resolve) => {
+      const proc = spawn(AGY_BIN, ["--version"], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: false,
+      });
+      let out = "";
+      let err = "";
+      proc.stdout.on("data", (d) => (out += d.toString("utf8")));
+      proc.stderr.on("data", (d) => (err += d.toString("utf8")));
+      proc.on("error", () => {
+        resolve({
+          engineId: "antigravity",
+          name: "Antigravity (agy)",
+          optional: true,
+          installCmd: "Antigravity 官方安装包自带 agy CLI",
+          description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
+          installed: false,
+          version: "",
+          binPath: AGY_BIN,
+          lastOutput: "未检测到官方 agy CLI（可选）",
+        });
+      });
+      proc.on("close", (code) => {
+        const ver = (out || err || "").trim().split(/\r?\n/)[0] || "";
+        resolve({
+          engineId: "antigravity",
+          name: "Antigravity (agy)",
+          optional: true,
+          installCmd: "Antigravity 官方安装包自带 agy CLI",
+          description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
+          installed: code === 0,
+          version: code === 0 ? ver : "",
+          binPath: AGY_BIN,
+          lastOutput: ver || (code === 0 ? "已就绪" : `退出码 ${code}`),
+        });
+      });
+    }),
+  listModels: () => ["gemini-*"],
+  runTurn: () => ({ child: null, cancel: () => {} }),
+  cancel: () => {},
+  summarize: async () => ({ supported: true }),
+  update: ({ onProgress, onDone }) => {
+    onProgress?.("正在后台静默检查官方 Antigravity CLI 更新...");
+    const child = spawn(AGY_BIN, ["update"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
     });
-  });
-  proc.on("close", (code) => {
-    const ver = (out || err || "").trim().split(/\r?\n/)[0] || "";
-    sendJson({
-      type: "cli_engine_status",
-      engineId: "antigravity",
-      installed: code === 0,
-      version: code === 0 ? ver : "",
-      binPath: AGY_BIN,
-      updating,
-      lastOutput: lastOutput || ver,
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (err += d.toString("utf8")));
+    child.on("error", (e) => onDone?.({ ok: false, summary: `静默更新失败：${e.message}` }));
+    child.on("close", (code) => {
+      const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+      onDone?.({
+        ok: code === 0,
+        summary: summary || (code === 0 ? "已是最新版本" : `退出码 ${code}`),
+      });
     });
-  });
+  },
+};
+
+const engineRegistry = createEngineRegistry({ agyAdapter });
+
+async function reportCliEngineStatus(targetEngineId = null) {
+  const list = targetEngineId
+    ? [engineRegistry.getEngine(targetEngineId)].filter(Boolean)
+    : engineRegistry.listEngines();
+  await Promise.all(
+    list.map(async (eng) => {
+      const st = await eng.detect();
+      sendJson({
+        type: "cli_engine_status",
+        ...st,
+        updating: false,
+      });
+    })
+  );
 }
 
-function runSilentAntigravityUpdate() {
-  reportAntigravityEngineStatus(true, "正在后台静默检查官方 Antigravity CLI 更新...");
-  const child = spawn(AGY_BIN, ["update"], {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    shell: false,
+function runSilentCliEngineUpdate(engineId = "antigravity") {
+  const eng = engineRegistry.getEngine(engineId) || engineRegistry.getEngine("antigravity");
+  if (!eng) return;
+  sendJson({
+    type: "cli_engine_status",
+    engineId: eng.id,
+    name: eng.name,
+    optional: eng.optional !== false,
+    installCmd: eng.installCmd || "",
+    description: eng.description || "",
+    installed: false,
+    updating: true,
+    lastOutput: `正在后台静默检查/安装 ${eng.name}...`,
   });
-  let out = "";
-  let err = "";
-  child.stdout.on("data", (d) => (out += d.toString("utf8")));
-  child.stderr.on("data", (d) => (err += d.toString("utf8")));
-  child.on("error", (e) => {
-    reportAntigravityEngineStatus(false, `静默更新失败：${e.message}`);
-    sendJson({
-      type: "cli_engine_action_result",
-      engineId: "antigravity",
-      ok: false,
-      message: `${NODE_NAME} 静默更新失败：${e.message}`,
-    });
-  });
-  child.on("close", (code) => {
-    const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
-    const ok = code === 0;
-    reportAntigravityEngineStatus(false, summary || (ok ? "已是最新版本" : `退出码 ${code}`));
-    sendJson({
-      type: "cli_engine_action_result",
-      engineId: "antigravity",
-      ok,
-      message: ok
-        ? `${NODE_NAME} 官方 Antigravity CLI 检查/更新完成${summary ? `（${summary}）` : ""}`
-        : `${NODE_NAME} 官方 Antigravity CLI 更新未完成：${summary || `退出码 ${code}`}`,
-    });
+  eng.update({
+    onProgress: (msg) => {
+      sendJson({
+        type: "cli_engine_status",
+        engineId: eng.id,
+        name: eng.name,
+        optional: eng.optional !== false,
+        installCmd: eng.installCmd || "",
+        description: eng.description || "",
+        updating: true,
+        lastOutput: msg,
+      });
+    },
+    onDone: async ({ ok, summary }) => {
+      const st = await eng.detect();
+      sendJson({
+        type: "cli_engine_status",
+        ...st,
+        updating: false,
+        lastOutput: summary || st.lastOutput,
+      });
+      sendJson({
+        type: "cli_engine_action_result",
+        engineId: eng.id,
+        ok: Boolean(ok),
+        message: ok
+          ? `${NODE_NAME} ${eng.name} 检查/安装完成${summary ? `（${summary}）` : ""}`
+          : `${NODE_NAME} ${eng.name} 操作未完成：${summary || "请查看日志"}`,
+      });
+    },
   });
 }
 
@@ -2455,8 +2608,8 @@ function runSilentAntigravityUpdate() {
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
-    sendJson({ type: "runner_capabilities", capabilities: { llmCompress: true } });
-    reportAntigravityEngineStatus(false);
+    sendJson({ type: "runner_capabilities", capabilities: { llmCompress: true, pluggableEngines: true } });
+    reportCliEngineStatus().catch(() => {});
 
     clearTimers();
     watchdogTimer = setInterval(() => {
@@ -2549,12 +2702,12 @@ function runSilentAntigravityUpdate() {
     }
 
     if (msg.type === "check_cli_engine") {
-      reportAntigravityEngineStatus(false);
+      reportCliEngineStatus(msg.engineId === "all" ? null : msg.engineId || null).catch(() => {});
       return;
     }
 
     if (msg.type === "update_cli_engine") {
-      runSilentAntigravityUpdate();
+      runSilentCliEngineUpdate(msg.engineId || "antigravity");
       return;
     }
 

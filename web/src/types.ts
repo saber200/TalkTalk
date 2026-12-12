@@ -151,6 +151,10 @@ export interface ModelProviderInfo {
 
 export interface CliEngineStatus {
   engineId: string;
+  name?: string;
+  optional?: boolean;
+  installCmd?: string;
+  description?: string;
   installed: boolean;
   version: string;
   binPath: string;
