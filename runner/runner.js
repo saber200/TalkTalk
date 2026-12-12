@@ -1722,7 +1722,7 @@ function finishSessionSlot(sessionKey, taskId, kind, actorName) {
       return;
     }
   }
-  maybeAutoCompactSession(sessionKey, kind, actorName);
+  // Note: legacy `agy conversations compact` is disabled because Relay now handles unified 85% LLM structured auto-compaction cleanly without polluting user prompts with trailing `/compact`.
 }
 
 function cancelQueuedTask(taskId) {
