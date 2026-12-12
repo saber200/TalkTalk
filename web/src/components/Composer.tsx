@@ -179,6 +179,41 @@ const FAMILY_HINTS: Record<string, string> = {
   "glm:glm-5.3-flash": "智谱官方极速 · 国内直连",
 };
 
+const PROVIDER_LABELS: Record<string, string> = {
+  antigravity: "Google Gemini",
+  deepseek: "DeepSeek",
+  glm: "智谱 GLM",
+  codex: "OpenAI Codex",
+  openai: "OpenAI",
+  anthropic: "Anthropic Claude",
+  claude: "Anthropic Claude",
+  qwen: "通义千问",
+  moonshot: "Moonshot Kimi",
+  minimax: "MiniMax",
+};
+
+function inferProvider(modelId: string, explicitProvider?: string): string {
+  const raw = String(explicitProvider || "").trim().toLowerCase();
+  if (raw) return raw;
+  const id = String(modelId || "").trim().toLowerCase();
+  if (id.includes(":")) return id.split(":")[0] || "other";
+  if (id.startsWith("gemini")) return "antigravity";
+  if (id.startsWith("gpt-") || id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4")) {
+    return "openai";
+  }
+  if (id.startsWith("claude")) return "anthropic";
+  if (id.startsWith("deepseek")) return "deepseek";
+  if (id.startsWith("glm")) return "glm";
+  return "other";
+}
+
+function formatProviderLabel(providerId: string): string {
+  const key = providerId.toLowerCase();
+  if (PROVIDER_LABELS[key]) return PROVIDER_LABELS[key];
+  if (key === "other") return "其他模型";
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
 function parseModelId(modelId: string): { family: string; effort: EffortLevel; hasEffortSuffix: boolean } {
   const m = String(modelId || "gemini-4-neon-medium").match(/^(.*)-(low|medium|high)$/i);
   if (m) {
@@ -490,16 +525,23 @@ export function Composer({
   const parsedModel = useMemo(() => parseModelId(selectedModel), [selectedModel]);
 
   const modelFamilies = useMemo(() => {
-    const map = new Map<string, { id: string; label: string; hint: string; hasEffort: boolean }>();
+    const map = new Map<
+      string,
+      { id: string; label: string; hint: string; hasEffort: boolean; provider: string }
+    >();
     for (const m of models) {
       const { family, hasEffortSuffix } = parseModelId(m.id);
+      const provider = inferProvider(m.id, m.provider);
       const existing = map.get(family);
       if (!existing) {
         map.set(family, {
           id: family,
           label: formatFamilyLabel(family, m.label),
-          hint: FAMILY_HINTS[family] || "通用模型",
+          hint:
+            FAMILY_HINTS[family] ||
+            (family.startsWith("codex:") ? "OpenAI Codex · 按当前账号套餐动态同步" : "通用模型"),
           hasEffort: hasEffortSuffix,
+          provider,
         });
       } else if (hasEffortSuffix && !existing.hasEffort) {
         existing.hasEffort = true;
@@ -511,10 +553,35 @@ export function Composer({
         label: "Gemini 4 Neon",
         hint: FAMILY_HINTS["gemini-4-neon"],
         hasEffort: true,
+        provider: "antigravity",
       });
     }
     return Array.from(map.values());
   }, [models]);
+
+  const modelGroups = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        providerId: string;
+        providerLabel: string;
+        families: typeof modelFamilies;
+      }
+    >();
+    for (const fam of modelFamilies) {
+      let group = groups.get(fam.provider);
+      if (!group) {
+        group = {
+          providerId: fam.provider,
+          providerLabel: formatProviderLabel(fam.provider),
+          families: [],
+        };
+        groups.set(fam.provider, group);
+      }
+      group.families.push(fam);
+    }
+    return Array.from(groups.values());
+  }, [modelFamilies]);
 
   const currentFamily =
     modelFamilies.find((f) => f.id === parsedModel.family) || modelFamilies[0];
@@ -934,26 +1001,42 @@ export function Composer({
                   <ChevronLeft size={16} />
                   <span>模型与思考强度</span>
                 </button>
-                <div className="space-y-0.5">
-                  {modelFamilies.map((fam) => {
-                    const selected = fam.id === currentFamily.id;
-                    return (
-                      <button
-                        key={fam.id}
-                        type="button"
-                        onClick={() => onSelectModel(fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id)}
-                        className={cn(
-                          "flex w-full items-center justify-between rounded-[14px] px-3 py-2.5 text-left text-[14.5px] transition-colors",
-                          selected
-                            ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
-                            : "text-[var(--text-secondary)] active:bg-[var(--bg-surface-soft)]"
-                        )}
-                      >
-                        <span>{fam.label}</span>
-                        {selected && <Check size={16} strokeWidth={2.2} />}
-                      </button>
-                    );
-                  })}
+                <div className="max-h-[52vh] overflow-y-auto overscroll-contain pr-0.5">
+                  {modelGroups.map((group, groupIdx) => (
+                    <div
+                      key={group.providerId}
+                      className={cn(
+                        groupIdx > 0 && "mt-2 border-t border-[var(--border-subtle)] pt-2"
+                      )}
+                    >
+                      <div className="px-3 pb-1 text-[11px] font-medium tracking-wide text-[var(--text-muted)]">
+                        {group.providerLabel}
+                      </div>
+                      <div className="space-y-0.5">
+                        {group.families.map((fam) => {
+                          const selected = fam.id === currentFamily.id;
+                          return (
+                            <button
+                              key={fam.id}
+                              type="button"
+                              onClick={() =>
+                                onSelectModel(fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id)
+                              }
+                              className={cn(
+                                "flex w-full items-center justify-between rounded-[14px] px-3 py-2.5 text-left text-[14.5px] transition-colors",
+                                selected
+                                  ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                                  : "text-[var(--text-secondary)] active:bg-[var(--bg-surface-soft)]"
+                              )}
+                            >
+                              <span>{fam.label}</span>
+                              {selected && <Check size={16} strokeWidth={2.2} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
                 {currentFamily.hasEffort && (
                 <div className="mt-2.5 border-t border-[var(--border-subtle)] px-2 pt-2.5 pb-1">
@@ -1414,7 +1497,7 @@ export function Composer({
             <Popover
               side="top"
               align="left"
-              className="min-w-[264px] p-2"
+              className="w-[280px] p-2"
               trigger={() => (
                 <button
                   type="button"
@@ -1427,42 +1510,60 @@ export function Composer({
               )}
             >
               {() => (
-                <div className="space-y-2.5">
-                  <div className="space-y-0.5">
-                    <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-                      选择模型
-                    </div>
-                    {modelFamilies.map((fam) => {
-                      const selected = fam.id === currentFamily.id;
-                      return (
-                        <button
-                          key={fam.id}
-                          type="button"
-                          onClick={() => onSelectModel(fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id)}
-                          className={cn(
-                            "flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-colors",
-                            selected
-                              ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-soft)]"
-                          )}
-                        >
-                          <div className="min-w-0">
-                            <div className={cn("truncate text-[13px]", selected && "font-medium")}>
-                              {fam.label}
-                            </div>
-                            <div className="truncate text-[11px] text-[var(--text-muted)]">
-                              {fam.hint}
-                            </div>
-                          </div>
-                          {selected && <Check size={14} strokeWidth={2} className="shrink-0" />}
-                        </button>
-                      );
-                    })}
+                <div className="flex flex-col">
+                  <div className="shrink-0 px-2 pb-1.5 pt-1 text-[11px] font-medium text-[var(--text-muted)]">
+                    选择模型
+                  </div>
+                  <div className="max-h-[min(360px,50vh)] overflow-y-auto overscroll-contain pr-0.5">
+                    {modelGroups.map((group, groupIdx) => (
+                      <div
+                        key={group.providerId}
+                        className={cn(
+                          groupIdx > 0 && "mt-2 border-t border-[var(--border-subtle)] pt-2"
+                        )}
+                      >
+                        <div className="px-2 pb-1 text-[10.5px] font-medium tracking-wide text-[var(--text-muted)]">
+                          {group.providerLabel}
+                        </div>
+                        <div className="space-y-0.5">
+                          {group.families.map((fam) => {
+                            const selected = fam.id === currentFamily.id;
+                            return (
+                              <button
+                                key={fam.id}
+                                type="button"
+                                onClick={() =>
+                                  onSelectModel(
+                                    fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id
+                                  )
+                                }
+                                className={cn(
+                                  "flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-colors",
+                                  selected
+                                    ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-soft)]"
+                                )}
+                              >
+                                <div className="min-w-0">
+                                  <div className={cn("truncate text-[13px]", selected && "font-medium")}>
+                                    {fam.label}
+                                  </div>
+                                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                                    {fam.hint}
+                                  </div>
+                                </div>
+                                {selected && <Check size={14} strokeWidth={2} className="shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
 
                   {/* Thinking Effort Slider */}
                   {currentFamily.hasEffort && (
-                  <div className="border-t border-[var(--border-subtle)] px-2 pt-2.5 pb-1">
+                  <div className="mt-2 shrink-0 border-t border-[var(--border-subtle)] px-2 pt-2.5 pb-1">
                     <div className="mb-2.5 flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
                         <Brain size={12.5} strokeWidth={1.8} />

@@ -13,17 +13,64 @@ export const ANTIGRAVITY_MODELS = [
   { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", provider: "antigravity" },
 ];
 
+// Fallback only. The real Codex list is generated from each device's
+// ~/.codex/models_cache.json catalog (see buildCodexModelsFromCatalog).
 export const CODEX_CLI_MODELS = [
-  { id: "codex:gpt-5.4-low", label: "GPT-5.4 · Codex (Low)", provider: "codex" },
-  { id: "codex:gpt-5.4-medium", label: "GPT-5.4 · Codex (Medium)", provider: "codex" },
-  { id: "codex:gpt-5.4-high", label: "GPT-5.4 · Codex (High)", provider: "codex" },
-  { id: "codex:gpt-5.3-codex-low", label: "GPT-5.3 Codex (Low)", provider: "codex" },
-  { id: "codex:gpt-5.3-codex-medium", label: "GPT-5.3 Codex (Medium)", provider: "codex" },
-  { id: "codex:gpt-5.3-codex-high", label: "GPT-5.3 Codex (High)", provider: "codex" },
-  { id: "codex:gpt-5.4-mini-low", label: "GPT-5.4 Mini · Codex (Low)", provider: "codex" },
-  { id: "codex:gpt-5.4-mini-medium", label: "GPT-5.4 Mini · Codex (Medium)", provider: "codex" },
-  { id: "codex:gpt-5.4-mini-high", label: "GPT-5.4 Mini · Codex (High)", provider: "codex" },
+  { id: "codex:gpt-6-luna-low", label: "GPT-6 Luna · Codex (Low)", provider: "codex" },
+  { id: "codex:gpt-6-luna-medium", label: "GPT-6 Luna · Codex (Medium)", provider: "codex" },
+  { id: "codex:gpt-6-luna-high", label: "GPT-6 Luna · Codex (High)", provider: "codex" },
+  { id: "codex:gpt-5.6-luna-low", label: "GPT-5.6 Luna · Codex (Low)", provider: "codex" },
+  { id: "codex:gpt-5.6-luna-medium", label: "GPT-5.6 Luna · Codex (Medium)", provider: "codex" },
+  { id: "codex:gpt-5.6-luna-high", label: "GPT-5.6 Luna · Codex (High)", provider: "codex" },
 ];
+
+// The composer UI exposes exactly three effort steps, so we only surface
+// catalogs' low/medium/high variants and keep deeper levels out of the list.
+const CODEX_UI_EFFORTS = ["low", "medium", "high"];
+const EFFORT_TITLES = { low: "Low", medium: "Medium", high: "High" };
+
+function prettyCodexName(name) {
+  const text = String(name || "").trim();
+  if (!text) return "Codex";
+  return text
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^GPT (\d)/i, "GPT-$1")
+    .trim();
+}
+
+/**
+ * Turn a runner-reported Codex model catalog (models_cache.json entries)
+ * into composer-ready model ids. Visible entries win; hidden legacy ones
+ * are used only when the account exposes nothing publicly.
+ */
+export function buildCodexModelsFromCatalog(catalogModels) {
+  const list = Array.isArray(catalogModels) ? catalogModels.filter((m) => m && m.slug) : [];
+  if (!list.length) return [];
+  const visible = list.filter((m) => String(m.visibility || "") === "list");
+  const picked = (visible.length ? visible : list)
+    .slice()
+    .sort((a, b) => (Number(a.priority ?? 999) - Number(b.priority ?? 999)));
+
+  const out = [];
+  const seen = new Set();
+  for (const m of picked) {
+    const slug = String(m.slug).trim();
+    const supported = Array.isArray(m.efforts)
+      ? m.efforts.map((e) => String(e || "").toLowerCase())
+      : [];
+    const efforts = CODEX_UI_EFFORTS.filter((e) => supported.includes(e));
+    const finalEfforts = efforts.length ? efforts : ["medium"];
+    const baseLabel = prettyCodexName(m.label || m.display_name || slug);
+    for (const effort of finalEfforts) {
+      const id = `codex:${slug}-${effort}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, label: `${baseLabel} · Codex (${EFFORT_TITLES[effort] || effort})`, provider: "codex" });
+    }
+  }
+  return out;
+}
 
 export const OFFICIAL_API_PROVIDERS = {
   deepseek: {

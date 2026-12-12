@@ -61,15 +61,67 @@ export function resolveCodexBin() {
 }
 
 function parseCodexModelAndEffort(modelId) {
-  let clean = String(modelId || "codex:gpt-5.4-medium").trim();
+  let clean = String(modelId || "codex:gpt-6-luna-medium").trim();
   if (clean.startsWith("codex:")) clean = clean.slice("codex:".length);
   let effort = "medium";
-  const m = clean.match(/^(.*)-(low|medium|high)$/i);
+  const m = clean.match(/^(.*)-(minimal|low|medium|high|xhigh|max|ultra)$/i);
   if (m) {
     clean = m[1];
     effort = m[2].toLowerCase();
   }
-  return { rawModel: clean || "gpt-5.4", effort };
+  return { rawModel: clean || "gpt-6-luna", effort };
+}
+
+const CODEX_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+function resolveCodexHome() {
+  const envHome = String(process.env.CODEX_HOME || "").trim();
+  return envHome ? path.resolve(envHome) : path.join(os.homedir(), ".codex");
+}
+
+/**
+ * Read the account's real Codex model catalog that the official CLI keeps at
+ * ~/.codex/models_cache.json (the same source `codex` itself uses). This keeps
+ * TalkTalk's model picker in sync with the logged-in ChatGPT plan instead of
+ * hardcoding model names.
+ */
+export function readCodexModelsCatalog() {
+  const file = path.join(resolveCodexHome(), "models_cache.json");
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    const models = [];
+    for (const raw of Array.isArray(parsed?.models) ? parsed.models : []) {
+      const slug = String(raw?.slug || "").trim();
+      if (!slug) continue;
+      // Internal review model — never useful in the chat picker.
+      if (/auto[-_]review/i.test(slug)) continue;
+      const efforts = Array.from(
+        new Set(
+          (Array.isArray(raw.supported_reasoning_levels) ? raw.supported_reasoning_levels : [])
+            .map((l) => String(l?.effort || "").toLowerCase())
+            .filter((e) => CODEX_EFFORT_ORDER.includes(e))
+        )
+      );
+      models.push({
+        slug,
+        label: String(raw.display_name || slug),
+        visibility: String(raw.visibility || "list"),
+        priority: Number.isFinite(Number(raw.priority)) ? Number(raw.priority) : 999,
+        defaultEffort: String(raw.default_reasoning_level || "medium").toLowerCase(),
+        efforts: efforts.length ? efforts : ["low", "medium", "high"],
+        description: String(raw.description || "").slice(0, 160),
+      });
+    }
+    models.sort((a, b) => a.priority - b.priority);
+    return {
+      available: models.length > 0,
+      fetchedAt: String(parsed?.fetched_at || ""),
+      clientVersion: String(parsed?.client_version || ""),
+      models,
+    };
+  } catch {
+    return { available: false, fetchedAt: "", clientVersion: "", models: [] };
+  }
 }
 
 export function createCodexEngine() {
@@ -77,7 +129,7 @@ export function createCodexEngine() {
   const name = "OpenAI Codex CLI";
   const npmPkg = "@openai/codex";
   const installCmd = "npm install -g @openai/codex";
-  const description = "可选 OpenAI 官方 CLI：登录 ChatGPT / OpenAI 账号后即可直接调用 GPT-5.4 / Codex 编程与全能模型。";
+  const description = "可选 OpenAI 官方 CLI：登录 ChatGPT / OpenAI 账号后即可直接调用你账号目录里的 GPT / Codex 编程与全能模型。";
 
   async function checkLoginStatus(binPath) {
     if (!binPath) return { loggedIn: false, authSummary: "未安装" };
@@ -111,6 +163,7 @@ export function createCodexEngine() {
 
   async function detect() {
     const binPath = resolveCodexBin();
+    const catalog = readCodexModelsCatalog();
     if (!binPath) {
       return {
         engineId: id,
@@ -124,6 +177,8 @@ export function createCodexEngine() {
         installed: false,
         version: "",
         binPath: "",
+        models: catalog.models,
+        modelsFetchedAt: catalog.fetchedAt,
         lastOutput: "未安装（可选）",
       };
     }
@@ -164,6 +219,8 @@ export function createCodexEngine() {
         installed: false,
         version: "",
         binPath,
+        models: catalog.models,
+        modelsFetchedAt: catalog.fetchedAt,
         lastOutput: verRes.msg,
       };
     }
@@ -181,12 +238,25 @@ export function createCodexEngine() {
       installed: true,
       version: verRes.ver,
       binPath,
+      models: catalog.models,
+      modelsFetchedAt: catalog.fetchedAt,
       lastOutput: auth.loggedIn ? `${verRes.ver} · ${auth.authSummary}` : `${verRes.ver} · 未登录`,
     };
   }
 
   function listModels() {
-    return ["codex:gpt-5.4-*", "codex:gpt-5.3-codex-*", "codex:gpt-5.4-mini-*"];
+    const catalog = readCodexModelsCatalog();
+    if (!catalog.available) return [];
+    const visible = catalog.models.filter((m) => m.visibility === "list");
+    const picked = visible.length ? visible : catalog.models;
+    const out = [];
+    for (const m of picked) {
+      const efforts = ["low", "medium", "high"].filter((e) => m.efforts.includes(e));
+      for (const effort of efforts.length ? efforts : ["medium"]) {
+        out.push(`codex:${m.slug}-${effort}`);
+      }
+    }
+    return out;
   }
 
   function login({ onProgress, onDone }) {

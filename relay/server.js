@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { Server as SocketIOServer } from "socket.io";
 import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
-import { createModelProvidersManager, CODEX_CLI_MODELS } from "./model-providers.js";
+import { createModelProvidersManager, CODEX_CLI_MODELS, buildCodexModelsFromCatalog } from "./model-providers.js";
 import { createProactiveBrain } from "./proactive-brain.js";
 import { createMobileHub } from "./mobile-hub.js";
 
@@ -1650,10 +1650,28 @@ function hasAnyOnlineRunnerWithEngine(engineId) {
   return false;
 }
 
+function getCodexModelsFromRunners() {
+  const catalog = [];
+  const seen = new Set();
+  for (const perNode of Object.values(engineStatusByNode)) {
+    const st = perNode?.codex;
+    if (!st?.installed) continue;
+    for (const m of Array.isArray(st.models) ? st.models : []) {
+      const slug = String(m?.slug || "").trim();
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      catalog.push(m);
+    }
+  }
+  return buildCodexModelsFromCatalog(catalog);
+}
+
 function getDynamicEnabledModels() {
   const list = [...providersMgr.getEnabledModels()];
   if (hasAnyOnlineRunnerWithEngine("codex")) {
-    for (const m of CODEX_CLI_MODELS) {
+    const dynamic = getCodexModelsFromRunners();
+    const codexModels = dynamic.length ? dynamic : CODEX_CLI_MODELS;
+    for (const m of codexModels) {
       list.push(m);
     }
   }
@@ -2878,6 +2896,7 @@ function handleRunnerEvent(runner, msg) {
       installed: Boolean(msg.installed),
       version: String(msg.version || ""),
       binPath: String(msg.binPath || ""),
+      models: Array.isArray(msg.models) ? msg.models.slice(0, 60) : [],
       platform: runner.platform,
       nodeName: runner.nodeName,
       updating: Boolean(msg.updating),
