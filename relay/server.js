@@ -10,6 +10,7 @@ import { Server as SocketIOServer } from "socket.io";
 import { createAssistantButler, formatShanghaiTime } from "./assistant-butler.js";
 import { createModelProvidersManager } from "./model-providers.js";
 import { createProactiveBrain } from "./proactive-brain.js";
+import { createMobileHub } from "./mobile-hub.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -1774,7 +1775,7 @@ const proactiveBrain = createProactiveBrain({
   getGatekeeperProvider: () => {
     const ds = providersMgr.getProviderRawConfig("deepseek");
     if (ds?.apiKey && String(ds.apiKey).trim()) {
-      return { baseUrl: ds.baseUrl || "https://api.deepseek.com/v1", apiKey: ds.apiKey.trim(), model: "deepseek-chat" };
+      return { baseUrl: ds.baseUrl || "https://api.deepseek.com/v1", apiKey: ds.apiKey.trim(), model: "deepseek-flash" };
     }
     const glm = providersMgr.getProviderRawConfig("glm");
     if (glm?.apiKey && String(glm.apiKey).trim()) {
@@ -1819,7 +1820,7 @@ const proactiveBrain = createProactiveBrain({
     const lockedNodeId = targetSess.nodeId || null;
     const onlineRunner = lockedNodeId ? runners.get(lockedNodeId) || null : pickRunner(null);
     const fallbackModel = !onlineRunner && providersMgr.getProviderRawConfig("deepseek")?.apiKey
-      ? "deepseek:deepseek-chat"
+      ? "deepseek:deepseek-flash"
       : null;
 
     if (onlineRunner || fallbackModel) {
@@ -1839,6 +1840,45 @@ const proactiveBrain = createProactiveBrain({
       });
     }
   },
+});
+
+const mobileHub = createMobileHub({
+  dataDir: DATA_DIR,
+  getProvider: () => {
+    const ds = providersMgr.getProviderRawConfig("deepseek");
+    if (ds?.apiKey && String(ds.apiKey).trim()) {
+      return {
+        baseUrl: ds.baseUrl || "https://api.deepseek.com/v1",
+        apiKey: ds.apiKey.trim(),
+        model: "deepseek-flash",
+      };
+    }
+    const glm = providersMgr.getProviderRawConfig("glm");
+    if (glm?.apiKey && String(glm.apiKey).trim()) {
+      return {
+        baseUrl: glm.baseUrl || "https://open.bigmodel.cn/api/paas/v4",
+        apiKey: glm.apiKey.trim(),
+        model: "glm-4.5-flash",
+      };
+    }
+    return null;
+  },
+  getContextSnapshot: () => ({
+    recentSessions: sessionsList
+      .filter((s) => !s.archived)
+      .slice()
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 10)
+      .map((s) => s.title),
+    openLoops: (proactiveBrain.publicState().loops || [])
+      .filter((l) => l.status === "open")
+      .slice(0, 8)
+      .map((l) => `${l.title}（${l.timeWindow || "近期"}）`),
+    reminders: (butler.publicReminders() || [])
+      .filter((r) => r.status === "pending")
+      .slice(0, 8)
+      .map((r) => r.title || r.content),
+  }),
 });
 const pendingFileActionRequests = new Map();
 const pendingCompressRequests = new Map();
@@ -5026,6 +5066,96 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     sendJson(res, 200, { skills: loadCloudSkills() });
+    return;
+  }
+
+  // ---- Authenticated Mobile Hub APIs (Feed & Ideas) ----
+  if (relPath === "/api/mobile/hub" && req.method === "GET") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    sendJson(res, 200, mobileHub.getPublicState());
+    return;
+  }
+
+  if (relPath === "/api/mobile/feed/prompt" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 16 * 1024);
+      const next = mobileHub.setFeedPrompt(body.prompt || "");
+      sendJson(res, 200, next);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/mobile/feed/generate" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
+      const next = await mobileHub.generateFeed(body?.prompt || "");
+      sendJson(res, 200, next);
+    } catch (err) {
+      sendJson(res, 502, { error: err.message || "动态生成失败" });
+    }
+    return;
+  }
+
+  if (relPath === "/api/mobile/feed/like" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 8 * 1024);
+      const next = mobileHub.toggleLikeFeed(String(body.id || ""));
+      sendJson(res, 200, next || mobileHub.getPublicState());
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (relPath === "/api/mobile/ideas/generate" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const next = await mobileHub.generateIdeas();
+      sendJson(res, 200, next);
+    } catch (err) {
+      sendJson(res, 502, { error: err.message || "点子生成失败" });
+    }
+    return;
+  }
+
+  if (relPath === "/api/mobile/ideas/dismiss" && req.method === "POST") {
+    const user = getBearerUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: "请先登录" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req, 8 * 1024);
+      const next = mobileHub.dismissIdea(String(body.id || ""));
+      sendJson(res, 200, next);
+    } catch (err) {
+      sendJson(res, 400, { error: err.message });
+    }
     return;
   }
 

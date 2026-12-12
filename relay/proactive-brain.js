@@ -134,7 +134,7 @@ export function createProactiveBrain({
     const prov = getGatekeeperProvider?.();
     if (!prov || !prov.apiKey) return null;
     const baseUrl = String(prov.baseUrl || "https://api.deepseek.com/v1").replace(/\/+$/, "");
-    const model = prov.model || "deepseek-chat";
+    const model = prov.model || "deepseek-flash";
     const resp = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
       headers: {

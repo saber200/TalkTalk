@@ -13,12 +13,15 @@ import {
   Brain,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cpu,
   ImagePlus,
   Layers,
   Loader2,
   Mic,
+  Plus,
   Send,
   Slash,
   Sparkles,
@@ -162,14 +165,19 @@ const FAMILY_HINTS: Record<string, string> = {
   "gemini-4-neon": "主力旗舰 · 均衡全能",
   "gemini-4-carbon": "深度推理 · 复杂决策",
   "gemini-4-hydrogen": "极速轻量 · 高频快答",
+  "deepseek:deepseek-v4-pro": "DeepSeek 官方旗舰 · 深度推理",
+  "deepseek:deepseek-flash": "DeepSeek 官方极速 · 离线直连",
+  "deepseek:deepseek-v4.1-flash": "DeepSeek 官方极速 · 离线直连",
+  "glm:glm-5.4": "智谱官方旗舰 · 国内直连",
+  "glm:glm-5.3-flash": "智谱官方极速 · 国内直连",
 };
 
-function parseModelId(modelId: string): { family: string; effort: EffortLevel } {
+function parseModelId(modelId: string): { family: string; effort: EffortLevel; hasEffortSuffix: boolean } {
   const m = String(modelId || "gemini-4-neon-medium").match(/^(.*)-(low|medium|high)$/i);
   if (m) {
-    return { family: m[1], effort: m[2].toLowerCase() as EffortLevel };
+    return { family: m[1], effort: m[2].toLowerCase() as EffortLevel, hasEffortSuffix: true };
   }
-  return { family: modelId || "gemini-4-neon", effort: "medium" };
+  return { family: modelId || "gemini-4-neon", effort: "medium", hasEffortSuffix: false };
 }
 
 function formatFamilyLabel(family: string, fallback?: string): string {
@@ -258,6 +266,8 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [mobileMenuPage, setMobileMenuPage] = useState<"root" | "model" | "device" | "bot">("root");
   const [dragOver, setDragOver] = useState(false);
   const [slashManualOpen, setSlashManualOpen] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
@@ -443,8 +453,14 @@ export function Composer({
       ? bots.find((b) => b.id === session.botId) || null
       : null;
 
-  const placeholder =
-    session?.kind === "assistant"
+  const isNarrowViewport =
+    typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches;
+
+  const placeholder = isNarrowViewport
+    ? isBusy
+      ? "继续补充…"
+      : "发消息"
+    : session?.kind === "assistant"
       ? isBusy
         ? `随时补充或插话，${activeAssistant?.name || "助理"} 将直接接管最新指令…`
         : `发消息给 ${activeAssistant?.name || "助理"}…`
@@ -457,15 +473,19 @@ export function Composer({
   const parsedModel = useMemo(() => parseModelId(selectedModel), [selectedModel]);
 
   const modelFamilies = useMemo(() => {
-    const map = new Map<string, { id: string; label: string; hint: string }>();
+    const map = new Map<string, { id: string; label: string; hint: string; hasEffort: boolean }>();
     for (const m of models) {
-      const { family } = parseModelId(m.id);
-      if (!map.has(family)) {
+      const { family, hasEffortSuffix } = parseModelId(m.id);
+      const existing = map.get(family);
+      if (!existing) {
         map.set(family, {
           id: family,
           label: formatFamilyLabel(family, m.label),
           hint: FAMILY_HINTS[family] || "通用模型",
+          hasEffort: hasEffortSuffix,
         });
+      } else if (hasEffortSuffix && !existing.hasEffort) {
+        existing.hasEffort = true;
       }
     }
     if (!map.size) {
@@ -473,6 +493,7 @@ export function Composer({
         id: "gemini-4-neon",
         label: "Gemini 4 Neon",
         hint: FAMILY_HINTS["gemini-4-neon"],
+        hasEffort: true,
       });
     }
     return Array.from(map.values());
@@ -486,7 +507,9 @@ export function Composer({
   );
   const currentEffort = EFFORT_STEPS[currentEffortIdx] || EFFORT_STEPS[1];
 
-  const shortModelLabel = `${currentFamily.label.replace(/^Gemini\s+/i, "G")} · ${currentEffort.short}`;
+  const shortModelLabel = currentFamily.hasEffort
+    ? `${currentFamily.label.replace(/^Gemini\s+/i, "G")} · ${currentEffort.short}`
+    : currentFamily.label.replace(/\s*\((?:智谱)?官方\)\s*$/g, "");
 
   const lockedNodeId = session?.nodeId || null;
   const lockedOnlineNode = lockedNodeId
@@ -628,8 +651,8 @@ export function Composer({
   };
 
   return (
-    <div className="shrink-0 px-2.5 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5">
-      <div className="relative mx-auto max-w-[780px]">
+    <div className="shrink-0 px-3.5 pt-1 pb-[calc(env(safe-area-inset-bottom)+76px)] md:px-6 md:pb-5">
+      <div className="relative mx-auto w-full max-w-[440px] md:max-w-[780px]">
         {/* Queued Messages Strip (Workspace mode: interrupt & send immediately, or wait in order) */}
         {queuedMessages.length > 0 && (
           <div className="mb-2 space-y-1.5 rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/90 px-3 py-2 backdrop-blur-md animate-popover-in origin-bottom">
@@ -758,13 +781,303 @@ export function Composer({
           </div>
         )}
 
+      {/* Mobile Apple-grade Native Action Menu (triggered by + button, < 768px only) */}
+      {mobileToolsOpen && (
+        <>
+          <div
+            className="fixed inset-0 z-20 bg-black/35 backdrop-blur-[2px] md:hidden"
+            onClick={() => {
+              setMobileToolsOpen(false);
+              setMobileMenuPage("root");
+            }}
+          />
+          <div className="animate-popover-in origin-bottom-left absolute right-0 bottom-full left-0 z-30 mb-2.5 overflow-hidden rounded-[22px] border border-black/10 bg-white/95 shadow-[0_18px_48px_-8px_rgba(0,0,0,0.28)] backdrop-blur-2xl dark:border-white/14 dark:bg-[#1a1a1e]/96 dark:shadow-[0_22px_54px_-8px_rgba(0,0,0,0.82)] md:hidden">
+            {mobileMenuPage === "root" && (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {/* Primary actions */}
+                <div className="p-1.5">
+                  <button
+                    type="button"
+                    disabled={!connected || !session || attachments.length >= 4}
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setMobileMenuPage("root");
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)] disabled:opacity-40"
+                  >
+                    <ImagePlus size={18} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+                    <span className="flex-1">上传图片</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!connected || !session}
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setMobileMenuPage("root");
+                      setSlashManualOpen(true);
+                    }}
+                    className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)] disabled:opacity-40"
+                  >
+                    <Slash size={18} strokeWidth={1.85} className="text-[var(--text-secondary)]" />
+                    <span className="flex-1">命令与技能</span>
+                  </button>
+                </div>
+
+                {/* Config submenus */}
+                <div className="p-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuPage("model")}
+                    className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)]"
+                  >
+                    <Wand2 size={18} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+                    <span className="flex-1">模型与思考</span>
+                    <span className="max-w-[130px] truncate text-[13px] text-[var(--text-muted)]">
+                      {shortModelLabel}
+                    </span>
+                    <ChevronRight size={16} className="text-[var(--text-muted)]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuPage("device")}
+                    className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)]"
+                  >
+                    <Cpu size={18} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+                    <span className="flex-1">执行设备</span>
+                    <span className="inline-flex max-w-[130px] items-center gap-1.5 truncate text-[13px] text-[var(--text-muted)]">
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 shrink-0 rounded-full",
+                          lockedNodeId
+                            ? lockedOnlineNode
+                              ? "bg-emerald-500"
+                              : "bg-amber-500"
+                            : "bg-emerald-500"
+                        )}
+                      />
+                      <span className="truncate">
+                        {lockedNodeId
+                          ? lockedNodeName
+                          : cleanNodeName(
+                              nodes.find((n) => n.nodeId === selectedNodeId)?.nodeName ||
+                                nodes[0]?.nodeName ||
+                                "未选择"
+                            )}
+                      </span>
+                    </span>
+                    <ChevronRight size={16} className="text-[var(--text-muted)]" />
+                  </button>
+
+                  {session?.kind === "workspace" && (
+                    <button
+                      type="button"
+                      onClick={() => setMobileMenuPage("bot")}
+                      className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)]"
+                    >
+                      <Sparkles size={18} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+                      <span className="flex-1">借用助理</span>
+                      <span className="max-w-[120px] truncate text-[13px] text-[var(--text-muted)]">
+                        {invokedBot ? invokedBot.name : "原生工作台"}
+                      </span>
+                      <ChevronRight size={16} className="text-[var(--text-muted)]" />
+                    </button>
+                  )}
+
+                  {contextUsage && contextUsage.turnCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={!connected || isBusy || !onCompactSession}
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        setMobileMenuPage("root");
+                        onCompactSession?.();
+                      }}
+                      className="flex w-full items-center gap-3 rounded-[14px] px-3 py-2.5 text-left text-[15px] text-[var(--text-primary)] transition-colors active:bg-[var(--bg-surface-hover)] disabled:opacity-40"
+                    >
+                      <Brain size={18} strokeWidth={1.75} className="text-[var(--text-secondary)]" />
+                      <span className="flex-1">压缩上下文</span>
+                      <span className="text-[13px] tabular-nums text-[var(--text-muted)]">
+                        已用 {Math.round(contextUsage.percent)}%
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {mobileMenuPage === "model" && (
+              <div className="p-2">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuPage("root")}
+                  className="mb-1 flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13.5px] font-medium text-[var(--text-muted)] active:text-[var(--text-primary)]"
+                >
+                  <ChevronLeft size={16} />
+                  <span>模型与思考强度</span>
+                </button>
+                <div className="space-y-0.5">
+                  {modelFamilies.map((fam) => {
+                    const selected = fam.id === currentFamily.id;
+                    return (
+                      <button
+                        key={fam.id}
+                        type="button"
+                        onClick={() => onSelectModel(fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id)}
+                        className={cn(
+                          "flex w-full items-center justify-between rounded-[14px] px-3 py-2.5 text-left text-[14.5px] transition-colors",
+                          selected
+                            ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] active:bg-[var(--bg-surface-soft)]"
+                        )}
+                      >
+                        <span>{fam.label}</span>
+                        {selected && <Check size={16} strokeWidth={2.2} />}
+                      </button>
+                    );
+                  })}
+                </div>
+                {currentFamily.hasEffort && (
+                <div className="mt-2.5 border-t border-[var(--border-subtle)] px-2 pt-2.5 pb-1">
+                  <div className="mb-2 text-[12px] text-[var(--text-muted)]">思考强度</div>
+                  <div className="grid grid-cols-3 gap-1.5 rounded-2xl bg-[var(--bg-surface-soft)] p-1">
+                    {EFFORT_STEPS.map((step) => {
+                      const selected = step.key === currentEffort.key;
+                      return (
+                        <button
+                          key={step.key}
+                          type="button"
+                          onClick={() => onSelectModel(`${currentFamily.id}-${step.key}`)}
+                          className={cn(
+                            "rounded-xl py-1.5 text-[12.5px] transition-all",
+                            selected
+                              ? "bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs"
+                              : "text-[var(--text-muted)]"
+                          )}
+                        >
+                          {step.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                )}
+              </div>
+            )}
+
+            {mobileMenuPage === "device" && (
+              <div className="p-2">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuPage("root")}
+                  className="mb-1 flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13.5px] font-medium text-[var(--text-muted)] active:text-[var(--text-primary)]"
+                >
+                  <ChevronLeft size={16} />
+                  <span>执行设备</span>
+                </button>
+                {lockedNodeId ? (
+                  <div className="px-3 py-3 text-[13.5px] text-[var(--text-secondary)]">
+                    当前会话已绑定到「{lockedNodeName}」执行
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    {nodes.map((n) => {
+                      const selected = n.nodeId === selectedNodeId;
+                      return (
+                        <button
+                          key={n.nodeId}
+                          type="button"
+                          onClick={() => {
+                            onSelectNode(n.nodeId);
+                            setMobileMenuPage("root");
+                            setMobileToolsOpen(false);
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left text-[14.5px]",
+                            selected
+                              ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] active:bg-[var(--bg-surface-soft)]"
+                          )}
+                        >
+                          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                          <span className="flex-1 truncate">{cleanNodeName(n.nodeName)}</span>
+                          {selected && <Check size={16} strokeWidth={2.2} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mobileMenuPage === "bot" && (
+              <div className="p-2">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuPage("root")}
+                  className="mb-1 flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13.5px] font-medium text-[var(--text-muted)] active:text-[var(--text-primary)]"
+                >
+                  <ChevronLeft size={16} />
+                  <span>借用助理能力</span>
+                </button>
+                <div className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetInvokeBot(null);
+                      setMobileMenuPage("root");
+                      setMobileToolsOpen(false);
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left text-[14.5px]",
+                      !invokedBot
+                        ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)]"
+                    )}
+                  >
+                    <AvatarOrb botId="workspace" size="xs" />
+                    <span className="flex-1">原生工作台（不调用）</span>
+                    {!invokedBot && <Check size={16} strokeWidth={2.2} />}
+                  </button>
+                  {bots.map((b) => {
+                    const selected = invokedBot?.id === b.id;
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => {
+                          onSetInvokeBot(b.id);
+                          setMobileMenuPage("root");
+                          setMobileToolsOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left text-[14.5px]",
+                          selected
+                            ? "bg-[var(--bg-surface-hover)] font-medium text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)]"
+                        )}
+                      >
+                        <AvatarOrb botId={b.id} size="xs" />
+                        <span className="flex-1">{b.name}</span>
+                        {selected && <Check size={16} strokeWidth={2.2} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
       <form
         onSubmit={handleSubmit}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={cn(
-          "rounded-[26px] border bg-[var(--bg-surface)] px-3.5 pt-3 pb-2.5 transition-all focus-within:border-[var(--border-strong)] focus-within:ring-4 focus-within:ring-[var(--ring-focus)]",
+          "max-md:tt-liquid-glass rounded-[28px] border bg-[var(--bg-surface)] px-2 py-1.5 transition-all focus-within:border-[var(--border-strong)] focus-within:ring-4 focus-within:ring-[var(--ring-focus)] md:rounded-[26px] md:px-3.5 md:pt-3 md:pb-2.5",
           dragOver
             ? "border-[var(--border-strong)] ring-4 ring-[var(--ring-focus)]"
             : "border-[var(--border-subtle)]"
@@ -817,20 +1130,98 @@ export function Composer({
           </div>
         )}
 
-        <textarea
-          ref={textareaRef}
-          rows={1}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          placeholder={placeholder}
-          disabled={!connected || !session}
-          className="max-h-[160px] min-h-[26px] w-full resize-none bg-transparent px-1.5 text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-50"
-        />
+        <div className="flex items-center gap-1.5 md:block">
+          {/* Mobile Minimal '+' Spring Trigger (< 768px only) */}
+          <button
+            type="button"
+            disabled={!connected || !session}
+            onClick={() => {
+              setMobileMenuPage("root");
+              setMobileToolsOpen((v) => !v);
+            }}
+            aria-label="展开工具与模型选项"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] transition-all duration-300 ease-[var(--ease-spring)] active:scale-90 hover:text-[var(--text-primary)] disabled:opacity-40 md:hidden"
+          >
+            <Plus
+              size={20}
+              strokeWidth={1.9}
+              className={cn(
+                "transition-transform duration-300 ease-[var(--ease-spring)]",
+                mobileToolsOpen && "rotate-45 text-[var(--text-primary)]"
+              )}
+            />
+          </button>
 
-        {/* Bottom inline toolbar */}
-        <div className="mt-2 flex items-center justify-between gap-2 pt-1">
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            placeholder={placeholder}
+            disabled={!connected || !session}
+            className="block max-h-[140px] min-h-[36px] w-full resize-none bg-transparent px-1 py-[6px] text-[15px] leading-[24px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none disabled:opacity-50 md:max-h-[160px] md:min-h-[26px] md:px-1.5 md:py-0 md:leading-relaxed"
+          />
+
+          {/* Mobile Minimal Right Controls: Voice / Stop / Send (< 768px only) */}
+          <div className="flex shrink-0 items-center gap-1 md:hidden">
+            {voiceState === "recording" && (
+              <div className="inline-flex h-8 items-center gap-1 rounded-full bg-red-500/15 px-2 text-[11px] font-medium text-red-400">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" />
+                <span className="tabular-nums">
+                  {String(Math.floor(voiceSeconds / 60)).padStart(2, "0")}:
+                  {String(voiceSeconds % 60).padStart(2, "0")}
+                </span>
+              </div>
+            )}
+
+            {isBusy && (
+              <button
+                type="button"
+                onClick={onStop}
+                title="停止生成"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-red-500/18 text-red-400 transition-transform active:scale-90"
+              >
+                <Square size={13} fill="currentColor" strokeWidth={0} />
+              </button>
+            )}
+
+            {canSend ? (
+              <button
+                type="submit"
+                title="发送"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)] transition-transform duration-200 ease-[var(--ease-spring)] active:scale-90"
+              >
+                <ArrowUp size={17} strokeWidth={2.3} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!connected || !session || voiceState === "transcribing"}
+                onClick={handleToggleVoice}
+                aria-label="语音输入"
+                className={cn(
+                  "flex h-9 w-9 items-center justify-center rounded-full transition-all duration-200 active:scale-90 disabled:opacity-40",
+                  voiceState === "recording"
+                    ? "bg-red-500 text-white"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                )}
+              >
+                {voiceState === "transcribing" ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : voiceState === "recording" ? (
+                  <Square size={12.5} fill="currentColor" strokeWidth={0} />
+                ) : (
+                  <Mic size={19} strokeWidth={1.85} />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom inline toolbar (Desktop Only) */}
+        <div className="mt-2 hidden items-center justify-between gap-2 pt-1 md:flex">
           <div className="flex flex-wrap items-center gap-1.5">
             {/* Slash Commands & Cloud Skills Quick Button */}
             <button
@@ -987,7 +1378,7 @@ export function Composer({
                         <button
                           key={fam.id}
                           type="button"
-                          onClick={() => onSelectModel(`${fam.id}-${currentEffort.key}`)}
+                          onClick={() => onSelectModel(fam.hasEffort ? `${fam.id}-${currentEffort.key}` : fam.id)}
                           className={cn(
                             "flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-colors",
                             selected
@@ -1010,6 +1401,7 @@ export function Composer({
                   </div>
 
                   {/* Thinking Effort Slider */}
+                  {currentFamily.hasEffort && (
                   <div className="border-t border-[var(--border-subtle)] px-2 pt-2.5 pb-1">
                     <div className="mb-2.5 flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
@@ -1058,6 +1450,7 @@ export function Composer({
                       ))}
                     </div>
                   </div>
+                  )}
                 </div>
               )}
             </Popover>

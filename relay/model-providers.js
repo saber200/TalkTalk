@@ -23,7 +23,7 @@ export const OFFICIAL_API_PROVIDERS = {
     description: "直连 DeepSeek 官方接口，国内低延迟，支持 V4 Pro 与 V4.1 Flash；设备离线也能在手机上随时聊。",
     models: [
       { id: "deepseek:deepseek-v4-pro", rawModel: "deepseek-v4-pro", label: "DeepSeek V4 Pro (官方)", provider: "deepseek" },
-      { id: "deepseek:deepseek-v4.1-flash", rawModel: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (官方)", provider: "deepseek" },
+      { id: "deepseek:deepseek-flash", rawModel: "deepseek-flash", label: "DeepSeek V4.1 Flash (官方)", provider: "deepseek" },
     ],
   },
   glm: {
@@ -181,7 +181,21 @@ export function createModelProvidersManager({ dataDir }) {
   }
 
   function resolveApiModel(modelId) {
-    const id = String(modelId || "").trim();
+    let id = String(modelId || "").trim();
+    if (!id) return null;
+    // Strip accidental thinking-effort suffixes (e.g. deepseek:deepseek-v4.1-flash-medium)
+    if (id.includes(":")) {
+      id = id.replace(/-(low|medium|high)$/i, "");
+    }
+    // Compatibility aliases for legacy / renamed DeepSeek IDs
+    const ALIAS_MAP = {
+      "deepseek:deepseek-v4.1-flash": "deepseek:deepseek-flash",
+      "deepseek:deepseek-v4-flash": "deepseek:deepseek-flash",
+      "deepseek:deepseek-chat": "deepseek:deepseek-flash",
+      "deepseek:deepseek-reasoner": "deepseek:deepseek-v4-pro",
+    };
+    if (ALIAS_MAP[id]) id = ALIAS_MAP[id];
+
     for (const def of Object.values(OFFICIAL_API_PROVIDERS)) {
       const hit = def.models.find((m) => m.id === id);
       if (hit) {
