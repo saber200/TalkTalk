@@ -484,8 +484,81 @@ export function createCodexEngine() {
     killChildTree(child);
   }
 
-  async function summarize() {
-    return { supported: false };
+  async function summarize({ prompt, timeoutMs = 65_000 }) {
+    const binPath = resolveCodexBin();
+    if (!binPath) return { supported: false, ok: false, error: "codex 未安装" };
+    const auth = await checkLoginStatus(binPath);
+    if (!auth.loggedIn) return { supported: false, ok: false, error: "codex 未登录" };
+
+    const startTs = Date.now();
+    const outTmp = path.join(os.tmpdir(), `talktalk-codex-sum-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+    const args = [
+      "exec",
+      "--ephemeral",
+      "--skip-git-repo-check",
+      "-s",
+      "read-only",
+      "-o",
+      outTmp,
+      "-",
+    ];
+
+    return await new Promise((resolve) => {
+      let finished = false;
+      const done = (res) => {
+        if (finished) return;
+        finished = true;
+        try {
+          if (fs.existsSync(outTmp)) fs.unlinkSync(outTmp);
+        } catch {}
+        resolve(res);
+      };
+
+      const child = spawn(binPath, args, {
+        cwd: os.tmpdir(),
+        env: buildEnrichedEnv(),
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        shell: IS_WIN && /\.(cmd|bat)$/i.test(binPath),
+      });
+
+      try {
+        child.stdin.write(String(prompt || "").trim() + "\n");
+        child.stdin.end();
+      } catch {}
+
+      let errBuf = "";
+      const timer = setTimeout(() => {
+        killChildTree(child);
+        done({ supported: true, ok: false, error: "Codex AI 压缩超时（65s）" });
+      }, timeoutMs);
+
+      child.stderr.on("data", (c) => (errBuf += c.toString("utf8")));
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        done({ supported: true, ok: false, error: err.message });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+        let summary = "";
+        try {
+          if (fs.existsSync(outTmp)) {
+            summary = fs.readFileSync(outTmp, "utf8").trim();
+          }
+        } catch {}
+        if (code === 0 && summary.length >= 20) {
+          done({ supported: true, ok: true, summary, durationSec, engineId: id });
+        } else {
+          done({
+            supported: true,
+            ok: false,
+            error: (errBuf.trim() || `codex exited ${code}`).slice(0, 200),
+            durationSec,
+          });
+        }
+      });
+    });
   }
 
   function update({ onProgress, onDone }) {

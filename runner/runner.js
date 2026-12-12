@@ -668,7 +668,6 @@ function buildAntigravityCompressPrompt({ sourceTitle, sourceProject, messages, 
 function handleCompressContext(msg) {
   const reqId = msg.reqId;
   if (!reqId) return;
-  const startTs = Date.now();
   const prompt = buildAntigravityCompressPrompt({
     sourceTitle: msg.sourceTitle,
     sourceProject: msg.sourceProject,
@@ -676,73 +675,39 @@ function handleCompressContext(msg) {
     note: msg.note,
   });
 
-  const args = [
-    "--output-format",
-    "text",
-    "--disable-slash-commands",
-    "--effort",
-    "low",
-    "--print-timeout",
-    "65s",
-  ];
-  if (msg.model && typeof msg.model === "string" && msg.model.trim()) {
-    args.push("--model", msg.model.trim());
-  }
-  args.push(`-p=${prompt}`);
-
-  let finished = false;
-  const reply = (payload) => {
-    if (finished) return;
-    finished = true;
-    sendJson({ type: "compress_context_result", reqId, ...payload });
-  };
-
-  let child;
-  try {
-    child = spawn(AGY_BIN, args, {
-      cwd: os.tmpdir(),
-      env: buildAgyEnvForSlot(getActiveAgySlotId()),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: false,
+  engineRegistry
+    .summarizeWithBestEngine({ prompt, model: msg.model, timeoutMs: 65_000 })
+    .then((res) => {
+      if (res?.ok && res.summary) {
+        console.log(
+          `[runner] LLM context compression succeeded via ${res.engineId || "cli"} in ${res.durationSec || 0}s (${res.summary.length} chars)`
+        );
+        sendJson({
+          type: "compress_context_result",
+          reqId,
+          ok: true,
+          summary: res.summary,
+          durationSec: res.durationSec || 0,
+          engineId: res.engineId || "",
+        });
+      } else {
+        console.warn(`[runner] Local CLI context compression unavailable/failed: ${res?.error || "unknown"}`);
+        sendJson({
+          type: "compress_context_result",
+          reqId,
+          ok: false,
+          error: res?.error || "本机暂无可用 CLI 压缩引擎",
+        });
+      }
+    })
+    .catch((err) => {
+      sendJson({
+        type: "compress_context_result",
+        reqId,
+        ok: false,
+        error: err?.message || "压缩异常",
+      });
     });
-  } catch (err) {
-    reply({ ok: false, error: `启动压缩引擎失败: ${err.message}` });
-    return;
-  }
-
-  let outBuf = "";
-  let errBuf = "";
-  const guardTimer = setTimeout(() => {
-    try {
-      child.kill("SIGTERM");
-    } catch {}
-    reply({ ok: false, error: "AI 压缩超时（65s）" });
-  }, 65_000);
-
-  child.stdout.on("data", (c) => {
-    outBuf += c.toString("utf8");
-  });
-  child.stderr.on("data", (c) => {
-    errBuf += c.toString("utf8");
-  });
-  child.on("error", (err) => {
-    clearTimeout(guardTimer);
-    reply({ ok: false, error: `AI 压缩进程异常: ${err.message}` });
-  });
-  child.on("close", (code) => {
-    clearTimeout(guardTimer);
-    const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
-    const cleaned = outBuf.trim();
-    if (code === 0 && cleaned.length >= 20) {
-      console.log(`[runner] LLM context compression succeeded in ${durationSec}s (${cleaned.length} chars)`);
-      reply({ ok: true, summary: cleaned, durationSec });
-    } else {
-      const errText = errBuf.trim() || `agy exited with code ${code}`;
-      console.warn(`[runner] LLM context compression failed (${durationSec}s): ${errText.slice(0, 160)}`);
-      reply({ ok: false, error: errText.slice(0, 200), durationSec });
-    }
-  });
 }
 
 function parseSkillFrontmatter(filePath, fallbackName) {
@@ -1779,101 +1744,33 @@ function runTask(msg) {
     effectiveUserText = `[调用云端统一托管技能：${cloudSkill.name}（分类：${cloudSkill.category || "自建技能"}）]\n请先调用 read_file 读取以下从云端同步的最新 SKILL.md 规范并严格执行：\n- ${localCloudSkillPath}\n\n[老板的具体任务]\n${taskBody}${attachmentNote}`;
   }
 
-  // Pluggable OpenCode / Codex / Claude Code CLI execution path
+  // Unified Pluggable CLI Engine Execution Path (Antigravity / OpenCode / Codex / Claude Code)
   const targetEngine = engineRegistry.resolveEngineForTask({ engineId, model, apiProviderConfig });
-  if (targetEngine && (targetEngine.id === "opencode" || targetEngine.id === "codex" || targetEngine.id === "claude")) {
-    const isCodex = targetEngine.id === "codex";
-    const isClaude = targetEngine.id === "claude";
-    const sessionField = isCodex ? "codexSessionId" : isClaude ? "claudeSessionId" : "opencodeSessionId";
-    const existingSubSid = entry[sessionField] || null;
-    const subPrompt = buildPrompt({
-      bot,
-      sessionKind: kind,
-      userText: effectiveUserText,
-      recalledContext,
-      senderLabel: senderLabel || "老板",
-      missedMessages,
-      totalMissedCount,
-      hasExistingConversation: Boolean(existingSubSid),
-      lastInvokedBotId,
-      projectName: project || "",
-      effectiveCwd,
-    });
-
-    const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
-    const engineLabel = isCodex ? "Codex" : isClaude ? "Claude Code" : "OpenCode";
-    const modelLabel = apiProviderConfig?.label || model || engineLabel;
-    sendJson({
-      type: "task_status",
-      taskId,
-      statusText:
-        syncCount > 0
-          ? `${NODE_NAME} (${engineLabel} · ${modelLabel}) 已接力 ${syncCount} 条上下文，正在执行...`
-          : `${NODE_NAME} (${engineLabel} · ${modelLabel}) 正在唤醒 ${displayActor}...`,
-    });
-
-    const handle = targetEngine.runTurn({
-      taskId,
-      model,
-      prompt: subPrompt,
-      cwd: effectiveCwd,
-      sessionId: existingSubSid,
-      apiProviderConfig,
-      envExtra: effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {},
-      onSessionId: (sid) => {
-        if (!sid) return;
-        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, claudeSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
-        if (cur[sessionField] !== sid) {
-          sessions[sessionKey] = { ...cur, [sessionField]: sid };
-          saveSessions();
-        }
-      },
-      onStatus: (statusText) => {
-        sendJson({ type: "task_status", taskId, statusText });
-      },
-      onThinking: (thinking) => {
-        sendJson({ type: "task_thinking", taskId, thinking });
-      },
-      onDelta: (delta) => {
-        sendJson({ type: "task_delta", taskId, delta, statusText: "" });
-      },
-      onDone: ({ text, durationSec }) => {
-        runningChildren.delete(taskId);
-        const cur = sessions[sessionKey] || { conversationId: null, opencodeSessionId: null, codexSessionId: null, lastSeenSeq: 0, lastInvokedBotId: null };
-        const nextSeq = typeof targetSeq === "number" && targetSeq > (cur.lastSeenSeq || 0) ? targetSeq : cur.lastSeenSeq || 0;
-        sessions[sessionKey] = {
-          ...cur,
-          lastSeenSeq: nextSeq,
-          lastInvokedBotId: kind === "workspace" ? (bot ? bot.id : null) : cur.lastInvokedBotId,
-        };
-        saveSessions();
-        syncCursorsToRelay();
-        uploadReferencedDocsFromText(text).catch(() => {});
-        sendJson({
-          type: "task_done",
-          taskId,
-          text,
-          durationSec,
-        });
-        finishSessionTask(sessionKey, kind, displayActor);
-      },
-      onError: (errMsg) => {
-        runningChildren.delete(taskId);
-        sendJson({ type: "task_error", taskId, error: errMsg });
-        if (isClaude) {
-          reportCliEngineStatus("claude").catch(() => {});
-        }
-        finishSessionTask(sessionKey, kind, displayActor);
-      },
-    });
-    if (handle?.child || typeof handle?.cancel === "function") {
-      runningChildren.set(taskId, handle.child || handle);
-    }
+  if (!targetEngine) {
+    sendJson({ type: "task_error", taskId, error: "未找到任何可用的本机执行引擎插槽" });
+    finishSessionSlot(sessionKey, taskId, kind, displayActor);
     return;
   }
 
-  // Pass built-in slash commands (/plan, /boost, /goal, etc.) raw at the start so agy expands them natively
-  const isBuiltinSlashCommand = !localCloudSkillPath && /^\/[^\s/]+/.test(effectiveUserText);
+  const SESSION_FIELD_BY_ENGINE = {
+    antigravity: "conversationId",
+    opencode: "opencodeSessionId",
+    codex: "codexSessionId",
+    claude: "claudeSessionId",
+  };
+  const ENGINE_LABEL_BY_ID = {
+    antigravity: "",
+    opencode: "OpenCode",
+    codex: "Codex",
+    claude: "Claude Code",
+  };
+
+  const sessionField = SESSION_FIELD_BY_ENGINE[targetEngine.id] || "conversationId";
+  const existingEngineSid = entry[sessionField] || null;
+  const isAgy = targetEngine.id === "antigravity";
+
+  // Pass built-in slash commands (/plan, /boost, /goal, etc.) raw at the start only when running native agy
+  const isBuiltinSlashCommand = isAgy && !localCloudSkillPath && /^\/[^\s/]+/.test(effectiveUserText);
   const prompt = isBuiltinSlashCommand
     ? effectiveUserText
     : buildPrompt({
@@ -1884,327 +1781,138 @@ function runTask(msg) {
         senderLabel: senderLabel || "老板",
         missedMessages,
         totalMissedCount,
-        hasExistingConversation: Boolean(existingConvId),
+        hasExistingConversation: Boolean(existingEngineSid),
         lastInvokedBotId,
         projectName: project || "",
         effectiveCwd,
       });
 
-  const args = [
-    "--model",
-    model || bot?.defaultModel || "gemini-4-neon-medium",
-    "--output-format",
-    "stream-json",
-  ];
-  if (AGY_MODE) {
-    args.push("--mode", AGY_MODE);
-  }
-  if (AGY_SKIP_PERMISSIONS) {
-    args.push("--dangerously-skip-permissions");
-  }
-  if (existingConvId) {
-    args.push("--conversation", existingConvId);
-  }
-  args.push(`-p=${prompt}`);
-
   const syncCount = Array.isArray(missedMessages) ? missedMessages.length : 0;
+  const engineTag = ENGINE_LABEL_BY_ID[targetEngine.id] || "";
+  const modelLabel = apiProviderConfig?.label || model || engineTag;
+  const prefixLabel = engineTag ? `${NODE_NAME} (${engineTag}${modelLabel && modelLabel !== engineTag ? ` · ${modelLabel}` : ""})` : NODE_NAME;
+
   sendJson({
     type: "task_status",
     taskId,
     statusText:
       syncCount > 0
-        ? `${NODE_NAME} 已接力 ${syncCount} 条上下文，正在唤醒 ${displayActor}...`
-        : `${NODE_NAME} 正在唤醒 ${displayActor}...`,
+        ? `${prefixLabel} 已接力 ${syncCount} 条上下文，正在唤醒 ${displayActor}...`
+        : `${prefixLabel} 正在唤醒 ${displayActor}...`,
   });
 
   const startTs = Date.now();
-  const activeSlotId = getActiveAgySlotId();
-  const child = spawn(AGY_BIN, args, {
+  let partialTextAcc = "";
+
+  const handle = targetEngine.runTurn({
+    taskId,
+    model: model || bot?.defaultModel || "gemini-4-neon-medium",
+    prompt,
     cwd: effectiveCwd,
-    env: {
-      ...buildAgyEnvForSlot(activeSlotId),
-      ...(effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {}),
+    sessionId: existingEngineSid,
+    apiProviderConfig,
+    displayActor,
+    envExtra: effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {},
+    onSessionId: (sid) => {
+      if (!sid) return;
+      const cur = sessions[sessionKey] || {
+        conversationId: null,
+        opencodeSessionId: null,
+        codexSessionId: null,
+        claudeSessionId: null,
+        lastSeenSeq: 0,
+        lastInvokedBotId: null,
+      };
+      if (cur[sessionField] !== sid) {
+        sessions[sessionKey] = { ...cur, [sessionField]: sid };
+        saveSessions();
+      }
     },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-    shell: false,
-  });
-
-  runningChildren.set(taskId, child);
-
-  let stdoutBuf = "";
-  let stderrBuf = "";
-  let textAcc = "";
-  let doneSent = false;
-
-  // Live transcript.jsonl tailer for streaming model thinking steps
-  let trackedConvId = existingConvId || null;
-  let transcriptPath = trackedConvId
-    ? path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", trackedConvId, ".system_generated", "logs", "transcript.jsonl")
-    : "";
-  let transcriptOffset = 0;
-  if (transcriptPath && fs.existsSync(transcriptPath)) {
-    try {
-      transcriptOffset = fs.statSync(transcriptPath).size || 0;
-    } catch {}
-  }
-  let transcriptLineRem = "";
-  const seenThinkingSteps = new Set();
-
-  const pollTranscriptThinking = () => {
-    if (!trackedConvId) return;
-    if (!transcriptPath) {
-      transcriptPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", trackedConvId, ".system_generated", "logs", "transcript.jsonl");
-    }
-    if (!fs.existsSync(transcriptPath)) return;
-    let statSize = 0;
-    try {
-      statSize = fs.statSync(transcriptPath).size || 0;
-    } catch {
-      return;
-    }
-    if (statSize <= transcriptOffset) return;
-    const toRead = Math.min(statSize - transcriptOffset, 256 * 1024);
-    const buf = Buffer.alloc(toRead);
-    let fd = null;
-    try {
-      fd = fs.openSync(transcriptPath, "r");
-      const bytesRead = fs.readSync(fd, buf, 0, toRead, transcriptOffset);
-      transcriptOffset += bytesRead;
-      const chunkStr = transcriptLineRem + buf.toString("utf8", 0, bytesRead);
-      const lines = chunkStr.split(/\r?\n/);
-      transcriptLineRem = lines.pop() || "";
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed || !trimmed.startsWith("{")) continue;
-        let obj;
-        try {
-          obj = JSON.parse(trimmed);
-        } catch {
-          continue;
-        }
-        const stepKey = `${obj.step_index ?? ""}:${obj.created_at ?? ""}`;
-        if (typeof obj.thinking === "string" && obj.thinking.trim() && !seenThinkingSteps.has(stepKey)) {
-          seenThinkingSteps.add(stepKey);
-          const parts = [obj.thinking.trim()];
-          if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
-            const toolNames = obj.tool_calls
-              .map((t) => t?.name || t?.tool_name || "")
-              .filter(Boolean)
-              .slice(0, 4);
-            if (toolNames.length > 0) {
-              parts.push(`→ 执行动作：${toolNames.join("、")}`);
-            }
-          }
-          sendJson({
-            type: "task_thinking",
-            taskId,
-            delta: parts.join("\n") + "\n\n",
-          });
-        }
-      }
-    } catch {
-      // ignore transient read lock
-    } finally {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch {}
-      }
-    }
-  };
-
-  let thinkingPollTimer = setInterval(pollTranscriptThinking, 600);
-  const stopThinkingTail = () => {
-    try { pollTranscriptThinking(); } catch {}
-    if (thinkingPollTimer) {
-      clearInterval(thinkingPollTimer);
-      thinkingPollTimer = null;
-    }
-  };
-
-  const saveConvId = (cid) => {
-    if (!cid) return;
-    if (!trackedConvId) {
-      trackedConvId = cid;
-      transcriptPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs", "transcript.jsonl");
-      transcriptOffset = 0;
-    }
-    if (!sessions[sessionKey]) sessions[sessionKey] = { conversationId: cid, lastSeenSeq: 0 };
-    if (sessions[sessionKey].conversationId !== cid) {
-      sessions[sessionKey].conversationId = cid;
-      saveSessions();
-    }
-  };
-
-  const finishDone = (finalText, durationSec) => {
-    if (doneSent) return;
-    doneSent = true;
-    stopThinkingTail();
-    runningChildren.delete(taskId);
-    if (!sessions[sessionKey]) {
-      sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0, lastInvokedBotId: null, turnsSinceCompact: 0, lastCompactAt: 0 };
-    }
-    sessions[sessionKey].turnsSinceCompact = Number(sessions[sessionKey].turnsSinceCompact || 0) + 1;
-    if (typeof targetSeq === "number") {
-      if (targetSeq > (sessions[sessionKey].lastSeenSeq || 0)) {
-        sessions[sessionKey].lastSeenSeq = targetSeq;
-      }
-      if (kind === "workspace") {
-        sessions[sessionKey].lastInvokedBotId = bot ? bot.id : null;
-      }
-    }
-    saveSessions();
-    const resolvedFinalText = finalText || textAcc || "（无文本输出）";
-    uploadReferencedDocsFromText(resolvedFinalText);
-    const wallSec = Math.max(0.1, (Date.now() - startTs) / 1000);
-    const safeDurationSec =
-      typeof durationSec === "number" && durationSec > 0 && durationSec <= wallSec * 3 + 30
-        ? durationSec
-        : wallSec;
-    sendJson({
-      type: "task_done",
-      taskId,
-      text: resolvedFinalText,
-      durationSec: safeDurationSec,
-    });
-    finishSessionSlot(sessionKey, taskId, kind, displayActor);
-  };
-
-  const finishInterrupted = (partialText) => {
-    if (doneSent) return;
-    doneSent = true;
-    stopThinkingTail();
-    runningChildren.delete(taskId);
-    supersededTasks.delete(taskId);
-    sendJson({
-      type: "task_interrupted",
-      taskId,
-      text: partialText || textAcc || "",
-      durationSec: (Date.now() - startTs) / 1000,
-    });
-    finishSessionSlot(sessionKey, taskId, kind, displayActor);
-  };
-
-  const finishError = (errText) => {
-    if (doneSent) return;
-    if (supersededTasks.has(taskId)) {
-      finishInterrupted(textAcc);
-      return;
-    }
-    doneSent = true;
-    stopThinkingTail();
-    runningChildren.delete(taskId);
-    console.warn(`[runner] task ${taskId.slice(0, 8)} error: ${String(errText || "").slice(0, 400)}`);
-    sendJson({
-      type: "task_error",
-      taskId,
-      error: errText,
-    });
-    finishSessionSlot(sessionKey, taskId, kind, displayActor);
-  };
-
-  const handleLine = (line) => {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith("{")) return;
-    let ev;
-    try {
-      ev = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-
-    if (ev.event === "init" && ev.conversation_id) {
-      saveConvId(ev.conversation_id);
-      sendJson({ type: "task_status", taskId, statusText: `${displayActor} 思考中...` });
-      return;
-    }
-
-    if (ev.event === "step_update" && ev.step_update) {
-      const su = ev.step_update;
-      if (su.conversation_id) saveConvId(su.conversation_id);
-      if (su.step_type === "agent_response") {
-        if (su.text_delta) {
-          textAcc += su.text_delta;
-          sendJson({ type: "task_delta", taskId, delta: su.text_delta, statusText: "" });
-        }
-      } else if (su.step_type && su.step_type !== "user_input") {
-        const label = describeStepType(su.tool_name || su.step_type);
-        if (label) sendJson({ type: "task_status", taskId, statusText: label });
-      }
-      return;
-    }
-
-    if (ev.event === "result" && ev.result) {
-      const r = ev.result;
-      if (r.conversation_id) saveConvId(r.conversation_id);
-      if (r.status && r.status !== "SUCCESS") {
-        const errMsg = String(r.error || r.response || `agy status: ${r.status}`);
-        if (existingConvId && /conversation|not found|invalid/i.test(errMsg)) {
-          sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
-          saveSessions();
-          syncCursorsToRelay();
-        }
-        finishError(errMsg);
-      } else {
-        const finalResp = (r.response || textAcc || "").trim();
-        if (!finalResp && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
-          const deniedList = r.denied_actions
-            .map((a) => a.display_name || a.action || "unknown")
-            .join(", ");
-          console.warn(`[runner] task ${taskId.slice(0, 8)} denied_actions: ${deniedList}`);
-          finishError(
-            `工具权限被 agy 拦截（${deniedList}），非交互模式无法弹窗审批。请确认 Runner 已开启 --dangerously-skip-permissions 或检查 settings.json 权限配置。`
-          );
-          return;
-        }
-        if (!finalResp && stderrBuf.trim()) {
-          console.warn(`[runner] task ${taskId.slice(0, 8)} empty response; stderr: ${stderrBuf.trim().slice(-500)}`);
-        }
-        finishDone(r.response || textAcc, r.duration_seconds);
-      }
-    }
-  };
-
-  child.stdout.on("data", (chunk) => {
-    stdoutBuf += chunk.toString("utf8");
-    let nl;
-    while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
-      const line = stdoutBuf.slice(0, nl);
-      stdoutBuf = stdoutBuf.slice(nl + 1);
-      handleLine(line);
-    }
-  });
-
-  child.stderr.on("data", (chunk) => {
-    stderrBuf += chunk.toString("utf8");
-    if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
-  });
-
-  child.on("error", (err) => {
-    finishError(`无法启动 ${AGY_BIN}: ${err.message}`);
-  });
-
-  child.on("close", (code, signal) => {
-    if (stdoutBuf.trim()) handleLine(stdoutBuf);
-    if (doneSent) return;
-    if (supersededTasks.has(taskId)) {
-      finishInterrupted(textAcc);
-      return;
-    }
-    if (signal === "SIGTERM" || signal === "SIGKILL") {
-      finishDone(textAcc ? `${textAcc}\n\n（已手动停止）` : "（已停止生成）");
-      return;
-    }
-    if (code === 0) {
-      finishDone(textAcc);
-    } else {
-      if (existingConvId && /conversation|not found|invalid/i.test(stderrBuf)) {
-        sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
+    onResetSession: () => {
+      if (sessions[sessionKey]) {
+        sessions[sessionKey][sessionField] = null;
+        if (isAgy) sessions[sessionKey].lastSeenSeq = 0;
         saveSessions();
         syncCursorsToRelay();
       }
-      finishError(stderrBuf.trim() || `agy 退出码 ${code}`);
-    }
+    },
+    onStatus: (statusText) => {
+      sendJson({ type: "task_status", taskId, statusText });
+    },
+    onThinking: (delta) => {
+      if (!delta) return;
+      sendJson({ type: "task_thinking", taskId, delta });
+    },
+    onDelta: (delta) => {
+      if (!delta) return;
+      partialTextAcc += delta;
+      sendJson({ type: "task_delta", taskId, delta, statusText: "" });
+    },
+    onDone: ({ text, durationSec }) => {
+      runningChildren.delete(taskId);
+      if (supersededTasks.has(taskId)) {
+        supersededTasks.delete(taskId);
+        sendJson({
+          type: "task_interrupted",
+          taskId,
+          text: text || partialTextAcc || "",
+          durationSec: (Date.now() - startTs) / 1000,
+        });
+        finishSessionSlot(sessionKey, taskId, kind, displayActor);
+        return;
+      }
+      const cur = sessions[sessionKey] || {
+        conversationId: null,
+        opencodeSessionId: null,
+        codexSessionId: null,
+        claudeSessionId: null,
+        lastSeenSeq: 0,
+        lastInvokedBotId: null,
+      };
+      const nextSeq = typeof targetSeq === "number" && targetSeq > (cur.lastSeenSeq || 0) ? targetSeq : cur.lastSeenSeq || 0;
+      sessions[sessionKey] = {
+        ...cur,
+        turnsSinceCompact: Number(cur.turnsSinceCompact || 0) + 1,
+        lastSeenSeq: nextSeq,
+        lastInvokedBotId: kind === "workspace" ? (bot ? bot.id : null) : cur.lastInvokedBotId,
+      };
+      saveSessions();
+      syncCursorsToRelay();
+      const resolvedFinalText = text || partialTextAcc || "（无文本输出）";
+      Promise.resolve(uploadReferencedDocsFromText(resolvedFinalText)).catch(() => {});
+      sendJson({
+        type: "task_done",
+        taskId,
+        text: resolvedFinalText,
+        durationSec: typeof durationSec === "number" && durationSec > 0 ? durationSec : Math.max(0.1, (Date.now() - startTs) / 1000),
+      });
+      finishSessionSlot(sessionKey, taskId, kind, displayActor);
+    },
+    onError: (errMsg, partialFromEngine = "") => {
+      runningChildren.delete(taskId);
+      if (supersededTasks.has(taskId)) {
+        supersededTasks.delete(taskId);
+        sendJson({
+          type: "task_interrupted",
+          taskId,
+          text: partialFromEngine || partialTextAcc || "",
+          durationSec: (Date.now() - startTs) / 1000,
+        });
+        finishSessionSlot(sessionKey, taskId, kind, displayActor);
+        return;
+      }
+      console.warn(`[runner] task ${taskId.slice(0, 8)} (${targetEngine.id}) error: ${String(errMsg || "").slice(0, 400)}`);
+      sendJson({ type: "task_error", taskId, error: errMsg });
+      if (targetEngine.id === "claude") {
+        reportCliEngineStatus("claude").catch(() => {});
+      }
+      finishSessionSlot(sessionKey, taskId, kind, displayActor);
+    },
   });
+
+  if (handle?.child || typeof handle?.cancel === "function") {
+    runningChildren.set(taskId, handle.child || handle);
+  }
 }
 
 let pairingInFlight = false;
@@ -2422,78 +2130,16 @@ function scanIdeActiveConversations() {
   return out.slice(0, 30);
 }
 
-const agyAdapter = {
-  id: "antigravity",
-  name: "Antigravity (agy)",
-  optional: true,
-  installCmd: "Antigravity 官方安装包自带 agy CLI",
-  description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
-  detect: () =>
-    new Promise((resolve) => {
-      const proc = spawn(AGY_BIN, ["--version"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        shell: false,
-      });
-      let out = "";
-      let err = "";
-      proc.stdout.on("data", (d) => (out += d.toString("utf8")));
-      proc.stderr.on("data", (d) => (err += d.toString("utf8")));
-      proc.on("error", () => {
-        resolve({
-          engineId: "antigravity",
-          name: "Antigravity (agy)",
-          optional: true,
-          installCmd: "Antigravity 官方安装包自带 agy CLI",
-          description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
-          installed: false,
-          version: "",
-          binPath: AGY_BIN,
-          lastOutput: "未检测到官方 agy CLI（可选）",
-        });
-      });
-      proc.on("close", (code) => {
-        const ver = (out || err || "").trim().split(/\r?\n/)[0] || "";
-        resolve({
-          engineId: "antigravity",
-          name: "Antigravity (agy)",
-          optional: true,
-          installCmd: "Antigravity 官方安装包自带 agy CLI",
-          description: "Google Antigravity 官方 CLI：提供 Gemini 4 全系模型与原生本机工具/浏览器能力。",
-          installed: code === 0,
-          version: code === 0 ? ver : "",
-          binPath: AGY_BIN,
-          lastOutput: ver || (code === 0 ? "已就绪" : `退出码 ${code}`),
-        });
-      });
-    }),
-  listModels: () => ["gemini-*"],
-  runTurn: () => ({ child: null, cancel: () => {} }),
-  cancel: () => {},
-  summarize: async () => ({ supported: true }),
-  update: ({ onProgress, onDone }) => {
-    onProgress?.("正在后台静默检查官方 Antigravity CLI 更新...");
-    const child = spawn(AGY_BIN, ["update"], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: false,
-    });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d.toString("utf8")));
-    child.stderr.on("data", (d) => (err += d.toString("utf8")));
-    child.on("error", (e) => onDone?.({ ok: false, summary: `静默更新失败：${e.message}` }));
-    child.on("close", (code) => {
-      const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
-      onDone?.({
-        ok: code === 0,
-        summary: summary || (code === 0 ? "已是最新版本" : `退出码 ${code}`),
-      });
-    });
+const engineRegistry = createEngineRegistry({
+  agyOptions: {
+    agyBin: AGY_BIN,
+    agyMode: AGY_MODE,
+    agySkipPermissions: AGY_SKIP_PERMISSIONS,
+    getActiveSlotId: getActiveAgySlotId,
+    buildEnvForSlot: buildAgyEnvForSlot,
+    describeStepType,
   },
-};
-
-const engineRegistry = createEngineRegistry({ agyAdapter });
+});
 
 async function reportCliEngineStatus(targetEngineId = null, opts = {}) {
   const list = targetEngineId

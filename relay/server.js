@@ -1687,18 +1687,38 @@ function getClaudeModelsFromRunners() {
 }
 
 function getDynamicEnabledModels() {
-  const list = [...providersMgr.getEnabledModels()];
+  let baseModels = [...providersMgr.getEnabledModels()];
+
+  // If online runners have finished probing and NONE of them has Antigravity (`agy`) installed,
+  // auto-hide Antigravity models when other engines/APIs are available (true zero-coupling for non-agy users).
+  const onlineRunners = Array.from(runners.values());
+  const probedAgyRunners = onlineRunners.filter(
+    (r) => engineStatusByNode[r.nodeId]?.antigravity !== undefined
+  );
+  const anyAgyInstalled = probedAgyRunners.some(
+    (r) => engineStatusByNode[r.nodeId]?.antigravity?.installed
+  );
+
+  const extraModels = [];
   if (hasAnyOnlineRunnerWithEngine("codex")) {
     const dynamic = getCodexModelsFromRunners();
     const codexModels = dynamic.length ? dynamic : CODEX_CLI_MODELS;
     for (const m of codexModels) {
-      list.push(m);
+      extraModels.push(m);
     }
   }
   for (const m of getClaudeModelsFromRunners()) {
-    list.push(m);
+    extraModels.push(m);
   }
-  return list;
+
+  if (probedAgyRunners.length > 0 && !anyAgyInstalled) {
+    const nonAgy = baseModels.filter((m) => m.provider !== "antigravity");
+    if (nonAgy.length + extraModels.length > 0) {
+      baseModels = nonAgy;
+    }
+  }
+
+  return [...baseModels, ...extraModels];
 }
 
 function broadcastProvidersAndModels() {
@@ -1943,6 +1963,128 @@ const pendingCompressRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
 
+function buildStructuredCompressPrompt({ sourceTitle, sourceProject, messages, note }) {
+  const transcriptLines = (Array.isArray(messages) ? messages : []).map((m, idx) => {
+    const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
+    const text = String(m.text || "").trim();
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    const attPart =
+      atts.length > 0
+        ? ` [附带 ${atts.length} 张图片: ${atts.map((a) => a.filename || "image").join(", ")}]`
+        : "";
+    return `[#${idx + 1} ${speaker}]\n${text}${attPart}`;
+  });
+  let transcript = transcriptLines.join("\n\n");
+  if (transcript.length > 24000) {
+    transcript = `${transcript.slice(0, 6000)}\n\n...（中段较早记录已省略，保留首尾高信号上下文）...\n\n${transcript.slice(-17000)}`;
+  }
+  const focusBlock = note
+    ? `\n【高优保真焦点（特别附言）】\n${note}\n你必须确保与上述焦点直接相关的所有细节、决定、数字、路径和约束被完整保留，不可遗漏。\n`
+    : "";
+  return [
+    "你是 TalkTalk 的专业上下文压缩引擎。你的任务是将下面的对话记录蒸馏为一份高密度结构化交接单，交给下一轮 AI 助理无缝接力。",
+    "严格规则：",
+    "1. 严禁输出任何寒暄或解释性废话，直接输出交接单正文。",
+    "2. 必须使用简洁的中文 Markdown，按以下 6 个固定小节组织（无内容的小节可写「无」或省略，绝不编造）：",
+    "   - **1. 任务目标**",
+    "   - **2. 已完成进展**",
+    "   - **3. 关键事实与上下文**",
+    "   - **4. 踩坑与已修问题**",
+    "   - **5. 红线与偏好约束**",
+    "   - **6. 下一步待办**",
+    "3. 总字数控制在 600–1600 中文字之间，保留具体文件名、参数、数字、报错原文和因果逻辑。",
+    focusBlock,
+    `【来源信息】会话：${sourceTitle || "未命名会话"}${sourceProject ? ` · 项目：${sourceProject}` : ""} · 共 ${Array.isArray(messages) ? messages.length : 0} 条有效消息`,
+    "",
+    "【原始对话记录】",
+    transcript,
+  ].join("\n");
+}
+
+function getCloudCompressApiConfig() {
+  const ds = providersMgr.getProviderRawConfig("deepseek");
+  if (ds?.apiKey && String(ds.apiKey).trim()) {
+    return {
+      providerName: "DeepSeek 官方云端压缩",
+      baseUrl: (ds.baseUrl || "https://api.deepseek.com/v1").replace(/\/+$/, ""),
+      apiKey: ds.apiKey.trim(),
+      model: "deepseek-flash",
+    };
+  }
+  const glm = providersMgr.getProviderRawConfig("glm");
+  if (glm?.apiKey && String(glm.apiKey).trim()) {
+    return {
+      providerName: "智谱 GLM 官方云端压缩",
+      baseUrl: (glm.baseUrl || "https://open.bigmodel.cn/api/paas/v4").replace(/\/+$/, ""),
+      apiKey: glm.apiKey.trim(),
+      model: "glm-5.3-flash",
+    };
+  }
+  return null;
+}
+
+async function compressViaCloudOfficialApi(payload) {
+  const apiCfg = getCloudCompressApiConfig();
+  if (!apiCfg) {
+    return { ok: false, error: "未配置云端官方 API Key（DeepSeek / GLM）" };
+  }
+  const t0 = Date.now();
+  const prompt = buildStructuredCompressPrompt(payload);
+  const resp = await fetch(`${apiCfg.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiCfg.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: apiCfg.model,
+      temperature: 0.2,
+      messages: [{ role: "user", content: prompt }],
+      stream: false,
+    }),
+    signal: AbortSignal.timeout(55_000),
+  });
+  if (!resp.ok) {
+    const errTxt = await resp.text().catch(() => "");
+    return { ok: false, error: `云端压缩 HTTP ${resp.status}: ${errTxt.slice(0, 120)}` };
+  }
+  const data = await resp.json();
+  const summary = String(data?.choices?.[0]?.message?.content || "").trim();
+  if (summary.length < 20) {
+    return { ok: false, error: "云端压缩返回内容过短" };
+  }
+  return {
+    ok: true,
+    summary,
+    durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+    via: apiCfg.providerName,
+  };
+}
+
+async function compressContextUnified(runner, payload) {
+  let runnerErr = "";
+  if (runner) {
+    try {
+      const res = await requestRunnerCompress(runner, payload);
+      if (res && res.ok && String(res.summary || "").trim()) {
+        return res;
+      }
+      runnerErr = res?.error || "本机 CLI 压缩未返回结果";
+    } catch (err) {
+      runnerErr = err?.message || "本机 CLI 压缩失败";
+    }
+  }
+  const cloudRes = await compressViaCloudOfficialApi(payload).catch((e) => ({
+    ok: false,
+    error: e?.message || "云端压缩异常",
+  }));
+  if (cloudRes?.ok) return cloudRes;
+  return {
+    ok: false,
+    error: [runnerErr, cloudRes?.error].filter(Boolean).join("；") || "无可用 AI 压缩引擎",
+  };
+}
+
 function requestRunnerCompress(runner, payload, timeoutMs = 68_000) {
   return new Promise((resolve, reject) => {
     const reqId = crypto.randomUUID();
@@ -2032,7 +2174,8 @@ function runSessionCompact({
   }
 
   const compressRunner = pickCompressRunner(nodeId || sess.nodeId || null);
-  if (!compressRunner) {
+  const cloudApiCfg = getCloudCompressApiConfig();
+  if (!compressRunner && !cloudApiCfg) {
     if (!autoTriggered) {
       const errMsg = appendMessage(sess.id, {
         id: crypto.randomUUID(),
@@ -2042,7 +2185,7 @@ function runSessionCompact({
         botId: bot ? bot.id : null,
         botName: bot ? bot.name : "工作台",
         error: true,
-        text: "⚠️ 当前没有支持 AI 语义压缩的在线设备（请重启本机 TalkTalk 桌面端以启用新版压缩引擎）。",
+        text: "⚠️ 当前没有在线的本地 CLI 引擎，也未配置云端 DeepSeek/GLM API Key，暂时无法执行 AI 结构化压缩。",
         createdAt: Date.now(),
       });
       broadcastClients({ type: "message_new", message: errMsg });
@@ -2053,6 +2196,7 @@ function runSessionCompact({
   activeAutoCompactSessions.add(sess.id);
   const startTs = Date.now();
   const statusMsgId = crypto.randomUUID();
+  const compressActorName = compressRunner ? compressRunner.nodeName : cloudApiCfg.providerName;
   const statusMsg = appendMessage(sess.id, {
     id: statusMsgId,
     sessionId: sess.id,
@@ -2063,15 +2207,15 @@ function runSessionCompact({
     text: "",
     streaming: true,
     statusText: autoTriggered
-      ? `上下文已达 ${thresholdPct}% 上限，${compressRunner.nodeName} 正在自动生成 Antigravity 结构化压缩摘要...`
-      : `${compressRunner.nodeName} 正在用 AI 生成 Antigravity 结构化压缩摘要（${extracted.valid.length} 条对话）...`,
+      ? `上下文已达 ${thresholdPct}% 上限，${compressActorName} 正在自动生成结构化压缩摘要...`
+      : `${compressActorName} 正在用 AI 生成结构化压缩摘要（${extracted.valid.length} 条对话）...`,
     createdAt: startTs,
   });
   broadcastClients({ type: "message_new", message: statusMsg });
 
   (async () => {
     try {
-      const res = await requestRunnerCompress(compressRunner, {
+      const res = await compressContextUnified(compressRunner, {
         sourceTitle: sess.title || "未命名会话",
         sourceProject: sess.project || null,
         messages: extracted.valid.map((m) => ({
@@ -2944,7 +3088,7 @@ function handleRunnerEvent(runner, msg) {
       updatedAt: Date.now(),
     };
     broadcastEngineStatus();
-    if (msg.engineId === "codex" || msg.engineId === "claude") {
+    if (msg.engineId === "codex" || msg.engineId === "claude" || msg.engineId === "antigravity") {
       broadcastProvidersAndModels();
     }
     return;
@@ -3700,14 +3844,15 @@ function handleClientEvent(ws, user, msg) {
         compressed = buildVerbatimHandoff(sourceSess, extracted, note);
       } else {
         const compressRunner = pickCompressRunner(msg.nodeId || sourceSess.nodeId || null);
-        if (compressRunner) {
+        const cloudApiCfg = getCloudCompressApiConfig();
+        if (compressRunner || cloudApiCfg) {
           safeSend(ws, {
             type: "toast",
             level: "info",
             text: `正在用 AI 生成结构化交接单（${extracted.valid.length} 条对话）...`,
           });
           try {
-            const res = await requestRunnerCompress(compressRunner, {
+            const res = await compressContextUnified(compressRunner, {
               sourceTitle: sourceSess.title || "未命名会话",
               sourceProject: sourceSess.project || null,
               messages: extracted.valid.map((m) => ({
