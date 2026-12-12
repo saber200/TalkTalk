@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  ArrowLeftRight,
   Bell,
   Briefcase,
   Check,
@@ -17,6 +18,7 @@ import {
   Mic,
   Monitor,
   Moon,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -46,6 +48,7 @@ import type {
   CliEngineStatus,
   ModelInfo,
   ModelProviderInfo,
+  NodeAccountsState,
   ProjectInfo,
   RunnerNode,
   SessionInfo,
@@ -65,6 +68,8 @@ interface SettingsDialogProps {
   onSelectModel: (id: string) => void;
   providers: ModelProviderInfo[];
   engineStatusByNode: Record<string, Record<string, CliEngineStatus>>;
+  accountsByNode?: Record<string, NodeAccountsState>;
+  activeAgyEmail?: string | null;
   nodes: RunnerNode[];
   projectsByNode: Record<string, ProjectInfo[]>;
   activeDeviceId: string;
@@ -72,6 +77,9 @@ interface SettingsDialogProps {
     string,
     { ok: boolean; latencyMs?: number | null; error?: string; testing?: boolean }
   >;
+  onSwitchGlobalAgyAccount?: (email: string) => void;
+  onRefreshAllAccounts?: () => void;
+  onAddAccount?: (nodeId: string) => void;
   onUpdateProvider: (payload: {
     providerId: string;
     enabled?: boolean;
@@ -225,6 +233,81 @@ function SettingSelect<T extends string>({
   );
 }
 
+function agyQuotaTone(pct: number | null): string {
+  if (pct === null) return "bg-stone-400";
+  if (pct >= 50) return "bg-emerald-500";
+  if (pct >= 20) return "bg-amber-500";
+  return "bg-red-500";
+}
+
+function parseAgyResetDate(raw?: string | null): Date | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  let d = new Date(s);
+  if (Number.isNaN(d.getTime()) && /^\d{2}-\d{2}T/.test(s)) {
+    const year = new Date().getUTCFullYear();
+    d = new Date(`${year}-${s}`);
+    if (!Number.isNaN(d.getTime()) && d.getTime() < Date.now() - 180 * 86400 * 1000) {
+      d = new Date(`${year + 1}-${s}`);
+    }
+  }
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatAgyResetCountdown(raw?: string | null, nowMs = Date.now()): { short: string; exact: string } | null {
+  const d = parseAgyResetDate(raw);
+  if (!d) return null;
+  const diffMs = d.getTime() - nowMs;
+  const exact = `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (diffMs <= 60_000) return { short: "即将重置", exact };
+  const totalMin = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return { short: `${days}d${hours > 0 ? `${hours}h` : ""}`, exact };
+  if (hours > 0) return { short: `${hours}h${mins > 0 ? `${mins}m` : ""}`, exact };
+  return { short: `${mins}m`, exact };
+}
+
+function groupAgyQuotas(
+  quotas: Array<{ name: string; percentage: number | null; resetTime?: string | null }>
+) {
+  const map = new Map<
+    string,
+    {
+      group: string;
+      fiveHour?: { percentage: number | null; resetTime?: string | null };
+      weekly?: { percentage: number | null; resetTime?: string | null };
+      allFull: boolean;
+    }
+  >();
+  for (const q of quotas) {
+    const isWeekly = /周额|weekly/i.test(q.name);
+    const is5h = /5h|five/i.test(q.name);
+    const group = /gemini/i.test(q.name)
+      ? "Gemini"
+      : /claude|gpt/i.test(q.name)
+        ? "Claude"
+        : q.name.replace(/\s*(周额|5h)$/i, "").trim() || "其他";
+    let row = map.get(group);
+    if (!row) {
+      row = { group, allFull: true };
+      map.set(group, row);
+    }
+    if (is5h) row.fiveHour = { percentage: q.percentage, resetTime: q.resetTime };
+    else if (isWeekly) row.weekly = { percentage: q.percentage, resetTime: q.resetTime };
+    else if (!row.fiveHour) row.fiveHour = { percentage: q.percentage, resetTime: q.resetTime };
+  }
+  const rows = Array.from(map.values());
+  for (const r of rows) {
+    const fFull = !r.fiveHour || r.fiveHour.percentage === 100;
+    const wFull = !r.weekly || r.weekly.percentage === 100;
+    r.allFull = fFull && wFull;
+  }
+  return rows;
+}
+
 export function SettingsDialog({
   open,
   onClose,
@@ -237,10 +320,15 @@ export function SettingsDialog({
   onSelectModel,
   providers,
   engineStatusByNode,
+  accountsByNode = {},
+  activeAgyEmail = null,
   nodes,
   projectsByNode,
   activeDeviceId,
   testResults,
+  onSwitchGlobalAgyAccount,
+  onRefreshAllAccounts,
+  onAddAccount,
   onUpdateProvider,
   onTestProvider,
   onCheckCliEngine,
@@ -274,6 +362,71 @@ export function SettingsDialog({
   const [voiceCopied, setVoiceCopied] = useState(false);
   const [voiceTesting, setVoiceTesting] = useState(false);
   const [voiceTestReply, setVoiceTestReply] = useState<string | null>(null);
+  const [agyNowMs, setAgyNowMs] = useState(() => Date.now());
+  const [agyRefreshing, setAgyRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (!open || section !== "models") return;
+    setAgyNowMs(Date.now());
+    const id = window.setInterval(() => setAgyNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [open, section]);
+
+  const globalAgyAccounts = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        email: string;
+        quotas: Array<{ name: string; percentage: number | null; resetTime?: string | null }>;
+        updatedAt: number;
+        coveredNodes: Array<{ nodeId: string; nodeName: string; isCurrent: boolean }>;
+      }
+    >();
+    const onlineNodes = nodes.map((n) => ({
+      nodeId: n.nodeId,
+      nodeName: cleanNodeName(n.nodeName),
+    }));
+    for (const [nodeId, state] of Object.entries(accountsByNode || {})) {
+      const nodeObj = nodes.find((n) => n.nodeId === nodeId);
+      const nodeName = cleanNodeName(nodeObj?.nodeName || nodeId);
+      const list = Array.isArray(state?.accounts) ? state.accounts : [];
+      for (const acc of list) {
+        const email = String(acc?.email || "").trim().toLowerCase();
+        if (!email || !email.includes("@")) continue;
+        let entry = map.get(email);
+        if (!entry) {
+          entry = {
+            email,
+            quotas: Array.isArray(acc.quotas) ? acc.quotas : [],
+            updatedAt: Number(state?.updatedAt || 0),
+            coveredNodes: [],
+          };
+          map.set(email, entry);
+        } else if ((state?.updatedAt || 0) >= entry.updatedAt && Array.isArray(acc.quotas) && acc.quotas.length > 0) {
+          entry.quotas = acc.quotas;
+          entry.updatedAt = Number(state?.updatedAt || 0);
+        }
+        if (!entry.coveredNodes.some((x) => x.nodeId === nodeId)) {
+          entry.coveredNodes.push({ nodeId, nodeName, isCurrent: Boolean(acc.isCurrent) });
+        }
+      }
+    }
+    const targetEmail = String(activeAgyEmail || "").trim().toLowerCase();
+    return Array.from(map.values())
+      .map((entry) => {
+        const missingNodes = onlineNodes.filter(
+          (n) => !entry.coveredNodes.some((c) => c.nodeId === n.nodeId)
+        );
+        const isGlobalCurrent = targetEmail
+          ? entry.email === targetEmail
+          : entry.coveredNodes.some((c) => c.isCurrent);
+        return { ...entry, missingNodes, isGlobalCurrent };
+      })
+      .sort((a, b) => {
+        if (a.isGlobalCurrent !== b.isGlobalCurrent) return a.isGlobalCurrent ? -1 : 1;
+        return a.email.localeCompare(b.email);
+      });
+  }, [accountsByNode, nodes, activeAgyEmail]);
 
   const authToken =
     typeof window !== "undefined"
@@ -1564,6 +1717,194 @@ export function SettingsDialog({
                                 )}
                                 <span>{status?.updating ? "静默更新中..." : "静默检查更新"}</span>
                               </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Global Unified Antigravity Accounts Pool (Cloud-synced across all devices) */}
+                    <div className="mt-3 space-y-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                            全局统一账号池（云端同步全设备）
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                            在此切换主号后，所有在线设备自动切到同一账号；离线设备上线后自动对齐。
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {nodes.length > 0 && onAddAccount && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetNode =
+                                  nodes.find((n) => n.nodeId === activeDeviceId)?.nodeId ||
+                                  nodes[0]?.nodeId;
+                                if (targetNode) onAddAccount(targetNode);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)]"
+                            >
+                              <Plus size={12} />
+                              <span>添加账号</span>
+                            </button>
+                          )}
+                          {onRefreshAllAccounts && (
+                            <button
+                              type="button"
+                              disabled={agyRefreshing}
+                              onClick={() => {
+                                setAgyRefreshing(true);
+                                onRefreshAllAccounts();
+                                window.setTimeout(() => setAgyRefreshing(false), 3000);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                            >
+                              <RefreshCw size={11.5} className={agyRefreshing ? "animate-spin" : ""} />
+                              <span>刷新额度</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {globalAgyAccounts.length === 0 ? (
+                        <div className="rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-3 text-[12px] text-[var(--text-muted)]">
+                          暂未检测到已登录的官方 agy 账号，请确认至少一台电脑在线后点击右上角「添加账号」。
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {globalAgyAccounts.map((acc) => (
+                            <div
+                              key={acc.email}
+                              className={cn(
+                                "rounded-[12px] border px-3 py-2 transition-colors",
+                                acc.isGlobalCurrent
+                                  ? "border-emerald-500/40 bg-emerald-500/[0.04]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/50"
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                                      {acc.email}
+                                    </span>
+                                    <span className="text-[10.5px] text-[var(--text-muted)]">
+                                      · {acc.coveredNodes.map((n) => n.nodeName).join(" / ")}
+                                    </span>
+                                  </div>
+
+                                  {acc.quotas.length > 0 && (
+                                    <div className="mt-1.5 space-y-1">
+                                      {groupAgyQuotas(acc.quotas).map((row) => {
+                                        if (row.allFull) {
+                                          return (
+                                            <div
+                                              key={row.group}
+                                              className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]"
+                                            >
+                                              <span className="w-11 shrink-0 text-[10.5px] opacity-80">
+                                                {row.group}
+                                              </span>
+                                              <span className="inline-flex items-center gap-1">
+                                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/80" />
+                                                <span>满额 100%</span>
+                                              </span>
+                                            </div>
+                                          );
+                                        }
+                                        const fReset =
+                                          row.fiveHour && row.fiveHour.percentage !== 100
+                                            ? formatAgyResetCountdown(row.fiveHour.resetTime, agyNowMs)
+                                            : null;
+                                        const wReset =
+                                          row.weekly && row.weekly.percentage !== 100
+                                            ? formatAgyResetCountdown(row.weekly.resetTime, agyNowMs)
+                                            : null;
+                                        return (
+                                          <div
+                                            key={row.group}
+                                            className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums"
+                                          >
+                                            <span className="w-11 shrink-0 text-[10.5px] font-medium text-[var(--text-muted)]">
+                                              {row.group}
+                                            </span>
+                                            {row.fiveHour && (
+                                              <span
+                                                title={fReset ? `5h 重置时间：${fReset.exact}` : undefined}
+                                                className="inline-flex items-center gap-1 text-[var(--text-secondary)]"
+                                              >
+                                                <span className={cn("h-1.5 w-1.5 rounded-full", agyQuotaTone(row.fiveHour.percentage))} />
+                                                <span className="text-[var(--text-muted)]">5h</span>
+                                                <span className="font-mono font-medium text-[var(--text-primary)]">
+                                                  {row.fiveHour.percentage ?? "--"}%
+                                                </span>
+                                                {fReset && (
+                                                  <span className="text-[10.5px] text-[var(--text-muted)]">
+                                                    · {fReset.short}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            )}
+                                            {row.weekly && (
+                                              <span
+                                                title={wReset ? `周额重置时间：${wReset.exact}` : undefined}
+                                                className="inline-flex items-center gap-1 text-[var(--text-secondary)]"
+                                              >
+                                                <span className={cn("h-1.5 w-1.5 rounded-full", agyQuotaTone(row.weekly.percentage))} />
+                                                <span className="text-[var(--text-muted)]">周</span>
+                                                <span className="font-mono font-medium text-[var(--text-primary)]">
+                                                  {row.weekly.percentage ?? "--"}%
+                                                </span>
+                                                {wReset && (
+                                                  <span className="text-[10.5px] text-[var(--text-muted)]">
+                                                    · {wReset.short}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  {acc.missingNodes.length > 0 && onAddAccount && (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                                      <span>未登录：</span>
+                                      {acc.missingNodes.map((mn) => (
+                                        <button
+                                          key={mn.nodeId}
+                                          type="button"
+                                          onClick={() => onAddAccount(mn.nodeId)}
+                                          className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10.5px] hover:bg-amber-500/20"
+                                        >
+                                          去 {mn.nodeName} 补登
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="shrink-0">
+                                  {acc.isGlobalCurrent ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                      <Check size={12} strokeWidth={2.2} />
+                                      <span>全局使用中</span>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => onSwitchGlobalAgyAccount?.(acc.email)}
+                                      className="inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)]"
+                                    >
+                                      <ArrowLeftRight size={11.5} strokeWidth={1.9} />
+                                      <span>全局切换</span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           ))}
                         </div>

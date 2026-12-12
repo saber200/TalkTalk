@@ -30,6 +30,7 @@ const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
 const SECRET_FILE = path.join(DATA_DIR, "session_secret");
 const SHORTCUT_VOICE_FILE = path.join(DATA_DIR, "shortcut-voice.json");
+const GLOBAL_AGY_ACCOUNT_FILE = path.join(DATA_DIR, "global-agy-account.json");
 
 const PORT = Number(process.env.TALKTALK_PORT || 3100);
 const BASE_PATH = (process.env.TALKTALK_BASE_PATH || "/talk").replace(/\/+$/, "");
@@ -1963,6 +1964,51 @@ const pendingFileActionRequests = new Map();
 const pendingCompressRequests = new Map();
 // In-memory only (never persisted to disk): nodeId -> { available, reason, message, updatedAt, accounts }
 const accountsByNode = {};
+const lastAutoAlignByNode = new Map();
+
+function loadGlobalAgyAccount() {
+  try {
+    if (fs.existsSync(GLOBAL_AGY_ACCOUNT_FILE)) {
+      const obj = JSON.parse(fs.readFileSync(GLOBAL_AGY_ACCOUNT_FILE, "utf8"));
+      if (obj && typeof obj.activeEmail === "string") {
+        return { activeEmail: obj.activeEmail.trim().toLowerCase(), updatedAt: Number(obj.updatedAt || 0) };
+      }
+    }
+  } catch {}
+  return { activeEmail: "", updatedAt: 0 };
+}
+
+let globalAgyAccount = loadGlobalAgyAccount();
+
+function saveGlobalAgyAccount() {
+  try {
+    fs.writeFileSync(GLOBAL_AGY_ACCOUNT_FILE, JSON.stringify(globalAgyAccount, null, 2), "utf8");
+  } catch (err) {
+    console.warn("[relay] failed to save global agy account:", err.message);
+  }
+}
+
+function alignRunnerToGlobalAgyAccount(runner, { force = false } = {}) {
+  const targetEmail = String(globalAgyAccount.activeEmail || "").trim().toLowerCase();
+  if (!runner || !targetEmail) return { matched: false, alreadyAligned: false };
+  const state = accountsByNode[runner.nodeId];
+  const list = Array.isArray(state?.accounts) ? state.accounts : [];
+  const matched = list.find((a) => String(a?.email || "").trim().toLowerCase() === targetEmail);
+  if (!matched) return { matched: false, alreadyAligned: false };
+  if (matched.isCurrent) return { matched: true, alreadyAligned: true };
+
+  const prevTs = lastAutoAlignByNode.get(runner.nodeId) || 0;
+  if (!force && Date.now() - prevTs < 15_000) {
+    return { matched: true, alreadyAligned: false, throttled: true };
+  }
+  lastAutoAlignByNode.set(runner.nodeId, Date.now());
+  safeSend(runner.ws, {
+    type: "switch_account",
+    accountId: String(matched.id),
+    requestId: crypto.randomUUID(),
+  });
+  return { matched: true, alreadyAligned: false, dispatched: true };
+}
 
 function buildStructuredCompressPrompt({ sourceTitle, sourceProject, messages, note }) {
   const transcriptLines = (Array.isArray(messages) ? messages : []).map((m, idx) => {
@@ -2421,7 +2467,11 @@ function requestRunnerMediaChunk(runner, filePath, start = 0, end = null) {
 }
 
 function broadcastAccounts() {
-  broadcastClients({ type: "accounts_update", accountsByNode });
+  broadcastClients({
+    type: "accounts_update",
+    accountsByNode,
+    activeAgyEmail: globalAgyAccount.activeEmail || null,
+  });
 }
 
 function safeSend(ws, payload) {
@@ -3234,6 +3284,15 @@ function handleRunnerEvent(runner, msg) {
       updatedAt: Number(msg.updatedAt || Date.now()),
       accounts: Array.isArray(msg.accounts) ? msg.accounts : [],
     };
+    if (!globalAgyAccount.activeEmail) {
+      const cur = accountsByNode[runner.nodeId].accounts.find((a) => a?.isCurrent && a?.email);
+      if (cur?.email) {
+        globalAgyAccount = { activeEmail: String(cur.email).trim().toLowerCase(), updatedAt: Date.now() };
+        saveGlobalAgyAccount();
+      }
+    } else {
+      alignRunnerToGlobalAgyAccount(runner, { force: false });
+    }
     broadcastAccounts();
     return;
   }
@@ -3825,6 +3884,47 @@ function handleClientEvent(ws, user, msg) {
           requestId,
         });
       }
+    }
+    return;
+  }
+
+  if (msg.type === "switch_global_agy_account" && msg.email) {
+    const targetEmail = String(msg.email).trim().toLowerCase();
+    if (!targetEmail) return;
+    globalAgyAccount = { activeEmail: targetEmail, updatedAt: Date.now() };
+    saveGlobalAgyAccount();
+    broadcastAccounts();
+
+    const switchedNodes = [];
+    const missingNodes = [];
+    for (const runner of runners.values()) {
+      const res = alignRunnerToGlobalAgyAccount(runner, { force: true });
+      if (res.matched) {
+        switchedNodes.push(runner.nodeName);
+      } else {
+        missingNodes.push(runner.nodeName);
+      }
+    }
+    if (switchedNodes.length > 0) {
+      const missingNote = missingNodes.length > 0 ? `（${missingNodes.join("、")} 暂未登录此号）` : "";
+      safeSend(ws, {
+        type: "toast",
+        level: "success",
+        text: `已全局下发切换至 ${targetEmail}：${switchedNodes.join("、")} 已同步${missingNote}`,
+      });
+    } else {
+      safeSend(ws, {
+        type: "toast",
+        level: "info",
+        text: `已设全局默认账号为 ${targetEmail}，设备上线后将自动同步`,
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "refresh_all_accounts") {
+    for (const runner of runners.values()) {
+      safeSend(runner.ws, { type: "refresh_accounts" });
     }
     return;
   }
@@ -6141,6 +6241,7 @@ server.on("upgrade", (req, socket, head) => {
         cloudSkills: loadCloudSkills(),
         plugins: loadPlugins(),
         accountsByNode,
+        activeAgyEmail: globalAgyAccount.activeEmail || null,
         models: getDynamicEnabledModels(),
         providers: providersMgr.publicProviders(),
         engineStatusByNode,
@@ -6337,6 +6438,7 @@ io.on("connection", (rawSocket) => {
       cloudSkills: loadCloudSkills(),
       plugins: loadPlugins(),
       accountsByNode,
+      activeAgyEmail: globalAgyAccount.activeEmail || null,
       models: getDynamicEnabledModels(),
       providers: providersMgr.publicProviders(),
       engineStatusByNode,

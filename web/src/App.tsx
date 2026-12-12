@@ -134,6 +134,7 @@ export default function App() {
   >({});
   const appliedPluginCssVarsRef = useRef<string[]>([]);
   const [accountsByNode, setAccountsByNode] = useState<Record<string, NodeAccountsState>>({});
+  const [activeAgyEmail, setActiveAgyEmail] = useState<string | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [nodes, setNodes] = useState<RunnerNode[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
@@ -1280,6 +1281,7 @@ export default function App() {
           setReminders(Array.isArray(msg.reminders) ? msg.reminders : []);
           setProactive(msg.proactive || null);
           setAccountsByNode(msg.accountsByNode || {});
+          if (msg.activeAgyEmail !== undefined) setActiveAgyEmail(msg.activeAgyEmail || null);
           setModels(msg.models || []);
           setProviders(Array.isArray(msg.providers) ? msg.providers : []);
           setEngineStatusByNode(msg.engineStatusByNode || {});
@@ -1374,6 +1376,7 @@ export default function App() {
 
         if (msg.type === "accounts_update") {
           setAccountsByNode(msg.accountsByNode || {});
+          if (msg.activeAgyEmail !== undefined) setActiveAgyEmail(msg.activeAgyEmail || null);
           return;
         }
 
@@ -3096,10 +3099,17 @@ export default function App() {
         }}
         providers={providers}
         engineStatusByNode={engineStatusByNode}
+        accountsByNode={accountsByNode}
+        activeAgyEmail={activeAgyEmail}
         nodes={nodes}
         projectsByNode={projectsByNode}
         activeDeviceId={effectiveDeviceId}
         testResults={providerTestResults}
+        onSwitchGlobalAgyAccount={(email) =>
+          sendWs({ type: "switch_global_agy_account", email })
+        }
+        onRefreshAllAccounts={() => sendWs({ type: "refresh_all_accounts" })}
+        onAddAccount={(nodeId) => sendWs({ type: "add_agy_account", nodeId })}
         onUpdateProvider={(payload) => sendWs({ type: "update_model_provider", ...payload })}
         onTestProvider={(providerId) => {
           setProviderTestResults((prev) => ({
@@ -3203,29 +3213,18 @@ export default function App() {
         }}
       />
 
-      {/* Devices & Accounts Management Dialog (Layer 3) */}
+      {/* Devices Pairing & Management Dialog */}
       <DevicesDialog
         open={devicesOpen}
         onClose={() => setDevicesOpen(false)}
         nodes={nodes}
         devices={devices}
         pendingPairings={pendingPairings}
-        accountsByNode={accountsByNode}
         selectedNodeId={effectiveDeviceId}
         onSelectNode={handleSwitchDevice}
         onApprovePairing={(pairId) => sendWs({ type: "approve_pairing", pairId })}
         onRejectPairing={(pairId) => sendWs({ type: "reject_pairing", pairId })}
         onRevokeDevice={(deviceId) => sendWs({ type: "revoke_device", deviceId })}
-        onRefreshAccounts={(nodeId) =>
-          sendWs({ type: "refresh_accounts", nodeId, forceRefresh: true })
-        }
-        onSwitchAccount={(nodeId, accountId) =>
-          sendWs({ type: "switch_account", nodeId, accountId })
-        }
-        onAddAccount={(nodeId) => sendWs({ type: "add_agy_account", nodeId })}
-        onRemoveAccount={(nodeId, accountId) =>
-          sendWs({ type: "remove_agy_account", nodeId, accountId })
-        }
       />
 
       {/* Rename Session Dialog */}

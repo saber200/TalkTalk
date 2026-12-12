@@ -751,7 +751,12 @@ export function Sidebar({
                   className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-soft)] hover:text-[var(--text-primary)]"
                 >
                   <Cpu size={12.5} strokeWidth={1.8} />
-                  <span>设备配对与账号额度管理…</span>
+                  <span className="flex-1">设备配对与管理…</span>
+                  {pendingPairings.length > 0 && (
+                    <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">
+                      {pendingPairings.length}
+                    </span>
+                  )}
                 </button>
               </div>
             )}
@@ -1322,47 +1327,6 @@ export function Sidebar({
               </div>
             </div>
             <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenDevices}
-            className="flex w-full items-center gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-left transition-all hover:border-[var(--border-strong)]"
-          >
-            <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface-soft)] text-[var(--text-secondary)]">
-              <Cpu size={14} strokeWidth={1.75} />
-              <span
-                className={cn(
-                  "absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-surface)]",
-                  currentDevice?.online
-                    ? currentDevice.busy
-                      ? "bg-amber-500"
-                      : "bg-emerald-500"
-                    : onlineCount > 0
-                      ? busyCount > 0
-                        ? "bg-amber-500"
-                        : "bg-emerald-500"
-                      : "bg-stone-400"
-                )}
-              />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                {onlineCount > 0 ? `${onlineCount} 台机器在线` : "暂无在线设备"}
-              </div>
-              <div className="truncate text-[11px] text-[var(--text-muted)]">
-                {pendingPairings.length > 0
-                  ? `${pendingPairings.length} 个设备等待审批`
-                  : "管理账号额度与设备配对"}
-              </div>
-            </div>
-            {pendingPairings.length > 0 ? (
-              <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-500 px-1.5 text-[11px] font-semibold text-white">
-                {pendingPairings.length}
-              </span>
-            ) : (
-              <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" />
-            )}
           </button>
 
           <div className="flex items-center justify-between px-1 pt-0.5">
