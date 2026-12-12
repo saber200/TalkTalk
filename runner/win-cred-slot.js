@@ -33,7 +33,10 @@ function runPsScript(scriptText, envExtra = {}) {
       },
       (err, stdout, stderr) => {
         if (err) {
-          resolve({ ok: false, out: String(stdout || "").trim(), err: String(stderr || err.message || "").trim() });
+          const out = String(stdout || "").trim();
+          const errStr = String(stderr || err.message || "").trim();
+          console.warn("[win-cred-slot] PowerShell error:", errStr.slice(0, 300));
+          resolve({ ok: false, out, err: errStr });
           return;
         }
         resolve({ ok: true, out: String(stdout || "").trim(), err: String(stderr || "").trim() });
@@ -44,7 +47,7 @@ function runPsScript(scriptText, envExtra = {}) {
 
 const PS_CSHARP_HEADER = `
 Add-Type -AssemblyName System.Security
-Add-Type -TypeDefinition @"
+Add-Type -ReferencedAssemblies System.Security -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
