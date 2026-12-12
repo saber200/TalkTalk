@@ -1,0 +1,16 @@
+desktop/main.js
+  h_6b6f2372d0e692 102-131,310-333,527-537
+desktop/preload.cjs
+  h_6b6f2372d0e692 20-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "476725b07022bddda82eeca28714e605d44badc1",
+  "prompts": {},
+  "humans": {
+    "h_6b6f2372d0e692": {
+      "author": "ext.qubo7 <ext.qubo7@jd.com>"
+    }
+  }
+}
