@@ -5,6 +5,13 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { io as socketIO } from "socket.io-client";
 import { createEngineRegistry } from "./engines/index.js";
+import {
+  activateWinCredForSlot,
+  clearWinCred,
+  getWinCredPath,
+  saveWinCredForSlot,
+  withWinCredLock,
+} from "./win-cred-slot.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -1225,21 +1232,54 @@ async function fetchNativeAgyAccounts({ forceRefresh = false } = {}) {
   const store = loadAgySlotsStore();
   let changed = false;
 
-  for (const slot of store.slots) {
-    const needsProbe = forceRefresh || !slot.email || !slot.updatedAt || (Date.now() - slot.updatedAt > 5 * 60 * 1000);
-    if (needsProbe) {
-      const probed = await probeAgySlot(slot.id, { fetchUsage: true });
-      if (probed.email && probed.email !== slot.email) {
-        slot.email = probed.email;
-        changed = true;
+  const slotsNeedingProbe = store.slots.filter(
+    (slot) => forceRefresh || !slot.email || !slot.updatedAt || (Date.now() - slot.updatedAt > 5 * 60 * 1000)
+  );
+
+  if (slotsNeedingProbe.length > 0) {
+    await withWinCredLock(async () => {
+      const isWin = process.platform === "win32";
+      if (isWin) {
+        const activeCredPath = getWinCredPath(store.activeSlotId, AGY_SLOTS_DIR);
+        if (!fs.existsSync(activeCredPath)) {
+          await saveWinCredForSlot(store.activeSlotId, AGY_SLOTS_DIR);
+        }
       }
-      if (probed.quotas.length > 0 || forceRefresh) {
-        slot.quotas = probed.quotas;
-        changed = true;
+      try {
+        for (const slot of slotsNeedingProbe) {
+          if (isWin) {
+            const hasCredFile = fs.existsSync(getWinCredPath(slot.id, AGY_SLOTS_DIR));
+            if (hasCredFile) {
+              await activateWinCredForSlot(slot.id, AGY_SLOTS_DIR);
+            } else if (!slot.isSystemDefault) {
+              // Empty slot without isolated Windows credential yet
+              slot.signedIn = false;
+              slot.updatedAt = Date.now();
+              changed = true;
+              continue;
+            }
+          }
+          const probed = await probeAgySlot(slot.id, { fetchUsage: true });
+          if (isWin && probed.signedIn) {
+            await saveWinCredForSlot(slot.id, AGY_SLOTS_DIR);
+          }
+          if (probed.email && probed.email !== slot.email) {
+            slot.email = probed.email;
+            changed = true;
+          }
+          if (probed.quotas.length > 0 || forceRefresh) {
+            slot.quotas = probed.quotas;
+            changed = true;
+          }
+          slot.signedIn = probed.signedIn;
+          slot.updatedAt = Date.now();
+        }
+      } finally {
+        if (isWin) {
+          await activateWinCredForSlot(store.activeSlotId, AGY_SLOTS_DIR);
+        }
       }
-      slot.signedIn = probed.signedIn;
-      slot.updatedAt = Date.now();
-    }
+    });
   }
   if (changed) saveAgySlotsStore(store);
 
@@ -1274,93 +1314,113 @@ async function addNativeAgyAccountSlot(label = "") {
   const slotHome = getSlotHomeDir(slotId);
   console.log(`[runner] starting official agy login for new slot ${slotId} (home=${slotHome})`);
 
-  return await new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const child = spawn(AGY_BIN, ["login"], {
-      cwd: AGY_CWD,
-      env: buildAgyEnvForSlot(slotId),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: false,
-      shell: false,
-    });
-    activeAgyLoginChild = child;
+  return await withWinCredLock(async () => {
+    const isWin = process.platform === "win32";
+    const prevActiveSlotId = getActiveAgySlotId();
+    if (isWin) {
+      await saveWinCredForSlot(prevActiveSlotId, AGY_SLOTS_DIR);
+      await clearWinCred();
+    }
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        activeAgyLoginChild = null;
-        forceKillChild(child);
-        resolve({ ok: false, error: "等待浏览器官方登录超时（3分钟），请重试" });
-      }
-    }, 180_000);
-
-    child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
-    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
-    child.on("error", (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        activeAgyLoginChild = null;
-        resolve({ ok: false, error: `启动 agy login 失败: ${err.message}` });
-      }
-    });
-    child.on("close", async (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      activeAgyLoginChild = null;
-      if (code !== 0) {
-        resolve({ ok: false, error: `官方登录未完成 (exit=${code}) ${stderr.trim().slice(0, 120)}` });
-        return;
-      }
-      const probed = await probeAgySlot(slotId, { fetchUsage: true });
-      if (!probed.signedIn) {
-        resolve({ ok: false, error: "登录已结束但未检测到有效账号状态，请重试" });
-        return;
-      }
-      const store = loadAgySlotsStore();
-      const dup = probed.email
-        ? store.slots.find(
-            (s) => s.email && s.email.toLowerCase() === probed.email.toLowerCase()
-          )
-        : null;
-      if (dup) {
-        // Same Google account already exists in another slot: clean up duplicate slot dir and activate existing one
-        try {
-          const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
-          fs.rmSync(path.join(AGY_SLOTS_DIR, safeId), { recursive: true, force: true });
-        } catch {}
-        dup.quotas = probed.quotas;
-        dup.signedIn = true;
-        dup.updatedAt = Date.now();
-        saveAgySlotsStore(store);
-        await syncAccountsToRelay({ forceRefresh: false });
-        resolve({
-          ok: true,
-          email: probed.email,
-          slotId: dup.id,
-          duplicate: true,
+    try {
+      return await new Promise((resolve) => {
+        let stdout = "";
+        let stderr = "";
+        let settled = false;
+        const child = spawn(AGY_BIN, ["login"], {
+          cwd: AGY_CWD,
+          env: buildAgyEnvForSlot(slotId),
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: false,
+          shell: false,
         });
-        return;
-      }
+        activeAgyLoginChild = child;
 
-      const cleanLabel = String(label || "").trim() || (probed.email ? probed.email.split("@")[0] : `账号 ${store.slots.length + 1}`);
-      store.slots.push({
-        id: slotId,
-        label: cleanLabel,
-        email: probed.email,
-        isSystemDefault: false,
-        signedIn: true,
-        quotas: probed.quotas,
-        updatedAt: Date.now(),
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            activeAgyLoginChild = null;
+            forceKillChild(child);
+            resolve({ ok: false, error: "等待浏览器官方登录超时（3分钟），请重试" });
+          }
+        }, 180_000);
+
+        child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
+        child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+        child.on("error", (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            activeAgyLoginChild = null;
+            resolve({ ok: false, error: `启动 agy login 失败: ${err.message}` });
+          }
+        });
+        child.on("close", async (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          activeAgyLoginChild = null;
+          if (code !== 0) {
+            resolve({ ok: false, error: `官方登录未完成 (exit=${code}) ${stderr.trim().slice(0, 120)}` });
+            return;
+          }
+          const probed = await probeAgySlot(slotId, { fetchUsage: true });
+          if (!probed.signedIn) {
+            resolve({ ok: false, error: "登录已结束但未检测到有效账号状态，请重试" });
+            return;
+          }
+          const store = loadAgySlotsStore();
+          const dup = probed.email
+            ? store.slots.find(
+                (s) => s.email && s.email.toLowerCase() === probed.email.toLowerCase()
+              )
+            : null;
+          if (dup) {
+            if (isWin) {
+              await saveWinCredForSlot(dup.id, AGY_SLOTS_DIR);
+            }
+            // Same Google account already exists in another slot: clean up duplicate slot dir and activate existing one
+            try {
+              const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+              fs.rmSync(path.join(AGY_SLOTS_DIR, safeId), { recursive: true, force: true });
+            } catch {}
+            dup.quotas = probed.quotas;
+            dup.signedIn = true;
+            dup.updatedAt = Date.now();
+            saveAgySlotsStore(store);
+            resolve({
+              ok: true,
+              email: probed.email,
+              slotId: dup.id,
+              duplicate: true,
+            });
+            return;
+          }
+
+          if (isWin) {
+            await saveWinCredForSlot(slotId, AGY_SLOTS_DIR);
+          }
+          const cleanLabel = String(label || "").trim() || (probed.email ? probed.email.split("@")[0] : `账号 ${store.slots.length + 1}`);
+          store.slots.push({
+            id: slotId,
+            label: cleanLabel,
+            email: probed.email,
+            isSystemDefault: false,
+            signedIn: true,
+            quotas: probed.quotas,
+            updatedAt: Date.now(),
+          });
+          // Do NOT auto-switch activeSlotId on add to avoid unnecessary account hopping
+          saveAgySlotsStore(store);
+          resolve({ ok: true, email: probed.email, slotId });
+        });
       });
-      // Do NOT auto-switch activeSlotId on add to avoid unnecessary account hopping
-      saveAgySlotsStore(store);
-      await syncAccountsToRelay({ forceRefresh: false });
-      resolve({ ok: true, email: probed.email, slotId });
-    });
+    } finally {
+      if (isWin) {
+        await activateWinCredForSlot(prevActiveSlotId, AGY_SLOTS_DIR);
+      }
+      syncAccountsToRelay({ forceRefresh: false }).catch(() => {});
+    }
   });
 }
 
@@ -1395,6 +1455,14 @@ async function switchNativeAgySlot(slotId) {
   }
   switchingSlotInFlight = slotId;
   try {
+    if (process.platform === "win32") {
+      await withWinCredLock(async () => {
+        if (store.activeSlotId && store.activeSlotId !== target.id) {
+          await saveWinCredForSlot(store.activeSlotId, AGY_SLOTS_DIR);
+        }
+        await activateWinCredForSlot(target.id, AGY_SLOTS_DIR);
+      });
+    }
     store.activeSlotId = target.id;
     saveAgySlotsStore(store);
     // Push active slot change immediately (sub-second UI feedback)
