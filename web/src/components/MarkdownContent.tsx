@@ -2,6 +2,7 @@ import { memo, useState, type ComponentPropsWithoutRef } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import { copyTextToClipboard } from "@/lib/utils";
 
 function CodeBlock({
   className,
@@ -22,12 +23,10 @@ function CodeBlock({
   }
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(codeText);
+    const ok = await copyTextToClipboard(codeText);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore
     }
   };
 

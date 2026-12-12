@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, session, Tray, nativeImage, shell, webContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, powerSaveBlocker, session, Tray, nativeImage, shell, webContents } from "electron";
 
 const BROWSER_BRIDGE_PORT = Number(process.env.TALKTALK_BROWSER_BRIDGE_PORT || 3108);
 
@@ -93,11 +93,82 @@ let tray = null;
 let runnerChild = null;
 let caffeinateChild = null;
 let runnerRestartTimer = null;
-let runnerPaused = false;
+let runnerPaused = desktopCfg.remoteControlEnabled === false;
+let preventSleepPref = desktopCfg.preventSleep !== false;
+let keepInTrayPref = desktopCfg.keepInTray !== false;
+let powerSaveBlockerId = null;
 let isQuitting = false;
+
+const ZOOM_MIN = 0.7;
+const ZOOM_MAX = 1.6;
+const ZOOM_STEP = 0.1;
+
+function clampZoomFactor(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 1;
+  const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+let uiZoomFactor = clampZoomFactor(desktopCfg.zoomFactor ?? 1);
+
+function applyZoomFactor(nextFactor, notifyRenderer = false) {
+  uiZoomFactor = clampZoomFactor(nextFactor);
+  desktopCfg.zoomFactor = uiZoomFactor;
+  saveDesktopConfig(desktopCfg);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setZoomFactor(uiZoomFactor);
+    } catch {}
+    if (notifyRenderer) {
+      try {
+        mainWindow.webContents.send("talktalk:zoom-changed", Math.round(uiZoomFactor * 100));
+      } catch {}
+    }
+  }
+  return Math.round(uiZoomFactor * 100);
+}
+
+function syncPowerSaveBlocker() {
+  if (preventSleepPref) {
+    if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      try {
+        powerSaveBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      } catch {}
+    }
+  } else {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      try {
+        powerSaveBlocker.stop(powerSaveBlockerId);
+      } catch {}
+    }
+    powerSaveBlockerId = null;
+    stopCaffeinate();
+  }
+}
 let runnerState = "stopped"; // "running" | "starting" | "paused" | "stopped"
 
 app.setName("TalkTalk");
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.talktalk.desktop");
+}
+
+let unreadNotificationCount = 0;
+const activeNotifications = new Set();
+
+function clearUnreadBadge() {
+  unreadNotificationCount = 0;
+  if (process.platform === "darwin" && app.dock) {
+    try {
+      app.dock.setBadge("");
+    } catch {}
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.flashFrame(false);
+    } catch {}
+  }
+}
 
 // Single instance lock so double-clicking desktop icon won't spawn duplicate runners
 const gotLock = app.requestSingleInstanceLock();
@@ -160,8 +231,8 @@ function startRunner() {
   runnerState = "running";
   refreshTrayMenu();
 
-  // On macOS, keep system awake on AC power while runner is active
-  if (process.platform === "darwin" && child.pid) {
+  // On macOS, keep system awake on AC power while runner is active (respecting preventSleepPref)
+  if (preventSleepPref && process.platform === "darwin" && child.pid) {
     try {
       caffeinateChild = spawn("caffeinate", ["-is", "-w", String(child.pid)], {
         stdio: "ignore",
@@ -236,6 +307,30 @@ function createWindow() {
     },
   });
 
+  mainWindow.webContents.on("did-finish-load", () => {
+    try {
+      mainWindow?.webContents.setZoomFactor(uiZoomFactor);
+    } catch {}
+  });
+
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const mod = process.platform === "darwin" ? input.meta : input.control;
+    if (!mod || input.alt) return;
+    const key = String(input.key || "");
+    const code = String(input.code || "");
+    if (key === "=" || key === "+" || code === "Equal" || code === "NumpadAdd") {
+      event.preventDefault();
+      applyZoomFactor(uiZoomFactor + ZOOM_STEP, true);
+    } else if (key === "-" || key === "_" || code === "Minus" || code === "NumpadSubtract") {
+      event.preventDefault();
+      applyZoomFactor(uiZoomFactor - ZOOM_STEP, true);
+    } else if (key === "0" || code === "Digit0" || code === "Numpad0") {
+      event.preventDefault();
+      applyZoomFactor(1, true);
+    }
+  });
+
   if (process.platform === "darwin") {
     mainWindow.webContents.on("did-finish-load", () => {
       mainWindow?.webContents
@@ -274,11 +369,20 @@ function createWindow() {
     return { action: "deny" };
   });
 
-  // Hide to tray when closing window so built-in runner stays online silently
+  // Clear unread badge / taskbar flash whenever user returns to TalkTalk
+  mainWindow.on("focus", () => {
+    clearUnreadBadge();
+  });
+
+  // Hide to tray when closing window if keepInTrayPref is enabled, otherwise quit cleanly
   mainWindow.on("close", (e) => {
-    if (!isQuitting) {
+    if (!isQuitting && keepInTrayPref) {
       e.preventDefault();
       mainWindow.hide();
+    } else if (!isQuitting && !keepInTrayPref) {
+      isQuitting = true;
+      stopRunner();
+      app.quit();
     }
   });
 }
@@ -370,6 +474,137 @@ function refreshTrayMenu() {
   tray.setContextMenu(menu);
 }
 
+// ---- Native Desktop Notifications & App Preferences IPC (macOS & Windows) ----
+ipcMain.handle("talktalk:pick-directory", async () => {
+  try {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(win, {
+      title: "选择项目本地文件夹",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    const dirPath = res.filePaths[0];
+    return {
+      canceled: false,
+      path: dirPath,
+      name: path.basename(dirPath),
+    };
+  } catch (err) {
+    return { canceled: true, error: err?.message || "打开文件夹选择器失败" };
+  }
+});
+
+ipcMain.handle("talktalk:update-app-prefs", (_event, prefs = {}) => {
+  try {
+    if (typeof prefs.preventSleep === "boolean") {
+      preventSleepPref = prefs.preventSleep;
+      desktopCfg.preventSleep = preventSleepPref;
+      syncPowerSaveBlocker();
+    }
+    if (typeof prefs.keepInTray === "boolean") {
+      keepInTrayPref = prefs.keepInTray;
+      desktopCfg.keepInTray = keepInTrayPref;
+    }
+    if (typeof prefs.remoteControlEnabled === "boolean") {
+      desktopCfg.remoteControlEnabled = prefs.remoteControlEnabled;
+      const shouldPause = !prefs.remoteControlEnabled;
+      if (shouldPause !== runnerPaused) {
+        runnerPaused = shouldPause;
+        if (runnerPaused) stopRunner();
+        else startRunner();
+      }
+    }
+    saveDesktopConfig(desktopCfg);
+    refreshTrayMenu();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "更新桌面设置失败" };
+  }
+});
+
+ipcMain.handle("talktalk:get-zoom", () => {
+  return { ok: true, percent: Math.round(uiZoomFactor * 100) };
+});
+
+ipcMain.handle("talktalk:set-zoom", (_event, percent) => {
+  const num = Number(percent);
+  const factor = Number.isFinite(num) ? num / 100 : 1;
+  const appliedPercent = applyZoomFactor(factor, false);
+  return { ok: true, percent: appliedPercent };
+});
+
+ipcMain.on("talktalk:clear-badge", () => {
+  clearUnreadBadge();
+});
+
+ipcMain.handle("talktalk:notify", (_event, payload = {}) => {
+  try {
+    if (!Notification.isSupported()) {
+      return { ok: false, error: "系统不支持原生通知" };
+    }
+    const isWindowFocused = Boolean(
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()
+    );
+    const force = Boolean(payload.force);
+    if (!force && isWindowFocused) {
+      return { ok: true, skipped: true };
+    }
+
+    const title = String(payload.title || "TalkTalk").slice(0, 80);
+    const body = String(payload.body || "").slice(0, 180);
+    const iconPath = fs.existsSync(MAC_DOCK_ICON_PATH) ? MAC_DOCK_ICON_PATH : ICON_PATH;
+    const notifIcon =
+      process.platform !== "darwin" && fs.existsSync(iconPath)
+        ? nativeImage.createFromPath(iconPath)
+        : undefined;
+
+    const notif = new Notification({
+      title,
+      body,
+      ...(notifIcon ? { icon: notifIcon } : {}),
+      silent: Boolean(payload.silent),
+    });
+
+    activeNotifications.add(notif);
+    const cleanup = () => activeNotifications.delete(notif);
+    notif.on("close", cleanup);
+    notif.on("failed", cleanup);
+    notif.on("click", () => {
+      cleanup();
+      createWindow();
+      clearUnreadBadge();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("talktalk:focus-session", {
+          sessionId: payload.sessionId || "",
+          openDevices: Boolean(payload.openDevices),
+        });
+      }
+    });
+
+    notif.show();
+
+    if (!isWindowFocused) {
+      unreadNotificationCount += 1;
+      if (process.platform === "darwin" && app.dock) {
+        try {
+          app.dock.setBadge(String(unreadNotificationCount));
+          app.dock.bounce("informational");
+        } catch {}
+      } else if (process.platform === "win32" && mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          mainWindow.flashFrame(true);
+        } catch {}
+      }
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || "通知发送失败" };
+  }
+});
+
 // ---- Localhost-only Browser Control Bridge (127.0.0.1:3108) ----
 const pendingBrowserCmds = new Map();
 let browserBridgeServer = null;
@@ -396,6 +631,75 @@ ipcMain.handle("browser-capture-webview", async (_event, wcId) => {
     return { ok: true, path: filePath };
   } catch (err) {
     return { ok: false, error: err?.message || "截屏失败" };
+  }
+});
+
+// Cross-origin iframe penetration via Electron webFrameMain.framesInSubtree
+function getWebviewFramesList(wc) {
+  if (!wc || wc.isDestroyed() || !wc.mainFrame) return [];
+  const all = Array.isArray(wc.mainFrame.framesInSubtree)
+    ? wc.mainFrame.framesInSubtree
+    : [wc.mainFrame];
+  return all.filter((f) => f && !f.detached);
+}
+
+ipcMain.handle("browser-list-frames", async (_event, wcId) => {
+  try {
+    const wc = webContents.fromId(Number(wcId));
+    if (!wc || wc.isDestroyed()) return { ok: false, error: "浏览器视图未就绪", frames: [] };
+    const frames = getWebviewFramesList(wc).map((f, idx) => ({
+      index: idx,
+      name: f.name || "",
+      url: f.url || "",
+      isMain: idx === 0,
+    }));
+    return { ok: true, frames };
+  } catch (err) {
+    return { ok: false, error: err?.message || "获取帧列表失败", frames: [] };
+  }
+});
+
+ipcMain.handle("browser-exec-frames", async (_event, wcId, payload = {}) => {
+  try {
+    const wc = webContents.fromId(Number(wcId));
+    if (!wc || wc.isDestroyed()) return { ok: false, error: "浏览器视图未就绪" };
+    const frames = getWebviewFramesList(wc);
+    if (frames.length === 0) return { ok: false, error: "当前页面无可用帧" };
+
+    const code = String(payload.code || "");
+    const userGesture = Boolean(payload.userGesture);
+
+    if (payload.allFrames) {
+      const results = [];
+      for (let i = 0; i < frames.length; i++) {
+        const f = frames[i];
+        const url = String(f.url || "");
+        if (!url || url === "about:blank") continue;
+        try {
+          const perFrameCode = payload.injectFramePrefix
+            ? code.replace(/__TT_FRAME_IDX__/g, String(i))
+            : code;
+          const value = await f.executeJavaScript(perFrameCode, userGesture);
+          results.push({ index: i, url, name: f.name || "", ok: true, value });
+        } catch (err) {
+          results.push({ index: i, url, name: f.name || "", ok: false, error: err?.message || "exec failed" });
+        }
+      }
+      return { ok: true, frameCount: frames.length, results };
+    }
+
+    const idx = Number.isInteger(payload.frameIndex) ? payload.frameIndex : 0;
+    const target = frames[idx];
+    if (!target) {
+      return { ok: false, error: `frameIndex=${idx} 不存在（共 ${frames.length} 个帧）` };
+    }
+    const perFrameCode = payload.injectFramePrefix
+      ? code.replace(/__TT_FRAME_IDX__/g, String(idx))
+      : code;
+    const value = await target.executeJavaScript(perFrameCode, userGesture);
+    return { ok: true, index: idx, url: target.url || "", value };
+  } catch (err) {
+    return { ok: false, error: err?.message || "跨帧执行脚本失败" };
   }
 });
 
@@ -444,6 +748,7 @@ function startBrowserBridgeServer() {
         });
         mainWindow.webContents.send("browser-cmd", {
           reqId,
+          sessionId: String(parsed.sessionId || "").trim(),
           action: String(parsed.action || ""),
           params: parsed.params || {},
         });
@@ -488,6 +793,7 @@ app.whenReady().then(() => {
   refreshTrayMenu();
 
   startBrowserBridgeServer();
+  syncPowerSaveBlocker();
   startRunner();
   createWindow();
 

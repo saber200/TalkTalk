@@ -20,10 +20,10 @@ export const OFFICIAL_API_PROVIDERS = {
     kind: "api",
     baseUrl: "https://api.deepseek.com/v1",
     docsUrl: "https://platform.deepseek.com/api_keys",
-    description: "直连 DeepSeek 官方接口，国内低延迟，支持 V3.2 对话与 R1 深度思考；设备离线也能在手机上随时聊。",
+    description: "直连 DeepSeek 官方接口，国内低延迟，支持 V4 Pro 与 V4.1 Flash；设备离线也能在手机上随时聊。",
     models: [
-      { id: "deepseek:deepseek-chat", rawModel: "deepseek-chat", label: "DeepSeek Chat (官方)", provider: "deepseek" },
-      { id: "deepseek:deepseek-reasoner", rawModel: "deepseek-reasoner", label: "DeepSeek Reasoner R1 (官方)", provider: "deepseek" },
+      { id: "deepseek:deepseek-v4-pro", rawModel: "deepseek-v4-pro", label: "DeepSeek V4 Pro (官方)", provider: "deepseek" },
+      { id: "deepseek:deepseek-v4.1-flash", rawModel: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (官方)", provider: "deepseek" },
     ],
   },
   glm: {
@@ -32,11 +32,10 @@ export const OFFICIAL_API_PROVIDERS = {
     kind: "api",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     docsUrl: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
-    description: "直连智谱 AI 官方开放平台，国内直连稳定高速，支持 GLM-4.5 与 Flash 极速模型。",
+    description: "直连智谱 AI 官方开放平台，国内直连稳定高速，支持 GLM-5.4 与 GLM-5.3 Flash 极速模型。",
     models: [
-      { id: "glm:glm-4.5", rawModel: "glm-4.5", label: "GLM-4.5 (智谱官方)", provider: "glm" },
-      { id: "glm:glm-4.5-flash", rawModel: "glm-4.5-flash", label: "GLM-4.5 Flash (智谱官方)", provider: "glm" },
-      { id: "glm:glm-4-plus", rawModel: "glm-4-plus", label: "GLM-4 Plus (智谱官方)", provider: "glm" },
+      { id: "glm:glm-5.4", rawModel: "glm-5.4", label: "GLM-5.4 (智谱官方)", provider: "glm" },
+      { id: "glm:glm-5.3-flash", rawModel: "glm-5.3-flash", label: "GLM-5.3 Flash (智谱官方)", provider: "glm" },
     ],
   },
 };

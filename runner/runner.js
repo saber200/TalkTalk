@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { io as socketIO } from "socket.io-client";
 
@@ -318,7 +318,7 @@ function buildPrompt({
 
   if (!hasExistingConversation) {
     const browserCtlPath = path.resolve(__dirname, "..", "desktop", "browser-ctl.mjs");
-    const browserHint = `\n[内置侧栏浏览器控制] 当老板让你打开/查看/操作 TalkTalk 右侧内置浏览器时，可直接执行：node "${browserCtlPath}" <open <url> | snapshot | click <ref|text> | type <ref> <text> [--submit] | scroll [down|up|top|bottom] | screenshot>（操作提交/外发/支付前必须先请老板确认，遇验证码/登录停下请老板手动完成）。`;
+    const browserHint = `\n[内置侧栏浏览器控制] 当老板让你打开/查看/操作 TalkTalk 右侧内置浏览器时，可直接执行：node "${browserCtlPath}" <open <url> | newtab <url> | tabs | switchtab <id|index> | closetab [id|index] | control-status | frames | snapshot [--frame <n>] | click <ref|text> [--frame <n>] | type <ref> <text> [--submit] | scroll [down|up|left|right|top|bottom] [px] [--frame <n>] | eval <js> [--frame <n>] | resize <width> | screenshot>（浏览器已按会话隔离并支持后台保活，命令会自动绑定当前会话，切换会话不中断；支持多标签不覆盖旧页、跨域 iframe 全帧穿透与四向内部滚动；若返回 controlOwner:"user" 说明老板已手动接管浏览器，必须立即停止操作等待老板点「交回给智能体」唤醒后再继续；操作提交/外发/支付前必须先请老板确认，遇验证码/登录停下请老板手动完成）。`;
     if (!isWorkspace && bot) {
       if (bot.systemPrompt) parts.push(`[角色设定]\n${bot.systemPrompt}`);
       const skillBlock = readBotSkill(bot);
@@ -618,6 +618,132 @@ function syncProjectsToRelay() {
   sendJson({ type: "sync_projects", projects });
 }
 
+function buildAntigravityCompressPrompt({ sourceTitle, sourceProject, messages, note }) {
+  const transcriptLines = (Array.isArray(messages) ? messages : []).map((m, idx) => {
+    const speaker = m.role === "user" ? "老板" : m.botName || "工作台";
+    const text = String(m.text || "").trim();
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    const attPart =
+      atts.length > 0
+        ? ` [附带 ${atts.length} 张图片: ${atts.map((a) => a.filename || "image").join(", ")}]`
+        : "";
+    return `[#${idx + 1} ${speaker}]\n${text}${attPart}`;
+  });
+
+  // Cap raw input around 24k chars to keep CLI args safe and latency crisp
+  let transcript = transcriptLines.join("\n\n");
+  if (transcript.length > 24000) {
+    const head = transcript.slice(0, 6000);
+    const tail = transcript.slice(-17000);
+    transcript = `${head}\n\n...（中段较早记录已省略，保留首尾高信号上下文）...\n\n${tail}`;
+  }
+
+  const focusBlock = note
+    ? `\n【高优保真焦点（老板特别附言）】\n${note}\n你必须确保与上述焦点直接相关的所有细节、决定、数字、路径和约束被完整保留，不可遗漏。\n`
+    : "";
+
+  return [
+    "你是 TalkTalk 的专业上下文压缩引擎。你的任务是将下面的对话记录蒸馏为一份 Antigravity 风格的高密度结构化交接单，交给另一位 AI 助理无缝接力。",
+    "",
+    "严格规则：",
+    "1. 严禁调用任何工具、严禁读写文件、严禁输出任何寒暄或解释性废话，直接输出交接单正文。",
+    "2. 必须使用简洁的中文 Markdown，按以下 6 个固定小节组织（如果某小节确实无内容，写「无」或省略，绝不编造）：",
+    "   - **1. 任务目标**：当前要解决的核心问题或需求是什么",
+    "   - **2. 已完成进展**：已经拍板、落地、改完或验证通过的事项（含关键提交/结果）",
+    "   - **3. 关键事实与上下文**：涉及的重要路径、文件名、接口、配置、数据、图片内容等具体事实",
+    "   - **4. 踩坑与已修问题**：遇到过的报错、根因与已确认的规避方式（防止接手方重复踩雷）",
+    "   - **5. 老板红线与偏好约束**：老板明确提出的要求、否决的方案或边界条件",
+    "   - **6. 下一步待办**：按优先级列出尚未完成或接下来要推进的动作",
+    "3. 信息密度优先：保留具体文件名、参数、数字、报错原文和因果逻辑，删除客套话、重复试错过程和冗长代码全文。",
+    "4. 总字数控制在 600–1600 中文字之间，确保接手方看一眼就能精准继续干活。",
+    focusBlock,
+    `【来源信息】会话：${sourceTitle || "未命名会话"}${sourceProject ? ` · 项目：${sourceProject}` : ""} · 共 ${Array.isArray(messages) ? messages.length : 0} 条有效消息`,
+    "",
+    "【原始对话记录】",
+    transcript,
+  ].join("\n");
+}
+
+function handleCompressContext(msg) {
+  const reqId = msg.reqId;
+  if (!reqId) return;
+  const startTs = Date.now();
+  const prompt = buildAntigravityCompressPrompt({
+    sourceTitle: msg.sourceTitle,
+    sourceProject: msg.sourceProject,
+    messages: msg.messages,
+    note: msg.note,
+  });
+
+  const args = [
+    "--output-format",
+    "text",
+    "--disable-slash-commands",
+    "--effort",
+    "low",
+    "--print-timeout",
+    "65s",
+  ];
+  if (msg.model && typeof msg.model === "string" && msg.model.trim()) {
+    args.push("--model", msg.model.trim());
+  }
+  args.push(`-p=${prompt}`);
+
+  let finished = false;
+  const reply = (payload) => {
+    if (finished) return;
+    finished = true;
+    sendJson({ type: "compress_context_result", reqId, ...payload });
+  };
+
+  let child;
+  try {
+    child = spawn(AGY_BIN, args, {
+      cwd: os.tmpdir(),
+      env: buildAgyEnvForSlot(getActiveAgySlotId()),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    });
+  } catch (err) {
+    reply({ ok: false, error: `启动压缩引擎失败: ${err.message}` });
+    return;
+  }
+
+  let outBuf = "";
+  let errBuf = "";
+  const guardTimer = setTimeout(() => {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+    reply({ ok: false, error: "AI 压缩超时（65s）" });
+  }, 65_000);
+
+  child.stdout.on("data", (c) => {
+    outBuf += c.toString("utf8");
+  });
+  child.stderr.on("data", (c) => {
+    errBuf += c.toString("utf8");
+  });
+  child.on("error", (err) => {
+    clearTimeout(guardTimer);
+    reply({ ok: false, error: `AI 压缩进程异常: ${err.message}` });
+  });
+  child.on("close", (code) => {
+    clearTimeout(guardTimer);
+    const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+    const cleaned = outBuf.trim();
+    if (code === 0 && cleaned.length >= 20) {
+      console.log(`[runner] LLM context compression succeeded in ${durationSec}s (${cleaned.length} chars)`);
+      reply({ ok: true, summary: cleaned, durationSec });
+    } else {
+      const errText = errBuf.trim() || `agy exited with code ${code}`;
+      console.warn(`[runner] LLM context compression failed (${durationSec}s): ${errText.slice(0, 160)}`);
+      reply({ ok: false, error: errText.slice(0, 200), durationSec });
+    }
+  });
+}
+
 function parseSkillFrontmatter(filePath, fallbackName) {
   try {
     const raw = fs.readFileSync(filePath, "utf8").slice(0, 4096);
@@ -898,10 +1024,428 @@ async function fetchAgyToolsAccounts({ forceRefresh = false } = {}) {
   }
 }
 
+// ---- TalkTalk Native Official `agy` CLI Multi-Account Slot Manager (zero Antigravity Tools dependency) ----
+const AGY_SLOTS_DIR = path.join(DATA_DIR, "agy-slots");
+const AGY_SLOTS_FILE = path.join(AGY_SLOTS_DIR, "slots.json");
+const REAL_HOME_DIR = os.homedir();
+
+function loadAgySlotsStore() {
+  const fallback = {
+    activeSlotId: "agy:default",
+    slots: [
+      {
+        id: "agy:default",
+        label: "本机默认账号",
+        email: "",
+        isSystemDefault: true,
+        quotas: [],
+        updatedAt: 0,
+      },
+    ],
+  };
+  try {
+    if (!fs.existsSync(AGY_SLOTS_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(AGY_SLOTS_FILE, "utf8"));
+    const slots = Array.isArray(raw?.slots) ? raw.slots : [];
+    if (!slots.some((s) => s.id === "agy:default")) {
+      slots.unshift(fallback.slots[0]);
+    }
+    const activeSlotId = slots.some((s) => s.id === raw?.activeSlotId)
+      ? raw.activeSlotId
+      : "agy:default";
+    return { activeSlotId, slots };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveAgySlotsStore(store) {
+  try {
+    fs.mkdirSync(AGY_SLOTS_DIR, { recursive: true });
+    const tmp = `${AGY_SLOTS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+    fs.renameSync(tmp, AGY_SLOTS_FILE);
+  } catch (err) {
+    console.warn("[runner] failed to save agy slots store:", err.message);
+  }
+}
+
+function getActiveAgySlotId() {
+  return loadAgySlotsStore().activeSlotId || "agy:default";
+}
+
+function safeLinkEntry(src, dest, { mergeDirIntoSrc = false } = {}) {
+  try {
+    if (!fs.existsSync(src)) return;
+    let destStat = null;
+    try {
+      destStat = fs.lstatSync(dest);
+    } catch {}
+    if (destStat) {
+      if (destStat.isSymbolicLink()) return;
+      if (mergeDirIntoSrc && destStat.isDirectory() && fs.statSync(src).isDirectory()) {
+        // Safely migrate any non-conflicting files created before symlink existed, then replace dir with symlink
+        const entries = fs.readdirSync(dest);
+        for (const name of entries) {
+          const from = path.join(dest, name);
+          const to = path.join(src, name);
+          if (!fs.existsSync(to)) {
+            fs.renameSync(from, to);
+          }
+        }
+        if (fs.readdirSync(dest).length === 0) {
+          fs.rmdirSync(dest);
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const isDir = fs.statSync(src).isDirectory();
+    const type = isDir ? (process.platform === "win32" ? "junction" : "dir") : "file";
+    fs.symlinkSync(src, dest, type);
+  } catch {
+    // ignore symlink errors on restricted entries
+  }
+}
+
+const initializedSlotKeychains = new Set();
+
+function ensureSlotMacKeychain(slotHome) {
+  if (process.platform !== "darwin") return;
+  if (!slotHome || path.resolve(slotHome) === path.resolve(REAL_HOME_DIR)) return;
+  const keychainsDir = path.join(slotHome, "Library", "Keychains");
+  const keychainPath = path.join(keychainsDir, "login.keychain-db");
+  if (initializedSlotKeychains.has(keychainPath) && fs.existsSync(keychainPath)) return;
+
+  const env = { ...process.env, HOME: slotHome };
+  const opts = { env, stdio: "ignore", timeout: 5000 };
+  try {
+    fs.mkdirSync(keychainsDir, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(keychainPath)) {
+      execFileSync("/usr/bin/security", ["create-keychain", "-p", "", keychainPath], opts);
+      execFileSync("/usr/bin/security", ["set-keychain-settings", keychainPath], opts);
+    }
+    execFileSync("/usr/bin/security", ["unlock-keychain", "-p", "", keychainPath], opts);
+    initializedSlotKeychains.add(keychainPath);
+  } catch (err) {
+    console.warn(`[runner] failed to prepare isolated macOS keychain for ${slotHome}:`, err.message);
+  }
+}
+
+function getSlotHomeDir(slotId) {
+  if (!slotId || slotId === "agy:default") return REAL_HOME_DIR;
+  const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const slotHome = path.join(AGY_SLOTS_DIR, safeId, "home");
+  fs.mkdirSync(slotHome, { recursive: true });
+
+  // Share workspace folders, SSH, Skills, MCP & Brain/Conversation history via symlinks; isolate only agy OAuth credentials
+  const topEntries = ["Desktop", "Documents", "Downloads", ".ssh", ".agents", ".local", ".nvm", ".npmrc", ".gitconfig", ".git-credentials"];
+  for (const name of topEntries) {
+    safeLinkEntry(path.join(REAL_HOME_DIR, name), path.join(slotHome, name));
+  }
+
+  const realGemini = path.join(REAL_HOME_DIR, ".gemini");
+  const slotGemini = path.join(slotHome, ".gemini");
+  fs.mkdirSync(slotGemini, { recursive: true });
+  for (const name of ["GEMINI.md", "config"]) {
+    safeLinkEntry(path.join(realGemini, name), path.join(slotGemini, name));
+  }
+
+  const realCli = path.join(realGemini, "antigravity-cli");
+  const slotCli = path.join(slotGemini, "antigravity-cli");
+  fs.mkdirSync(slotCli, { recursive: true });
+  for (const name of ["brain", "conversations", "annotations", "mcp", "mcp_config.json", "settings.json", "plugin_bin"]) {
+    safeLinkEntry(path.join(realCli, name), path.join(slotCli, name), {
+      mergeDirIntoSrc: name === "conversations" || name === "annotations",
+    });
+  }
+
+  ensureSlotMacKeychain(slotHome);
+  return slotHome;
+}
+
+function buildAgyEnvForSlot(slotId) {
+  if (!slotId || slotId === "agy:default") return { ...process.env };
+  const slotHome = getSlotHomeDir(slotId);
+  return {
+    ...process.env,
+    HOME: slotHome,
+    USERPROFILE: slotHome,
+  };
+}
+
+function runAgyCliQuick(args, slotId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const child = spawn(AGY_BIN, args, {
+      cwd: AGY_CWD,
+      env: buildAgyEnvForSlot(slotId),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    });
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        forceKillChild(child);
+        resolve({ code: -1, stdout, stderr: `${stderr}\n[timeout]` });
+      }
+    }, timeoutMs);
+    child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
+    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code: -1, stdout, stderr: err.message });
+      }
+    });
+    child.on("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code: code ?? 1, stdout, stderr });
+      }
+    });
+  });
+}
+
+function parseAgyUsageOutput(rawText) {
+  const clean = String(rawText || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+  const quotas = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = line.match(/^(.*?)\s+(Weekly Limit Remaining|Five Hour Limit Remaining)\s+(\d+)%(?:\s+(.+))?$/i);
+    if (!m) continue;
+    const group = m[1].trim();
+    const isWeekly = /weekly/i.test(m[2]);
+    const pct = Math.max(0, Math.min(100, Number(m[3])));
+    const resetRaw = (m[4] || "").trim().replace(/\s*CST$/i, "").replace(/^\d{4}-/, "");
+    const shortGroup = /gemini/i.test(group)
+      ? "Gemini"
+      : /claude|gpt/i.test(group)
+        ? "Claude/GPT"
+        : group.slice(0, 12);
+    quotas.push({
+      name: `${shortGroup} ${isWeekly ? "周额" : "5h"}`,
+      percentage: pct,
+      resetTime: resetRaw || null,
+    });
+  }
+  return quotas;
+}
+
+async function probeAgySlot(slotId, { fetchUsage = true } = {}) {
+  const statusRes = await runAgyCliQuick(["login", "--status"], slotId, 8000);
+  const combined = `${statusRes.stdout}\n${statusRes.stderr}`;
+  const signedIn = statusRes.code === 0;
+  const emailMatch = combined.match(/Signed in as\s+([^\s()]+)/i);
+  const email = emailMatch ? emailMatch[1].trim() : "";
+
+  let quotas = [];
+  if (signedIn && fetchUsage) {
+    const usageRes = await runAgyCliQuick(["usage"], slotId, 15000);
+    quotas = parseAgyUsageOutput(`${usageRes.stdout}\n${usageRes.stderr}`);
+  }
+  return { signedIn, email, quotas };
+}
+
+async function fetchNativeAgyAccounts({ forceRefresh = false } = {}) {
+  const store = loadAgySlotsStore();
+  let changed = false;
+
+  for (const slot of store.slots) {
+    const needsProbe = forceRefresh || !slot.email || !slot.updatedAt || (Date.now() - slot.updatedAt > 5 * 60 * 1000);
+    if (needsProbe) {
+      const probed = await probeAgySlot(slot.id, { fetchUsage: true });
+      if (probed.email && probed.email !== slot.email) {
+        slot.email = probed.email;
+        changed = true;
+      }
+      if (probed.quotas.length > 0 || forceRefresh) {
+        slot.quotas = probed.quotas;
+        changed = true;
+      }
+      slot.signedIn = probed.signedIn;
+      slot.updatedAt = Date.now();
+    }
+  }
+  if (changed) saveAgySlotsStore(store);
+
+  const accounts = store.slots.map((slot) => ({
+    id: slot.id,
+    email: slot.email || (slot.signedIn === false ? "未登录（点击重新登录）" : ""),
+    name: slot.label || slot.email || "本机默认账号",
+    tier: slot.isSystemDefault ? "官方 CLI · 默认" : "官方 CLI · 独立槽位",
+    isCurrent: store.activeSlotId === slot.id,
+    disabled: slot.signedIn === false,
+    quotas: Array.isArray(slot.quotas) ? slot.quotas : [],
+    nativeSlot: true,
+    removable: !slot.isSystemDefault,
+  }));
+
+  return {
+    available: true,
+    reason: "ok",
+    message: "",
+    accounts,
+    updatedAt: Date.now(),
+  };
+}
+
+let activeAgyLoginChild = null;
+
+async function addNativeAgyAccountSlot(label = "") {
+  if (activeAgyLoginChild) {
+    return { ok: false, error: "当前已有官方登录流程正在进行中，请在浏览器完成登录" };
+  }
+  const slotId = `agy:slot-${Date.now().toString(36)}`;
+  const slotHome = getSlotHomeDir(slotId);
+  console.log(`[runner] starting official agy login for new slot ${slotId} (home=${slotHome})`);
+
+  return await new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const child = spawn(AGY_BIN, ["login"], {
+      cwd: AGY_CWD,
+      env: buildAgyEnvForSlot(slotId),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: false,
+      shell: false,
+    });
+    activeAgyLoginChild = child;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        activeAgyLoginChild = null;
+        forceKillChild(child);
+        resolve({ ok: false, error: "等待浏览器官方登录超时（3分钟），请重试" });
+      }
+    }, 180_000);
+
+    child.stdout.on("data", (c) => { stdout += c.toString("utf8"); });
+    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        activeAgyLoginChild = null;
+        resolve({ ok: false, error: `启动 agy login 失败: ${err.message}` });
+      }
+    });
+    child.on("close", async (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      activeAgyLoginChild = null;
+      if (code !== 0) {
+        resolve({ ok: false, error: `官方登录未完成 (exit=${code}) ${stderr.trim().slice(0, 120)}` });
+        return;
+      }
+      const probed = await probeAgySlot(slotId, { fetchUsage: true });
+      if (!probed.signedIn) {
+        resolve({ ok: false, error: "登录已结束但未检测到有效账号状态，请重试" });
+        return;
+      }
+      const store = loadAgySlotsStore();
+      const dup = probed.email
+        ? store.slots.find(
+            (s) => s.email && s.email.toLowerCase() === probed.email.toLowerCase()
+          )
+        : null;
+      if (dup) {
+        // Same Google account already exists in another slot: clean up duplicate slot dir and activate existing one
+        try {
+          const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+          fs.rmSync(path.join(AGY_SLOTS_DIR, safeId), { recursive: true, force: true });
+        } catch {}
+        dup.quotas = probed.quotas;
+        dup.signedIn = true;
+        dup.updatedAt = Date.now();
+        saveAgySlotsStore(store);
+        await syncAccountsToRelay({ forceRefresh: false });
+        resolve({
+          ok: true,
+          email: probed.email,
+          slotId: dup.id,
+          duplicate: true,
+        });
+        return;
+      }
+
+      const cleanLabel = String(label || "").trim() || (probed.email ? probed.email.split("@")[0] : `账号 ${store.slots.length + 1}`);
+      store.slots.push({
+        id: slotId,
+        label: cleanLabel,
+        email: probed.email,
+        isSystemDefault: false,
+        signedIn: true,
+        quotas: probed.quotas,
+        updatedAt: Date.now(),
+      });
+      // Do NOT auto-switch activeSlotId on add to avoid unnecessary account hopping
+      saveAgySlotsStore(store);
+      await syncAccountsToRelay({ forceRefresh: false });
+      resolve({ ok: true, email: probed.email, slotId });
+    });
+  });
+}
+
+async function removeNativeAgyAccountSlot(slotId) {
+  if (!slotId || slotId === "agy:default") {
+    return { ok: false, error: "默认系统槽位不可移除" };
+  }
+  const store = loadAgySlotsStore();
+  const idx = store.slots.findIndex((s) => s.id === slotId);
+  if (idx < 0) return { ok: false, error: "未找到该账号槽位" };
+  store.slots.splice(idx, 1);
+  if (store.activeSlotId === slotId) {
+    store.activeSlotId = "agy:default";
+  }
+  saveAgySlotsStore(store);
+  try {
+    const safeId = String(slotId).replace(/^agy:/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+    fs.rmSync(path.join(AGY_SLOTS_DIR, safeId), { recursive: true, force: true });
+  } catch {}
+  await syncAccountsToRelay({ forceRefresh: false });
+  return { ok: true };
+}
+
+let switchingSlotInFlight = null;
+
+async function switchNativeAgySlot(slotId) {
+  const store = loadAgySlotsStore();
+  const target = store.slots.find((s) => s.id === slotId);
+  if (!target) return { ok: false, error: "未找到指定的官方 CLI 账号槽位" };
+  if (switchingSlotInFlight === slotId) {
+    return { ok: true, email: target.email || target.label, deduped: true };
+  }
+  switchingSlotInFlight = slotId;
+  try {
+    store.activeSlotId = target.id;
+    saveAgySlotsStore(store);
+    // Push active slot change immediately (sub-second UI feedback)
+    await syncAccountsToRelay({ forceRefresh: false });
+    // Refresh live quotas quietly in the background without blocking switch confirmation
+    syncAccountsToRelay({ forceRefresh: true }).catch(() => {});
+    return { ok: true, email: target.email || target.label };
+  } finally {
+    switchingSlotInFlight = null;
+  }
+}
+
 async function syncAccountsToRelay({ forceRefresh = false } = {}) {
-  const payload = await fetchAgyToolsAccounts({ forceRefresh });
-  sendJson({ type: "sync_accounts", ...payload });
-  return payload;
+  // Primary: TalkTalk native official `agy` CLI multi-slot manager (always available, zero Tools dependency)
+  const nativePayload = await fetchNativeAgyAccounts({ forceRefresh });
+  sendJson({ type: "sync_accounts", ...nativePayload });
+  return nativePayload;
 }
 
 async function switchAgyToolsAccount(accountId) {
@@ -1062,8 +1606,11 @@ function maybeAutoCompactSession(sessionKey, kind, actorName) {
 
   compactingConversations.add(convId);
   console.log(`[runner] auto-compacting ${kind} conversation ${convId.slice(0, 8)} (${sizeMb}MB, ${turns} turns)...`);
+  const activeSlotId = getActiveAgySlotId();
+  const activeAgyEnv = buildAgyEnvForSlot(activeSlotId);
   const compactChild = spawn(AGY_BIN, ["conversations", "compact", "-y", convId], {
     cwd: AGY_CWD,
+    env: activeAgyEnv,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     shell: false,
@@ -1213,68 +1760,7 @@ function runTask(msg) {
     effectiveUserText = `${effectiveUserText}\n\n[老板随消息发送了 ${savedAttachments.length} 张图片，已保存到本机路径，请务必先调用 read_file 工具查看这些图片再作答]\n${lines.join("\n")}`.trim();
   }
 
-  // Handle pure /compact command directly via `agy conversations compact -y <convId>`
-  if (/^\/compact\s*$/i.test(effectiveUserText)) {
-    if (!existingConvId) {
-      sendJson({
-        type: "task_done",
-        taskId,
-        text: "当前是全新会话，还没有历史上下文可压缩。",
-        durationSec: 0,
-      });
-      return;
-    }
-    const startTs = Date.now();
-    sendJson({
-      type: "task_status",
-      taskId,
-      statusText: `${NODE_NAME} 正在压缩当前会话上下文...`,
-    });
-    const compactChild = spawn(AGY_BIN, ["conversations", "compact", "-y", existingConvId], {
-      cwd: effectiveCwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: false,
-    });
-    runningChildren.set(taskId, compactChild);
-    let outBuf = "";
-    let errBuf = "";
-    compactChild.stdout.on("data", (c) => (outBuf += c.toString("utf8")));
-    compactChild.stderr.on("data", (c) => (errBuf += c.toString("utf8")));
-    compactChild.on("error", (err) => {
-      runningChildren.delete(taskId);
-      sendJson({ type: "task_error", taskId, error: `压缩上下文失败：${err.message}` });
-      finishSessionSlot(sessionKey, taskId, kind, displayActor);
-    });
-    compactChild.on("close", (code) => {
-      runningChildren.delete(taskId);
-      const sec = Number(((Date.now() - startTs) / 1000).toFixed(1));
-      const summary = (outBuf || errBuf || "").trim();
-      if (code === 0) {
-        if (sessions[sessionKey]) {
-          sessions[sessionKey].turnsSinceCompact = 0;
-          sessions[sessionKey].lastCompactAt = Date.now();
-          saveSessions();
-        }
-        sendJson({
-          type: "task_done",
-          taskId,
-          text: summary
-            ? `上下文压缩完成：\n\`\`\`\n${summary}\n\`\`\``
-            : "当前会话上下文已压缩完成（原记录已自动保留备份）。",
-          durationSec: sec,
-        });
-      } else {
-        sendJson({
-          type: "task_error",
-          taskId,
-          error: summary || `压缩失败（退出码 ${code}）`,
-        });
-      }
-      finishSessionSlot(sessionKey, taskId, kind, displayActor);
-    });
-    return;
-  }
+  // Note: /compact is now handled centrally by Relay + handleCompressContext (Antigravity-style LLM structured compression)
 
   // Materialize cloud-hosted skill into temp dir (zero local residue, works on any fresh machine!)
   const localCloudSkillPath = materializeCloudSkill(cloudSkill);
@@ -1333,8 +1819,13 @@ function runTask(msg) {
   });
 
   const startTs = Date.now();
+  const activeSlotId = getActiveAgySlotId();
   const child = spawn(AGY_BIN, args, {
     cwd: effectiveCwd,
+    env: {
+      ...buildAgyEnvForSlot(activeSlotId),
+      ...(effectiveSessionId ? { TALKTALK_SESSION_ID: String(effectiveSessionId) } : {}),
+    },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     shell: false,
@@ -1503,6 +1994,7 @@ function runTask(msg) {
     doneSent = true;
     stopThinkingTail();
     runningChildren.delete(taskId);
+    console.warn(`[runner] task ${taskId.slice(0, 8)} error: ${String(errText || "").slice(0, 400)}`);
     sendJson({
       type: "task_error",
       taskId,
@@ -1546,7 +2038,13 @@ function runTask(msg) {
       const r = ev.result;
       if (r.conversation_id) saveConvId(r.conversation_id);
       if (r.status && r.status !== "SUCCESS") {
-        finishError(r.error || r.response || `agy status: ${r.status}`);
+        const errMsg = String(r.error || r.response || `agy status: ${r.status}`);
+        if (existingConvId && /conversation|not found|invalid/i.test(errMsg)) {
+          sessions[sessionKey] = { conversationId: null, lastSeenSeq: 0 };
+          saveSessions();
+          syncCursorsToRelay();
+        }
+        finishError(errMsg);
       } else {
         const finalResp = (r.response || textAcc || "").trim();
         if (!finalResp && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
@@ -1957,6 +2455,7 @@ function runSilentAntigravityUpdate() {
     syncProjectsToRelay();
     syncSkillsToRelay();
     syncAccountsToRelay();
+    sendJson({ type: "runner_capabilities", capabilities: { llmCompress: true } });
     reportAntigravityEngineStatus(false);
 
     clearTimers();
@@ -2044,6 +2543,11 @@ function runSilentAntigravityUpdate() {
       return;
     }
 
+    if (msg.type === "compress_context") {
+      handleCompressContext(msg);
+      return;
+    }
+
     if (msg.type === "check_cli_engine") {
       reportAntigravityEngineStatus(false);
       return;
@@ -2070,14 +2574,50 @@ function runSilentAntigravityUpdate() {
     }
 
     if (msg.type === "switch_account" && msg.accountId) {
-      console.log(`[runner] switching Antigravity account -> ${msg.accountId}`);
-      switchAgyToolsAccount(String(msg.accountId)).then((res) => {
+      const targetId = String(msg.accountId);
+      console.log(`[runner] switching Antigravity account -> ${targetId}`);
+      const switcher = targetId.startsWith("agy:")
+        ? switchNativeAgySlot(targetId)
+        : switchAgyToolsAccount(targetId);
+      switcher.then((res) => {
         sendJson({
           type: "account_action_result",
           requestId: msg.requestId || null,
           action: "switch",
           ok: res.ok,
-          message: res.ok ? `${NODE_NAME} 已切换 Antigravity 账号` : res.error,
+          message: res.ok ? `${NODE_NAME} 已瞬间切换官方 agy 账号${res.email ? ` (${res.email})` : ""}` : res.error,
+        });
+      });
+      return;
+    }
+
+    if (msg.type === "add_agy_account") {
+      console.log(`[runner] adding official agy account slot (label=${msg.label || ""})`);
+      addNativeAgyAccountSlot(msg.label || "").then((res) => {
+        sendJson({
+          type: "account_action_result",
+          requestId: msg.requestId || null,
+          action: "add",
+          ok: res.ok,
+          message: res.ok
+            ? res.duplicate
+              ? `${NODE_NAME} 账号 (${res.email || "该账号"}) 已在槽位中，当前使用账号保持不变`
+              : `${NODE_NAME} 已添加备用账号 (${res.email || "新槽位"})，当前使用账号保持不变`
+            : res.error,
+        });
+      });
+      return;
+    }
+
+    if (msg.type === "remove_agy_account" && msg.accountId) {
+      console.log(`[runner] removing official agy account slot -> ${msg.accountId}`);
+      removeNativeAgyAccountSlot(String(msg.accountId)).then((res) => {
+        sendJson({
+          type: "account_action_result",
+          requestId: msg.requestId || null,
+          action: "remove",
+          ok: res.ok,
+          message: res.ok ? `${NODE_NAME} 已移除独立账号槽位` : res.error,
         });
       });
       return;

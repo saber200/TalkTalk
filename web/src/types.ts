@@ -95,6 +95,8 @@ export interface AccountInfo {
   isCurrent: boolean;
   disabled?: boolean;
   quotas?: AccountQuota[];
+  nativeSlot?: boolean;
+  removable?: boolean;
 }
 
 export interface NodeAccountsState {
@@ -116,6 +118,12 @@ export interface SessionInfo {
   title: string;
   customTitle?: boolean;
   archived?: boolean;
+  compactedContext?: {
+    compactedAt: number;
+    originalChars: number;
+    compressedChars: number;
+    savedPercent: number;
+  } | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -212,6 +220,7 @@ export interface MessageHandoffCard {
   originalChars: number;
   compressedChars: number;
   savedPercent: number;
+  compressionMode?: "llm" | "verbatim" | "fallback";
   note?: string;
   summary: string;
   createdAt: number;

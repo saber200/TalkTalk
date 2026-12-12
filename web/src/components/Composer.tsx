@@ -31,13 +31,13 @@ import { AvatarOrb, getAccentSoftBg } from "@/components/AvatarOrb";
 import { Popover } from "@/components/ui/Popover";
 import { startWavRecording, type WavRecorderHandle } from "@/lib/audioRecorder";
 import { apiUrl, cn, cleanNodeName } from "@/lib/utils";
+import { formatTokenCount, type ContextUsageInfo } from "@/lib/preferences";
 import type {
   BotInfo,
   ChatAttachment,
   CloudSkillInfo,
   DeviceInfo,
   ModelInfo,
-  PluginComposerTool,
   QueuedMessageItem,
   RunnerNode,
   SessionInfo,
@@ -126,7 +126,6 @@ interface ComposerProps {
   onStop: () => void;
   token: string;
   cloudSkills: CloudSkillInfo[];
-  pluginTools?: PluginComposerTool[];
   attachments: ChatAttachment[];
   onAddAttachment: (att: ChatAttachment) => void;
   onRemoveAttachment: (id: string) => void;
@@ -146,6 +145,9 @@ interface ComposerProps {
   selectedNodeId: string;
   onSelectNode: (id: string) => void;
   onSetInvokeBot: (botId: string | null) => void;
+  sendKey?: "enter" | "mod_enter";
+  contextUsage?: ContextUsageInfo | null;
+  onCompactSession?: () => void;
 }
 
 type EffortLevel = "low" | "medium" | "high";
@@ -230,7 +232,6 @@ export function Composer({
   onStop,
   token,
   cloudSkills,
-  pluginTools = [],
   attachments,
   onAddAttachment,
   onRemoveAttachment,
@@ -250,6 +251,9 @@ export function Composer({
   selectedNodeId,
   onSelectNode,
   onSetInvokeBot,
+  sendKey = "enter",
+  contextUsage = null,
+  onCompactSession,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -312,7 +316,6 @@ export function Composer({
     try {
       const wavBlob = await handle.stop();
       if (wavBlob.size < 2000) {
-        onToast("录音时间太短啦，请再说一次", "info");
         setVoiceState("idle");
         return;
       }
@@ -335,9 +338,7 @@ export function Composer({
         throw new Error(json?.error || `识别失败 (${resp.status})`);
       }
       const text = String(json?.text || "").trim();
-      if (!text) {
-        onToast("没听清说话内容，请靠近麦克风重试", "info");
-      } else {
+      if (text) {
         const nextVal = value.trim() ? `${value.trimEnd()} ${text}` : text;
         onChange(nextVal);
         requestAnimationFrame(() => {
@@ -613,7 +614,11 @@ export function Composer({
         }
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const isSendTrigger =
+      sendKey === "mod_enter"
+        ? e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing
+        : e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing;
+    if (isSendTrigger) {
       e.preventDefault();
       if (canSend) {
         setSlashManualOpen(false);
@@ -623,7 +628,7 @@ export function Composer({
   };
 
   return (
-    <div className="shrink-0 px-3 pt-1 pb-3 md:px-6 md:pb-5">
+    <div className="shrink-0 px-2.5 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5">
       <div className="relative mx-auto max-w-[780px]">
         {/* Queued Messages Strip (Workspace mode: interrupt & send immediately, or wait in order) */}
         {queuedMessages.length > 0 && (
@@ -854,32 +859,6 @@ export function Composer({
               <ImagePlus size={14.5} strokeWidth={1.8} />
             </button>
 
-            {/* Plugin Slot: composer.tools */}
-            {pluginTools.map((tool) => (
-              <button
-                key={tool.id}
-                type="button"
-                disabled={!connected || !session}
-                title={tool.description || tool.label}
-                onClick={() => {
-                  const nextVal = value.trim()
-                    ? `${tool.promptTemplate}${value}`
-                    : tool.promptTemplate;
-                  onChange(nextVal);
-                  requestAnimationFrame(() => {
-                    const el = textareaRef.current;
-                    if (el) {
-                      el.focus();
-                      el.setSelectionRange(nextVal.length, nextVal.length);
-                    }
-                  });
-                }}
-                className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-              >
-                <Sparkles size={11.5} strokeWidth={1.85} className="opacity-75" />
-                <span>{tool.label}</span>
-              </button>
-            ))}
             {/* Workspace Mode: Invoke Assistant Ability Selector */}
             {session?.kind === "workspace" && (
               <div className="inline-flex items-center">
@@ -1175,8 +1154,60 @@ export function Composer({
             )}
           </div>
 
-          {/* Voice STT + Send / Stop action */}
+          {/* Context Watermark + Voice STT + Send / Stop action */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {contextUsage && contextUsage.turnCount > 0 && (
+              (() => {
+                const pct = Math.min(100, Math.max(0, contextUsage.percent));
+                const warnThreshold = contextUsage.thresholdPercent > 0 ? contextUsage.thresholdPercent : 85;
+                const isDanger = pct >= warnThreshold;
+                const isWarn = !isDanger && pct >= Math.max(50, warnThreshold - 15);
+                const r = 6;
+                const c = 2 * Math.PI * r;
+                const dashOffset = c * (1 - Math.max(pct, 2) / 100);
+                const displayPct = pct > 0 && pct < 1 ? "<1%" : `${Math.round(pct)}%`;
+                return (
+                  <button
+                    type="button"
+                    disabled={!connected || isBusy || !onCompactSession}
+                    onClick={() => onCompactSession?.()}
+                    title={`上下文占用 ${formatTokenCount(contextUsage.usedTokens)} / ${formatTokenCount(contextUsage.limitTokens)} (${pct.toFixed(1)}%) · 点击立即 /compact 压缩${contextUsage.thresholdPercent > 0 ? ` · 满 ${contextUsage.thresholdPercent}% 自动压缩` : ""}`}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-full border px-2 text-[11.5px] font-medium tabular-nums transition-all active:scale-95 disabled:opacity-50",
+                      isDanger
+                        ? "border-red-500/40 bg-red-500/10 text-red-600 hover:bg-red-500/18 dark:text-red-400"
+                        : isWarn
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 16 16" className="-rotate-90 shrink-0">
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r={r}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeOpacity="0.2"
+                        strokeWidth="2"
+                      />
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r={r}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeDasharray={c}
+                        strokeDashoffset={dashOffset}
+                      />
+                    </svg>
+                    <span>{displayPct}</span>
+                  </button>
+                );
+              })()
+            )}
             {voiceState === "recording" && (
               <div className="inline-flex h-8 items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/10 px-2.5 text-[11.5px] font-medium text-red-600 dark:text-red-400">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />

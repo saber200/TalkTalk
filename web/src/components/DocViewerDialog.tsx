@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownContent } from "@/components/MarkdownContent";
-import { apiUrl, cn } from "@/lib/utils";
+import { apiUrl, cn, copyTextToClipboard } from "@/lib/utils";
 
 export interface DocViewerTarget {
   nodeId: string;
@@ -102,11 +102,11 @@ export function DocViewerDialog({ target, token, onClose }: DocViewerDialogProps
 
   const handleCopy = async () => {
     if (!doc?.content) return;
-    try {
-      await navigator.clipboard.writeText(doc.content);
+    const ok = await copyTextToClipboard(doc.content);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {}
+    }
   };
 
   const handleDownload = () => {

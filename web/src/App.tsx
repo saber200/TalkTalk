@@ -3,7 +3,6 @@ import { io, type Socket } from "socket.io-client";
 import {
   Archive,
   AtSign,
-  Blocks,
   Copy,
   ExternalLink,
   Eye,
@@ -11,11 +10,11 @@ import {
   Forward,
   Globe,
   Menu,
-  Network,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Plus,
-  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -37,7 +36,18 @@ import {
 } from "@/components/RightWorkspacePanel";
 import { Sidebar, type DeviceGroupOption } from "@/components/Sidebar";
 import { Dialog } from "@/components/ui/Dialog";
-import { apiUrl, cleanNodeName, cn } from "@/lib/utils";
+import {
+  FONT_STACKS,
+  THEME_PRESETS,
+  estimateSessionContext,
+  loadPreferences,
+  playNotificationChime,
+  resolveEffectiveTheme,
+  savePreferences,
+  shiftHexBrightness,
+  type TalkTalkPreferences,
+} from "@/lib/preferences";
+import { apiUrl, cleanNodeName, cn, copyTextToClipboard } from "@/lib/utils";
 import type {
   BotInfo,
   ChatAttachment,
@@ -50,8 +60,6 @@ import type {
   ModelProviderInfo,
   NodeAccountsState,
   PendingPairing,
-  PluginComposerTool,
-  PluginHeaderAction,
   PluginInfo,
   PluginRightPanelTab,
   ProactiveBrainState,
@@ -76,6 +84,12 @@ const THEME_KEY = "talktalk_theme_v1";
 const SIDEBAR_COLLAPSED_KEY = "talktalk_sidebar_collapsed_v1";
 const SIDEBAR_WIDTH_KEY = "talktalk_sidebar_width_v1";
 const RIGHT_PANEL_WIDTH_KEY = "talktalk_right_panel_width_v1";
+const COMPLETED_BADGES_KEY = "talktalk_completed_badges_v1";
+const DRAFT_SESSION_PREFIX = "__draft__";
+
+function isDraftSession(sess?: SessionInfo | null): boolean {
+  return Boolean(sess && sess.id.startsWith(DRAFT_SESSION_PREFIX));
+}
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -116,6 +130,7 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState(
     () => localStorage.getItem(SESSION_KEY) || ""
   );
+  const [draftSession, setDraftSession] = useState<SessionInfo | null>(null);
   const [activeAssistantId, setActiveAssistantId] = useState(
     () => localStorage.getItem(BOT_KEY) || ""
   );
@@ -129,8 +144,25 @@ export default function App() {
     () => localStorage.getItem(MODEL_KEY) || "gemini-4-neon-medium"
   );
 
+  const [prefs, setPrefs] = useState<TalkTalkPreferences>(() =>
+    loadPreferences(localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light")
+  );
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+
+  const updatePrefs = useCallback((patch: Partial<TalkTalkPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
+
   const [theme, setTheme] = useState<ThemeMode>(() =>
-    localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light"
+    resolveEffectiveTheme(
+      loadPreferences(localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light")
+        .themePreference
+    )
   );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(
@@ -144,16 +176,64 @@ export default function App() {
   const [mainView, setMainView] = useState<MainViewMode>("chat");
   const [edithHeroCompact, setEdithHeroCompact] = useState(false);
 
-  // Right split workspace panel (Doc Preview + Embedded Browser)
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
-  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>("doc");
+  // Right split workspace panel (Doc Preview + Embedded Browser + Plugin Tabs), isolated per session
+  type SessionRightPanelState = {
+    open: boolean;
+    mode: RightPanelMode;
+    docTarget: DocViewerTarget | null;
+    browserUrl: string;
+  };
+  const DEFAULT_RIGHT_PANEL_STATE: SessionRightPanelState = {
+    open: false,
+    mode: "doc",
+    docTarget: null,
+    browserUrl: "",
+  };
+  const [rightPanelsBySession, setRightPanelsBySession] = useState<
+    Record<string, SessionRightPanelState>
+  >({});
   const [rightPanelWidth, setRightPanelWidth] = useState(() => {
     const saved = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 340 && saved <= 920 ? saved : 520;
   });
-  const [rightDocTarget, setRightDocTarget] = useState<DocViewerTarget | null>(null);
-  const [rightBrowserUrl, setRightBrowserUrl] = useState("");
-  const rightPanelRef = useRef<RightWorkspacePanelHandle | null>(null);
+  const rightPanelRefs = useRef<Map<string, RightWorkspacePanelHandle>>(new Map());
+  const draftSessionRef = useRef(draftSession);
+  draftSessionRef.current = draftSession;
+  const activeWorkspaceKey = draftSession?.id || activeSessionId || "__global__";
+  const activeWorkspaceKeyRef = useRef(activeWorkspaceKey);
+  activeWorkspaceKeyRef.current = activeWorkspaceKey;
+
+  const updateSessionRightPanel = useCallback(
+    (
+      sid: string,
+      updater:
+        | Partial<SessionRightPanelState>
+        | ((prev: SessionRightPanelState) => SessionRightPanelState)
+    ) => {
+      const key = String(sid || "").trim() || "__global__";
+      setRightPanelsBySession((prevMap) => {
+        const current = prevMap[key] || DEFAULT_RIGHT_PANEL_STATE;
+        const next =
+          typeof updater === "function" ? updater(current) : { ...current, ...updater };
+        return { ...prevMap, [key]: next };
+      });
+    },
+    []
+  );
+
+  const updateActiveRightPanel = useCallback(
+    (
+      updater:
+        | Partial<SessionRightPanelState>
+        | ((prev: SessionRightPanelState) => SessionRightPanelState)
+    ) => {
+      updateSessionRightPanel(activeWorkspaceKeyRef.current, updater);
+    },
+    [updateSessionRightPanel]
+  );
+
+  const activeRightPanel = rightPanelsBySession[activeWorkspaceKey] || DEFAULT_RIGHT_PANEL_STATE;
+  const rightPanelOpen = activeRightPanel.open;
   const [linkContextMenu, setLinkContextMenu] = useState<{
     x: number;
     y: number;
@@ -164,6 +244,23 @@ export default function App() {
   const [inputText, setInputText] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageItem[]>>({});
+  const [completedBadges, setCompletedBadges] = useState<Record<string, "done" | "error">>(() => {
+    try {
+      const raw = localStorage.getItem(COMPLETED_BADGES_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const clean: Record<string, "done" | "error"> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v === "done" || v === "error") clean[k] = v;
+        }
+        return clean;
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return {};
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Dialog states (replacing native prompt / confirm)
@@ -174,7 +271,6 @@ export default function App() {
   const [handoffSelectMode, setHandoffSelectMode] = useState(false);
   const [selectedHandoffMsgIds, setSelectedHandoffMsgIds] = useState<string[]>([]);
   const [handoffTargetMessageIds, setHandoffTargetMessageIds] = useState<string[] | null>(null);
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   // Add project & Move session dialogs
   const [addProjectNodeId, setAddProjectNodeId] = useState<string | null>(null);
@@ -189,8 +285,88 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const mainViewRef = useRef(mainView);
+  mainViewRef.current = mainView;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const knownPairingIdsRef = useRef<Set<string>>(new Set());
 
-  // Theme sync
+  const summarizeForNotify = useCallback((raw?: string | null) => {
+    const clean = String(raw || "")
+      .replace(/```[\s\S]*?```/g, "[代码块]")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_~#>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) return "任务已处理完毕，点击查看详情";
+    return clean.length > 96 ? `${clean.slice(0, 96)}…` : clean;
+  }, []);
+
+  const notifyDesktop = useCallback(
+    (payload: {
+      title: string;
+      body: string;
+      sessionId?: string;
+      force?: boolean;
+      openDevices?: boolean;
+      silent?: boolean;
+      bypassToggle?: boolean;
+    }) => {
+      if (!payload.bypassToggle && !prefsRef.current.notificationsEnabled) {
+        return;
+      }
+      if (prefsRef.current.soundEnabled && !payload.silent) {
+        playNotificationChime(prefsRef.current.soundVolume);
+      }
+      const desktopApi = (window as unknown as {
+        talktalkDesktop?: {
+          showNotification?: (p: {
+            title: string;
+            body: string;
+            sessionId?: string;
+            force?: boolean;
+            openDevices?: boolean;
+            silent?: boolean;
+          }) => Promise<unknown>;
+        };
+      }).talktalkDesktop;
+
+      if (desktopApi?.showNotification) {
+        desktopApi.showNotification(payload).catch(() => {});
+        return;
+      }
+
+      // Fallback for HTTPS/localhost browser tabs
+      try {
+        if (
+          typeof Notification !== "undefined" &&
+          Notification.permission === "granted" &&
+          (payload.force || document.hidden)
+        ) {
+          new Notification(payload.title, { body: payload.body });
+        }
+      } catch {
+        // ignore browser notification errors
+      }
+    },
+    []
+  );
+
+  // Theme sync (supports system / light / dark tri-state)
+  useEffect(() => {
+    const sync = () => setTheme(resolveEffectiveTheme(prefs.themePreference));
+    sync();
+    if (prefs.themePreference !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, [prefs.themePreference]);
+
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", theme === "dark");
@@ -198,6 +374,67 @@ export default function App() {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", theme === "dark" ? "#111113" : "#FAF8F5");
   }, [theme]);
+
+  // Sync desktop-level app preferences (preventSleep, keepInTray, remoteControlEnabled) via Electron IPC
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        updateAppPrefs?: (p: {
+          preventSleep: boolean;
+          keepInTray: boolean;
+          remoteControlEnabled: boolean;
+        }) => Promise<unknown>;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.updateAppPrefs) return;
+    desktopApi
+      .updateAppPrefs({
+        preventSleep: prefs.preventSleep,
+        keepInTray: prefs.keepInTray,
+        remoteControlEnabled: prefs.remoteControlEnabled,
+      })
+      .catch(() => {});
+  }, [prefs.preventSleep, prefs.keepInTray, prefs.remoteControlEnabled]);
+
+  // Sync UI zoom (Electron native webContents zoom when available, CSS zoom fallback otherwise)
+  useEffect(() => {
+    const pct = Math.max(70, Math.min(160, Math.round(prefs.uiZoom || 100)));
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        setZoom?: (percent: number) => Promise<unknown>;
+      };
+    }).talktalkDesktop;
+    if (desktopApi?.setZoom) {
+      document.documentElement.style.zoom = "";
+      desktopApi.setZoom(pct).catch(() => {});
+    } else {
+      document.documentElement.style.zoom = pct === 100 ? "" : `${pct}%`;
+    }
+  }, [prefs.uiZoom]);
+
+  // Support Ctrl/Cmd + wheel (and trackpad pinch) zoom across desktop & web
+  useEffect(() => {
+    let lastWheelAt = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 90) return;
+      if (Math.abs(e.deltaY) < 2) return;
+      lastWheelAt = now;
+      const step = e.deltaY < 0 ? 10 : -10;
+      setPrefs((prev) => {
+        const current = Math.round(prev.uiZoom || 100);
+        const nextVal = Math.max(70, Math.min(160, current + step));
+        if (nextVal === current) return prev;
+        const next = { ...prev, uiZoom: nextVal };
+        savePreferences(next);
+        return next;
+      });
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, []);
 
   // Persist desktop sidebar collapsed state + Cmd/Ctrl+B shortcut
   useEffect(() => {
@@ -210,9 +447,44 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "b") {
         e.preventDefault();
         setDesktopSidebarCollapsed((v) => !v);
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else {
+        const hasNativeZoom = Boolean(
+          (window as unknown as { talktalkDesktop?: { setZoom?: unknown } }).talktalkDesktop
+            ?.setZoom
+        );
+        if (hasNativeZoom) return;
+        const adjustZoom = (deltaOrReset: number | "reset") => {
+          setPrefs((prev) => {
+            const current = Math.round(prev.uiZoom || 100);
+            const nextVal =
+              deltaOrReset === "reset"
+                ? 100
+                : Math.max(70, Math.min(160, current + deltaOrReset));
+            if (nextVal === current) return prev;
+            const next = { ...prev, uiZoom: nextVal };
+            savePreferences(next);
+            return next;
+          });
+        };
+        if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          adjustZoom(10);
+        } else if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          adjustZoom(-10);
+        } else if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          adjustZoom("reset");
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -226,6 +498,21 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
   }, []);
+
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        onZoomChanged?: (handler: (percent: number) => void) => () => void;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.onZoomChanged) return;
+    const unsubscribe = desktopApi.onZoomChanged((percent) => {
+      const clamped = Math.max(70, Math.min(160, Math.round(Number(percent) || 100)));
+      updatePrefs({ uiZoom: clamped });
+      pushToast(`界面缩放：${clamped}%`, "info");
+    });
+    return unsubscribe;
+  }, [updatePrefs, pushToast]);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.connected) {
@@ -313,6 +600,14 @@ export default function App() {
     [sessions]
   );
 
+  const archivedSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => Boolean(s.archived))
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
+    [sessions]
+  );
+
   const deviceGroups = useMemo<DeviceGroupOption[]>(() => {
     const map = new Map<string, DeviceGroupOption>();
     for (const n of nodes) {
@@ -349,9 +644,10 @@ export default function App() {
   }, [nodes, devices, sessions]);
 
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) || null,
-    [sessions, activeSessionId]
+    () => draftSession || sessions.find((s) => s.id === activeSessionId) || null,
+    [draftSession, sessions, activeSessionId]
   );
+  const isActiveDraft = isDraftSession(activeSession);
 
   // Active plugins for the current session (enabled + matching scope)
   const activePlugins = useMemo(() => {
@@ -385,26 +681,6 @@ export default function App() {
     });
   }, [cloudSkills, plugins, activePlugins]);
 
-  const activePluginHeaderActions = useMemo<PluginHeaderAction[]>(() => {
-    const out: PluginHeaderAction[] = [];
-    for (const p of activePlugins) {
-      for (const act of p.ui?.headerActions || []) {
-        out.push(act);
-      }
-    }
-    return out;
-  }, [activePlugins]);
-
-  const activePluginComposerTools = useMemo<PluginComposerTool[]>(() => {
-    const out: PluginComposerTool[] = [];
-    for (const p of activePlugins) {
-      for (const tool of p.ui?.composerTools || []) {
-        out.push(tool);
-      }
-    }
-    return out;
-  }, [activePlugins]);
-
   const activePluginRightPanelTabs = useMemo<PluginRightPanelTab[]>(() => {
     const out: PluginRightPanelTab[] = [];
     for (const p of activePlugins) {
@@ -420,30 +696,98 @@ export default function App() {
     [plugins]
   );
 
-  // Plugin Slot 1 (theme.tokens): apply safe CSS variable overrides and clean up on disable
+  // Unified Theme Pipeline: Plugin Slot 1 (theme.tokens) + User Appearance Preferences (higher priority)
   useEffect(() => {
     const root = document.documentElement;
     for (const key of appliedPluginCssVarsRef.current) {
       root.style.removeProperty(key);
     }
-    const nextKeys: string[] = [];
+    const nextKeys = new Set<string>();
+    const setVar = (k: string, v: string) => {
+      root.style.setProperty(k, v);
+      nextKeys.add(k);
+    };
+
+    // 1) Active plugin theme tokens (base layer)
     for (const p of activePlugins) {
       const tokens = theme === "dark" ? p.ui?.themeTokens?.dark : p.ui?.themeTokens?.light;
       if (!tokens || typeof tokens !== "object") continue;
       for (const [k, v] of Object.entries(tokens)) {
         if (k.startsWith("--") && typeof v === "string" && v.trim()) {
-          root.style.setProperty(k, v.trim());
-          nextKeys.push(k);
+          setVar(k, v.trim());
         }
       }
     }
-    appliedPluginCssVarsRef.current = nextKeys;
+
+    // 2) Font family & size
+    const fontInfo = FONT_STACKS[prefs.fontFamily] || FONT_STACKS.system;
+    root.style.setProperty("font-family", fontInfo.stack);
+    root.style.setProperty("font-size", `${prefs.fontSize || 14}px`);
+
+    // 3) Contrast override
+    if (prefs.contrast === "high") {
+      setVar(
+        "--border-subtle",
+        theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.2)"
+      );
+      setVar(
+        "--border-strong",
+        theme === "dark" ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.38)"
+      );
+    }
+
+    // 4) User theme color preset & custom hex overrides (full palette: canvas + sidebar + surface + fg + accent)
+    const hasCustomPalette =
+      prefs.themePreset !== "default" ||
+      Boolean(prefs.customBg) ||
+      Boolean(prefs.customFg) ||
+      Boolean(prefs.customAccent);
+
+    if (hasCustomPalette) {
+      const preset = THEME_PRESETS[prefs.themePreset]?.[theme] || THEME_PRESETS.default[theme];
+      const bg = prefs.customBg || preset.bg;
+      const sidebar = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 8 : -10)
+        : preset.sidebar;
+      const surface = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 14 : 6)
+        : preset.surface;
+      const surfaceSoft = prefs.customBg
+        ? shiftHexBrightness(prefs.customBg, theme === "dark" ? 20 : -5)
+        : preset.surfaceSoft;
+      const fg = prefs.customFg || preset.fg;
+      const accent = prefs.customAccent || preset.accent;
+
+      setVar("--bg-canvas", bg);
+      setVar("--bg-sidebar", sidebar);
+      setVar("--bg-surface", surface);
+      setVar("--bg-surface-soft", surfaceSoft);
+      setVar("--text-primary", fg);
+      setVar("--ring-focus", `${accent}38`);
+      if (prefs.customAccent || prefs.themePreset !== "default") {
+        setVar("--bg-bubble-user", accent);
+        setVar("--text-bubble-user", "#FFFFFF");
+      }
+    }
+
+    const appliedList = Array.from(nextKeys);
+    appliedPluginCssVarsRef.current = appliedList;
     return () => {
-      for (const key of nextKeys) {
+      for (const key of appliedList) {
         root.style.removeProperty(key);
       }
     };
-  }, [activePlugins, theme]);
+  }, [
+    activePlugins,
+    theme,
+    prefs.fontFamily,
+    prefs.fontSize,
+    prefs.contrast,
+    prefs.themePreset,
+    prefs.customBg,
+    prefs.customFg,
+    prefs.customAccent,
+  ]);
 
   // Plugin Slot 4 (rightPanel.tabs): safe postMessage bridge for sandboxed plugin iframes
   useEffect(() => {
@@ -487,8 +831,43 @@ export default function App() {
     return null;
   }, [activeMessages]);
 
+  const runningSessionIds = useMemo(() => {
+    const running = new Set<string>();
+    for (const [sid, list] of Object.entries(history)) {
+      if (Array.isArray(list) && list.some((m) => Boolean(m.streaming))) {
+        running.add(sid);
+      }
+    }
+    return running;
+  }, [history]);
+
+  const clearCompletedBadge = useCallback((sid?: string | null) => {
+    if (!sid) return;
+    setCompletedBadges((prev) => {
+      if (!prev[sid]) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMPLETED_BADGES_KEY, JSON.stringify(completedBadges));
+    } catch {
+      // ignore quota errors
+    }
+  }, [completedBadges]);
+
+  useEffect(() => {
+    if (mainView === "chat" && !draftSession && activeSessionId) {
+      clearCompletedBadge(activeSessionId);
+    }
+  }, [mainView, draftSession, activeSessionId, clearCompletedBadge]);
+
   const selectSession = useCallback(
     (sess: SessionInfo, syncTab = true) => {
+      setDraftSession(null);
       setActiveSessionId(sess.id);
       localStorage.setItem(SESSION_KEY, sess.id);
       if (sess.kind === "workspace") {
@@ -510,9 +889,65 @@ export default function App() {
     []
   );
 
+  const openDraftSession = useCallback(
+    (opts: {
+      kind: "workspace" | "assistant";
+      botId?: string | null;
+      nodeId?: string | null;
+      project?: string | null;
+      projectPath?: string | null;
+      invokeBotId?: string | null;
+    }) => {
+      const now = Date.now();
+      const draft: SessionInfo = {
+        id: `${DRAFT_SESSION_PREFIX}${now}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: opts.kind,
+        botId: opts.kind === "assistant" ? opts.botId || null : null,
+        invokeBotId: opts.kind === "workspace" ? opts.invokeBotId || null : null,
+        nodeId: opts.nodeId ?? null,
+        project: opts.kind === "workspace" ? opts.project || null : null,
+        projectPath: opts.kind === "workspace" ? opts.projectPath || null : null,
+        title: "新对话",
+        customTitle: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setDraftSession(draft);
+      setMainView("chat");
+      setSidebarOpen(false);
+      setHandoffSelectMode(false);
+      setSelectedHandoffMsgIds([]);
+      if (opts.kind === "workspace") {
+        setSidebarTab("sessions");
+        localStorage.setItem(TAB_KEY, "sessions");
+      } else if (opts.kind === "assistant" && opts.botId) {
+        setActiveAssistantId(opts.botId);
+        localStorage.setItem(BOT_KEY, opts.botId);
+        setSidebarTab("assistants");
+        localStorage.setItem(TAB_KEY, "assistants");
+      }
+    },
+    []
+  );
+
   // Ensure valid active selection whenever sessions / bots change
   useEffect(() => {
-    if (!sessions.length) return;
+    if (draftSession) return;
+    if (!sessions.length) {
+      if (authed) {
+        const fallbackNode =
+          selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+        if (sidebarTab === "assistants") {
+          const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
+          if (bot) {
+            openDraftSession({ kind: "assistant", botId: bot.id, nodeId: fallbackNode });
+            return;
+          }
+        }
+        openDraftSession({ kind: "workspace", nodeId: fallbackNode });
+      }
+      return;
+    }
     const cur = sessions.find((s) => s.id === activeSessionId);
     if (cur) {
       if (cur.kind === "workspace") {
@@ -527,24 +962,44 @@ export default function App() {
       const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
       const botSess = bot
         ? sessions
-            .filter((s) => s.kind === "assistant" && s.botId === bot.id)
+            .filter((s) => s.kind === "assistant" && !s.archived && s.botId === bot.id)
             .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
         : [];
       if (botSess[0]) {
         selectSession(botSess[0], false);
         return;
       }
+      if (bot) {
+        const fallbackNode =
+          selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+        openDraftSession({ kind: "assistant", botId: bot.id, nodeId: fallbackNode });
+        return;
+      }
     }
 
     const wsFirst = sessions
-      .filter((s) => s.kind === "workspace")
+      .filter((s) => s.kind === "workspace" && !s.archived)
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
     if (wsFirst) {
       selectSession(wsFirst, true);
-    } else if (sessions[0]) {
-      selectSession(sessions[0], true);
+    } else {
+      const fallbackNode =
+        selectedNodeId || deviceGroups.find((d) => d.online)?.nodeId || deviceGroups[0]?.nodeId || null;
+      openDraftSession({ kind: "workspace", nodeId: fallbackNode });
     }
-  }, [sessions, bots, activeSessionId, sidebarTab, activeAssistantId, selectSession]);
+  }, [
+    draftSession,
+    authed,
+    sessions,
+    bots,
+    activeSessionId,
+    sidebarTab,
+    activeAssistantId,
+    selectedNodeId,
+    deviceGroups,
+    selectSession,
+    openDraftSession,
+  ]);
 
   // WebSocket Connection
   const connectWs = useCallback(
@@ -636,7 +1091,11 @@ export default function App() {
           setEngineStatusByNode(msg.engineStatusByNode || {});
           setNodes(msg.nodes || []);
           setDevices(msg.devices || []);
-          setPendingPairings(msg.pendingPairings || []);
+          const initPairings: PendingPairing[] = Array.isArray(msg.pendingPairings)
+            ? msg.pendingPairings
+            : [];
+          knownPairingIdsRef.current = new Set(initPairings.map((p) => p.pairId));
+          setPendingPairings(initPairings);
           setHistory(msg.history || {});
           return;
         }
@@ -686,16 +1145,14 @@ export default function App() {
         }
 
         if (msg.type === "reminder_fired" && msg.reminder) {
-          pushToast(`⏰ 定时提醒：${msg.reminder.content || msg.reminder.title || "到点啦"}`, "info");
-          try {
-            if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-              new Notification("TalkTalk 定时提醒", {
-                body: msg.reminder.content || msg.reminder.title || "到点啦",
-              });
-            }
-          } catch {
-            // ignore notification errors
-          }
+          const content = msg.reminder.content || msg.reminder.title || "到点啦";
+          pushToast(`定时提醒：${content}`, "info");
+          notifyDesktop({
+            title: "TalkTalk · 定时提醒",
+            body: summarizeForNotify(content),
+            sessionId: msg.reminder.sessionId || "",
+            force: true,
+          });
           return;
         }
 
@@ -742,6 +1199,15 @@ export default function App() {
 
         if (msg.type === "session_created" && msg.session) {
           const created: SessionInfo = msg.session;
+          const prevDraftId = draftSessionRef.current?.id;
+          if (prevDraftId && prevDraftId !== created.id) {
+            setRightPanelsBySession((prevMap) => {
+              if (!prevMap[prevDraftId]) return prevMap;
+              const nextMap = { ...prevMap, [created.id]: prevMap[prevDraftId] };
+              delete nextMap[prevDraftId];
+              return nextMap;
+            });
+          }
           setSessions((prev) =>
             prev.some((s) => s.id === created.id) ? prev : [created, ...prev]
           );
@@ -770,6 +1236,14 @@ export default function App() {
             delete next[deletedId];
             return next;
           });
+          setRightPanelsBySession((prevMap) => {
+            if (!prevMap[deletedId]) return prevMap;
+            const nextMap = { ...prevMap };
+            delete nextMap[deletedId];
+            return nextMap;
+          });
+          rightPanelRefs.current.delete(deletedId);
+          clearCompletedBadge(deletedId);
           setSessions((prev) => prev.filter((s) => s.id !== deletedId));
           setActiveSessionId((prev) => (prev === deletedId ? "" : prev));
           return;
@@ -782,13 +1256,30 @@ export default function App() {
 
         if (msg.type === "devices_update") {
           setDevices(msg.devices || []);
-          setPendingPairings(msg.pendingPairings || []);
+          const nextPairings: PendingPairing[] = Array.isArray(msg.pendingPairings)
+            ? msg.pendingPairings
+            : [];
+          for (const p of nextPairings) {
+            if (!knownPairingIdsRef.current.has(p.pairId)) {
+              notifyDesktop({
+                title: "新设备请求接入 TalkTalk",
+                body: `设备「${cleanNodeName(p.nodeName)}」正在等待审批`,
+                force: true,
+                openDevices: true,
+              });
+            }
+          }
+          knownPairingIdsRef.current = new Set(nextPairings.map((p) => p.pairId));
+          setPendingPairings(nextPairings);
           return;
         }
 
         if (msg.type === "message_new" && msg.message) {
           const m: ChatMessage = msg.message;
           const sid = m.sessionId || m.roomId || "";
+          if (sid && m.streaming) {
+            clearCompletedBadge(sid);
+          }
           setHistory((prev) => ({
             ...prev,
             [sid]: [...(prev[sid] || []), m],
@@ -891,11 +1382,38 @@ export default function App() {
               ),
             };
           });
+
+          // Trigger native Mac/Windows desktop notification when task finishes
+          // (Skipped automatically if TalkTalk window is focused on this exact session)
+          const sess = sessionsRef.current.find((s) => s.id === sid) || null;
+          const botId = sess?.kind === "assistant" ? sess.botId : sess?.invokeBotId;
+          const bot = botId ? botsRef.current.find((b) => b.id === botId) || null : null;
+          const senderName = bot?.name || (sess?.kind === "workspace" ? sess.title || "工作台" : "TalkTalk");
+          const isOtherSession = Boolean(sid && sid !== activeSessionIdRef.current);
+          const isViewingThisSession = Boolean(
+            sid &&
+              sid === activeSessionIdRef.current &&
+              mainViewRef.current === "chat" &&
+              !draftSessionRef.current
+          );
+          if (sid && !isViewingThisSession) {
+            setCompletedBadges((prev) => ({
+              ...prev,
+              [sid]: msg.error ? "error" : "done",
+            }));
+          }
+          notifyDesktop({
+            title: msg.error ? `${senderName} · 执行出错` : `${senderName} · 回复完成`,
+            body: summarizeForNotify(msg.text),
+            sessionId: sid,
+            force: isOtherSession,
+          });
           return;
         }
 
         if (msg.type === "session_reset" || msg.type === "room_reset") {
           const sid = msg.sessionId || msg.roomId || "";
+          clearCompletedBadge(sid);
           setHistory((prev) => ({ ...prev, [sid]: [] }));
         }
       });
@@ -904,8 +1422,33 @@ export default function App() {
         setConnected(false);
       });
     },
-    [pushToast, selectSession]
+    [pushToast, selectSession, notifyDesktop, summarizeForNotify, clearCompletedBadge]
   );
+
+  // Clicking a Mac/Windows native notification jumps straight to that session or devices modal
+  useEffect(() => {
+    const desktopApi = (window as unknown as {
+      talktalkDesktop?: {
+        onNotificationClick?: (
+          cb: (payload: { sessionId?: string; openDevices?: boolean }) => void
+        ) => () => void;
+      };
+    }).talktalkDesktop;
+    if (!desktopApi?.onNotificationClick) return;
+    return desktopApi.onNotificationClick((payload) => {
+      if (payload?.openDevices) {
+        setDevicesOpen(true);
+        return;
+      }
+      if (payload?.sessionId) {
+        const target = sessionsRef.current.find((s) => s.id === payload.sessionId);
+        if (target) {
+          setMainView("chat");
+          selectSession(target, true);
+        }
+      }
+    });
+  }, [selectSession]);
 
   // Initial auth bootstrap
   useEffect(() => {
@@ -951,19 +1494,44 @@ export default function App() {
     localStorage.setItem(TAB_KEY, tab);
     if (tab === "sessions") {
       const target =
-        sessions.find((s) => s.id === lastWorkspaceIdRef.current) || workspaceSessions[0];
-      if (target) selectSession(target, false);
+        sessions.find((s) => s.id === lastWorkspaceIdRef.current && !s.archived) ||
+        workspaceSessions.find((s) => !s.archived);
+      if (target) {
+        selectSession(target, false);
+      } else {
+        openDraftSession({
+          kind: "workspace",
+          nodeId: effectiveDeviceId || selectedNodeId || null,
+        });
+      }
     } else {
       const bot = bots.find((b) => b.id === activeAssistantId) || bots[0];
       if (bot) {
         setActiveAssistantId(bot.id);
         localStorage.setItem(BOT_KEY, bot.id);
-        const rememberedId = lastSessionByBotRef.current[bot.id];
+        const targetNodeId = effectiveDeviceId || selectedNodeId || null;
+        const bucketKey = `${targetNodeId || "__unassigned__"}::${bot.id}`;
+        const rememberedId = lastSessionByBotRef.current[bucketKey] || lastSessionByBotRef.current[bot.id];
         const list = sessions
-          .filter((s) => s.kind === "assistant" && s.botId === bot.id)
+          .filter(
+            (s) =>
+              s.kind === "assistant" &&
+              !s.archived &&
+              s.botId === bot.id &&
+              (!targetNodeId || (s.nodeId || null) === targetNodeId)
+          )
           .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        const target = sessions.find((s) => s.id === rememberedId) || list[0];
-        if (target) selectSession(target, false);
+        const target =
+          sessions.find((s) => s.id === rememberedId && !s.archived) || list[0];
+        if (target) {
+          selectSession(target, false);
+        } else {
+          openDraftSession({
+            kind: "assistant",
+            botId: bot.id,
+            nodeId: targetNodeId,
+          });
+        }
       }
     }
   };
@@ -985,17 +1553,18 @@ export default function App() {
       .filter(
         (s) =>
           s.kind === "assistant" &&
+          !s.archived &&
           s.botId === botId &&
           (s.nodeId || null) === nodeId
       )
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const bucketKey = `${nodeId || "__unassigned__"}::${botId}`;
     const rememberedId = lastSessionByBotRef.current[bucketKey];
-    const target = sessions.find((s) => s.id === rememberedId) || list[0];
+    const target = sessions.find((s) => s.id === rememberedId && !s.archived) || list[0];
     if (target) {
       selectSession(target, true);
-    } else if (connected) {
-      sendWs({ type: "create_session", kind: "assistant", botId, nodeId });
+    } else {
+      openDraftSession({ kind: "assistant", botId, nodeId });
     }
   };
 
@@ -1019,9 +1588,13 @@ export default function App() {
     }
 
     const fallbackNodeId = deviceGroups[0]?.nodeId || null;
-    const targetWs = workspaceSessions.find((s) => (s.nodeId || fallbackNodeId) === nodeId);
+    const targetWs = workspaceSessions.find(
+      (s) => !s.archived && (s.nodeId || fallbackNodeId) === nodeId
+    );
     if (targetWs) {
       selectSession(targetWs, true);
+    } else {
+      openDraftSession({ kind: "workspace", nodeId });
     }
   };
 
@@ -1033,15 +1606,42 @@ export default function App() {
       interrupt = false
     ) => {
       if (!connected) return;
+      const projOverride = session.project
+        ? prefsRef.current.projectOverrides[session.project]
+        : undefined;
+      const effectivePermission =
+        projOverride?.permissionPreset && projOverride.permissionPreset !== "inherit"
+          ? projOverride.permissionPreset
+          : prefsRef.current.permissionPreset;
+      const effectiveModel =
+        projOverride?.defaultModel && projOverride.defaultModel.trim()
+          ? projOverride.defaultModel.trim()
+          : selectedModel;
+
+      const isDraft = isDraftSession(session);
+      const targetNodeId = session.nodeId || effectiveDeviceId || selectedNodeId || null;
+
       const payload: Record<string, unknown> = {
         type: "send_message",
-        sessionId: session.id,
-        nodeId: effectiveDeviceId || selectedNodeId || null,
-        model: selectedModel,
+        sessionId: isDraft ? null : session.id,
+        nodeId: targetNodeId,
+        model: effectiveModel,
+        permissionPreset: effectivePermission,
+        autoCompactThreshold: prefs.autoCompactThreshold ?? 85,
         text,
         attachments,
         interrupt,
       };
+      if (isDraft) {
+        payload.draftSession = {
+          kind: session.kind,
+          botId: session.kind === "assistant" ? session.botId || null : null,
+          invokeBotId: session.kind === "workspace" ? session.invokeBotId || null : null,
+          nodeId: targetNodeId,
+          project: session.kind === "workspace" ? session.project || null : null,
+          projectPath: session.kind === "workspace" ? session.projectPath || null : null,
+        };
+      }
       if (session.kind === "workspace") {
         payload.invokeBotId = session.invokeBotId || null;
       }
@@ -1074,8 +1674,8 @@ export default function App() {
     const text = inputText.trim();
     if ((!text && pendingAttachments.length === 0) || !activeSession || !connected) return;
 
-    // Workspace mode: queue when busy (user can click "Send Now" on queued item to interrupt)
-    if (activeSession.kind === "workspace" && activeTaskId) {
+    // Workspace mode: respect user's queueMode preference ("queue" vs "interrupt")
+    if (activeSession.kind === "workspace" && activeTaskId && prefsRef.current.queueMode === "queue") {
       const item: QueuedMessageItem = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         text,
@@ -1091,8 +1691,8 @@ export default function App() {
       return;
     }
 
-    // Assistant mode: seamless interrupt (personal agent feel); idle workspace: send directly
-    const shouldInterrupt = activeSession.kind === "assistant" && Boolean(activeTaskId);
+    // Assistant mode (or workspace interrupt mode): seamless interrupt; idle workspace: send directly
+    const shouldInterrupt = Boolean(activeTaskId);
     dispatchChatMessage(activeSession, text, pendingAttachments, shouldInterrupt);
     setInputText("");
     setPendingAttachments([]);
@@ -1118,33 +1718,53 @@ export default function App() {
     }));
   };
 
-  // Listen for desktop browser control bridge commands (127.0.0.1:3108 -> IPC -> RightWorkspacePanel)
+  // Listen for desktop browser control bridge commands (127.0.0.1:3108 -> IPC -> per-session RightWorkspacePanel)
   useEffect(() => {
     const desktopApi = (window as unknown as {
       talktalkDesktop?: {
         onBrowserCommand?: (
-          handler: (payload: { reqId: string; action: string; params?: Record<string, unknown> }) => void
+          handler: (payload: {
+            reqId: string;
+            sessionId?: string;
+            action: string;
+            params?: Record<string, unknown>;
+          }) => void
         ) => () => void;
         sendBrowserResult?: (payload: Record<string, unknown>) => void;
       };
     }).talktalkDesktop;
     if (!desktopApi?.onBrowserCommand || !desktopApi?.sendBrowserResult) return;
 
-    const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, action, params }) => {
+    const unsubscribe = desktopApi.onBrowserCommand(async ({ reqId, sessionId, action, params }) => {
       try {
-        setMainView("chat");
-        setRightPanelMode("browser");
-        setRightPanelOpen(true);
-        // Wait briefly for RightWorkspacePanel ref to mount if it was closed
-        const deadline = Date.now() + 3000;
-        while (!rightPanelRef.current && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 60));
-        }
-        if (!rightPanelRef.current) {
-          desktopApi.sendBrowserResult?.({ reqId, ok: false, error: "右侧浏览器面板未挂载" });
+        if (!prefsRef.current.allowAgentBrowserControl) {
+          desktopApi.sendBrowserResult?.({
+            reqId,
+            ok: false,
+            error: "已在「设置 → 浏览器」中关闭「允许助理操控右侧浏览器」",
+          });
           return;
         }
-        const result = await rightPanelRef.current.executeBrowserCommand(action, params || {});
+        const targetSid = String(sessionId || "").trim() || activeWorkspaceKeyRef.current || "__global__";
+        if (targetSid === activeWorkspaceKeyRef.current) {
+          setMainView("chat");
+        }
+        updateSessionRightPanel(targetSid, (prev) => ({
+          ...prev,
+          open: true,
+          mode: "browser",
+        }));
+        // Wait briefly for target session's RightWorkspacePanel ref to mount
+        const deadline = Date.now() + 3000;
+        while (!rightPanelRefs.current.get(targetSid) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        const targetPanel = rightPanelRefs.current.get(targetSid);
+        if (!targetPanel) {
+          desktopApi.sendBrowserResult?.({ reqId, ok: false, error: "目标会话的右侧浏览器面板未挂载" });
+          return;
+        }
+        const result = await targetPanel.executeBrowserCommand(action, params || {});
         desktopApi.sendBrowserResult?.({ reqId, ...result });
       } catch (err) {
         desktopApi.sendBrowserResult?.({
@@ -1155,7 +1775,7 @@ export default function App() {
       }
     });
     return unsubscribe;
-  }, []);
+  }, [updateSessionRightPanel]);
 
   // Close link context menu on outside click / Escape
   useEffect(() => {
@@ -1186,18 +1806,26 @@ export default function App() {
   };
 
   const handleOpenLocalDocPanel = (target: DocViewerTarget) => {
-    setRightDocTarget({
-      ...target,
-      nodeId: target.nodeId || effectiveDeviceId || "",
+    updateActiveRightPanel({
+      docTarget: {
+        ...target,
+        nodeId: target.nodeId || effectiveDeviceId || "",
+      },
+      mode: "doc",
+      open: true,
     });
-    setRightPanelMode("doc");
-    setRightPanelOpen(true);
   };
 
   const handleOpenWebInSideBrowser = (url: string) => {
-    setRightBrowserUrl(url);
-    setRightPanelMode("browser");
-    setRightPanelOpen(true);
+    if (!prefsRef.current.openLinksInBuiltin) {
+      handleOpenExternalUrl(url);
+      return;
+    }
+    updateActiveRightPanel({
+      browserUrl: url,
+      mode: "browser",
+      open: true,
+    });
   };
 
   const handleOpenExternalUrl = (url: string) => {
@@ -1256,7 +1884,12 @@ export default function App() {
   };
 
   const handleSetInvokeBot = (botId: string | null) => {
-    if (!activeSession || activeSession.kind !== "workspace" || !connected) return;
+    if (!activeSession || activeSession.kind !== "workspace") return;
+    if (isDraftSession(activeSession)) {
+      setDraftSession((prev) => (prev ? { ...prev, invokeBotId: botId } : prev));
+      return;
+    }
+    if (!connected) return;
     setSessions((prev) =>
       prev.map((s) => (s.id === activeSession.id ? { ...s, invokeBotId: botId } : s))
     );
@@ -1345,6 +1978,7 @@ export default function App() {
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar
         open={sidebarOpen}
+        onOpen={() => setSidebarOpen(true)}
         onClose={() => setSidebarOpen(false)}
         desktopCollapsed={desktopSidebarCollapsed}
         onToggleDesktopCollapse={() => setDesktopSidebarCollapsed((v) => !v)}
@@ -1353,7 +1987,9 @@ export default function App() {
         connected={connected}
         user={user}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        onToggleTheme={() =>
+          updatePrefs({ themePreference: theme === "light" ? "dark" : "light" })
+        }
         sidebarTab={sidebarTab}
         onSwitchTab={handleSwitchSidebarTab}
         workspaceSessions={workspaceSessions}
@@ -1363,8 +1999,10 @@ export default function App() {
         deviceGroups={deviceGroups}
         activeDeviceId={effectiveDeviceId}
         onSelectDevice={handleSwitchDevice}
-        activeSessionId={activeSessionId}
+        activeSessionId={draftSession ? "" : activeSessionId}
         activeSession={activeSession}
+        runningSessionIds={runningSessionIds}
+        completedBadges={completedBadges}
         nodes={nodes}
         devices={devices}
         pendingPairings={pendingPairings}
@@ -1378,20 +2016,29 @@ export default function App() {
           handleSelectAssistant(botId, nodeId);
         }}
         onCreateWorkspaceSession={(nodeId, project, projectPath) => {
-          if (connected) {
-            sendWs({
-              type: "create_session",
-              kind: "workspace",
-              nodeId: nodeId || null,
-              project: project || null,
-              projectPath: projectPath || null,
-            });
-          }
+          openDraftSession({
+            kind: "workspace",
+            nodeId: nodeId || effectiveDeviceId || selectedNodeId || null,
+            project: project || null,
+            projectPath: projectPath || null,
+          });
         }}
         onOpenAddProject={(nodeId) => {
           setAddProjectNodeId(nodeId);
           setAddProjectName("");
           setAddProjectPath("");
+        }}
+        onDeleteProject={(nodeId, projectName) => {
+          if (!connected) return;
+          sendWs({ type: "delete_project", nodeId, name: projectName });
+          setProjectsByNode((prev) => ({
+            ...prev,
+            [nodeId]: (prev[nodeId] || []).filter((p) => p.name !== projectName),
+          }));
+          if (draftSession && draftSession.nodeId === nodeId && draftSession.project === projectName) {
+            setDraftSession((prev) => (prev ? { ...prev, project: null, projectPath: null } : prev));
+          }
+          pushToast(`已移除项目「${projectName}」`, "info");
         }}
         onRefreshProjects={(nodeId) => {
           if (connected) {
@@ -1414,12 +2061,21 @@ export default function App() {
         onHandoffSession={(s) => setHandoffSourceSession(s)}
         onArchiveSession={(s, archived) => {
           if (connected) {
+            if (archived) clearCompletedBadge(s.id);
             sendWs({ type: "archive_session", sessionId: s.id, archived });
             if (archived && activeSessionId === s.id) {
               const fallback = sessions.find(
                 (x) => x.id !== s.id && !x.archived && x.kind === s.kind
               );
-              if (fallback) selectSession(fallback, false);
+              if (fallback) {
+                selectSession(fallback, false);
+              } else {
+                openDraftSession({
+                  kind: s.kind,
+                  botId: s.botId || null,
+                  nodeId: s.nodeId || effectiveDeviceId || null,
+                });
+              }
             }
           }
         }}
@@ -1482,9 +2138,9 @@ export default function App() {
           style={{ background: getAmbientHalo(haloBotId) }}
         />
 
-        {/* Top-Center Floating Muse Hero Avatar for Edith — GPU Spring Scale */}
+        {/* Top-Center Floating Muse Hero Avatar for Edith — Desktop Only (prevents covering title on mobile) */}
         {haloBotId === "edith" && (
-          <div className="pointer-events-none absolute top-2 left-1/2 z-30 -translate-x-1/2 md:top-2.5">
+          <div className="pointer-events-none absolute top-2 left-1/2 z-30 hidden -translate-x-1/2 md:top-2.5 md:block">
             <div
               style={{
                 transformOrigin: "top center",
@@ -1527,7 +2183,7 @@ export default function App() {
 
         {/* Glass Top Header */}
         <header
-          className="relative z-20 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3 backdrop-blur-md md:px-6"
+          className="relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 backdrop-blur-md md:gap-3 md:px-6 md:py-3"
           style={{ backgroundColor: "var(--glass-bg)" }}
         >
           <div className="flex min-w-0 items-center gap-3">
@@ -1558,12 +2214,14 @@ export default function App() {
               </button>
             )}
 
-            {haloBotId !== "edith" && (
-              <AvatarOrb
-                botId={haloBotId}
-                size="md"
-                breathing={Boolean(activeTaskId)}
-              />
+            {activeBot && (
+              <div className={activeBot.id === "edith" ? "md:hidden" : ""}>
+                <AvatarOrb
+                  botId={activeBot.id}
+                  size="md"
+                  breathing={Boolean(activeTaskId)}
+                />
+              </div>
             )}
 
             <div className="min-w-0">
@@ -1575,7 +2233,7 @@ export default function App() {
                       : activeSession.title
                     : activeSession?.title || "TalkTalk"}
                 </h1>
-                {activeSession && (
+                {activeSession && !isActiveDraft && (
                   <button
                     type="button"
                     onClick={() => openRename(activeSession)}
@@ -1605,99 +2263,38 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* Plugin Slot 2: header.actions */}
-            {activePluginHeaderActions.map((act) => {
-              const kind = act.actionType || act.action;
-              const isOpenThisPanel =
-                kind === "open_panel" &&
-                Boolean(act.panelId) &&
-                rightPanelOpen &&
-                rightPanelMode === act.panelId;
-              return (
-                <button
-                  key={act.id}
-                  type="button"
-                  title={act.title || act.label}
-                  onClick={() => {
-                    if (kind === "open_panel" && act.panelId) {
-                      if (rightPanelOpen && rightPanelMode === act.panelId) {
-                        setRightPanelOpen(false);
-                      } else {
-                        setRightPanelMode(act.panelId);
-                        setRightPanelOpen(true);
-                      }
-                    } else if (kind === "insert_prompt" && act.promptTemplate) {
-                      setInputText(act.promptTemplate);
-                    }
-                  }}
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
-                    isOpenThisPanel
-                      ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                  )}
-                >
-                  <Blocks size={13} strokeWidth={1.8} />
-                  <span className="hidden sm:inline">{act.label}</span>
-                </button>
-              );
-            })}
             <button
               type="button"
               onClick={() => {
-                if (rightPanelOpen && rightPanelMode === "browser") {
-                  setRightPanelOpen(false);
+                if (rightPanelOpen) {
+                  updateActiveRightPanel({ open: false });
                 } else {
-                  setRightPanelMode("browser");
-                  setRightPanelOpen(true);
+                  updateActiveRightPanel((prev) => ({
+                    ...prev,
+                    browserUrl:
+                      !prev.browserUrl && prefs.browserDefaultHome.trim()
+                        ? prefs.browserDefaultHome.trim()
+                        : prev.browserUrl,
+                    mode: !prev.docTarget && prev.mode === "doc" ? "browser" : prev.mode,
+                    open: true,
+                  }));
                 }
               }}
-              title="打开/收起右侧内置浏览器"
+              title={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
+              aria-label={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors",
-                rightPanelOpen && rightPanelMode === "browser"
-                  ? "border-[var(--border-strong)] bg-[var(--bg-bubble-user)] text-[var(--text-bubble-user)]"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors",
+                rightPanelOpen
+                  ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               )}
             >
-              <Globe size={13.5} strokeWidth={1.75} />
-              <span className="hidden sm:inline">浏览器</span>
+              {rightPanelOpen ? (
+                <PanelRightClose size={17} strokeWidth={1.8} />
+              ) : (
+                <PanelRightOpen size={17} strokeWidth={1.8} />
+              )}
             </button>
-            <button
-              type="button"
-              onClick={() => setMainView("memory")}
-              title="打开记忆网络星图"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-            >
-              <Network size={13.5} strokeWidth={1.75} />
-              <span className="hidden sm:inline">记忆网络</span>
-            </button>
-            {activeSession && activeSession.kind === "workspace" && (
-              <button
-                type="button"
-                onClick={() => {
-                  setHandoffTargetMessageIds(null);
-                  setHandoffSourceSession(activeSession);
-                }}
-                disabled={activeMessages.filter((m) => m.role === "user" || m.role === "assistant").length === 0}
-                title="压缩当前会话并发送给指定助理继续聊"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Forward size={13.5} strokeWidth={1.85} />
-                <span className="hidden sm:inline">发给助理</span>
-              </button>
-            )}
-            {activeSession && (
-              <button
-                type="button"
-                onClick={() => setResetConfirmOpen(true)}
-                title="清空当前对话记录"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-[12.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <RotateCcw size={13} strokeWidth={1.75} />
-                <span className="hidden sm:inline">清空</span>
-              </button>
-            )}
           </div>
         </header>
 
@@ -1774,17 +2371,21 @@ export default function App() {
               type="button"
               onClick={() => {
                 const botId = activeSession.botId || activeAssistantId;
-                if (botId && connected) {
-                  sendWs({
-                    type: "create_session",
+                if (botId) {
+                  openDraftSession({
                     kind: "assistant",
                     botId,
-                    nodeId: activeSession.nodeId || null,
+                    nodeId: activeSession.nodeId || effectiveDeviceId || null,
                   });
                 }
               }}
               title="为该助理新建对话"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium transition-colors",
+                isActiveDraft
+                  ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              )}
             >
               <Plus size={13} strokeWidth={2} />
               <span>新对话</span>
@@ -1878,7 +2479,6 @@ export default function App() {
             }}
             token={token}
             cloudSkills={filteredCloudSkills}
-            pluginTools={activePluginComposerTools}
             attachments={pendingAttachments}
             onAddAttachment={(att) =>
               setPendingAttachments((prev) => (prev.length < 4 ? [...prev, att] : prev))
@@ -1908,47 +2508,92 @@ export default function App() {
               localStorage.setItem(NODE_KEY, id);
             }}
             onSetInvokeBot={handleSetInvokeBot}
+            sendKey={prefs.sendKey}
+            contextUsage={
+              activeSession && !isDraftSession(activeSession)
+                ? estimateSessionContext(
+                    activeMessages,
+                    activeSession.compactedContext,
+                    selectedModel,
+                    prefs.autoCompactThreshold ?? 85
+                  )
+                : null
+            }
+            onCompactSession={() => {
+              if (!activeSession || isDraftSession(activeSession) || !connected) return;
+              if (activeTaskId) {
+                pushToast("当前正在回复中，请等本轮结束后再压缩", "info");
+                return;
+              }
+              dispatchChatMessage(activeSession, "/compact", [], false);
+            }}
           />
           )}
         </div>
       </main>
       )}
 
-      {/* Right Split Workspace Panel: File Preview + Embedded Browser */}
-      {mainView === "chat" && (
-        <RightWorkspacePanel
-          ref={rightPanelRef}
-          open={rightPanelOpen}
-          mode={rightPanelMode}
-          onChangeMode={setRightPanelMode}
-          width={rightPanelWidth}
-          onChangeWidth={(w) => {
-            setRightPanelWidth(w);
-            localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w));
-          }}
-          docTarget={rightDocTarget}
-          browserUrl={rightBrowserUrl}
-          onNavigateBrowser={setRightBrowserUrl}
-          token={token}
-          pluginTabs={activePluginRightPanelTabs}
-          onClose={() => setRightPanelOpen(false)}
-          onOpenLocalDoc={(href, label, nodeId) =>
-            handleOpenLocalDocPanel({
-              nodeId: nodeId || effectiveDeviceId || "",
-              filePath: href,
-              label,
-            })
-          }
-          onOpenExternalUrl={handleOpenExternalUrl}
-          onRevealFile={(filePath, nodeId) => handleDeviceFileAction("reveal", filePath, nodeId)}
-          onOpenFileNative={(filePath, nodeId) => handleDeviceFileAction("open", filePath, nodeId)}
-          onQuoteToInput={handleQuoteToInput}
-          onSendPageToAssistant={(promptText) => {
-            setInputText(promptText);
-            pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
-          }}
-        />
-      )}
+      {/* Right Split Workspace Panel Pool: per-session isolated & background keep-alive */}
+      {Object.entries(rightPanelsBySession).map(([sid, panelState]) => {
+        const isCurrentPanel = sid === activeWorkspaceKey;
+        const isPanelVisible = mainView === "chat" && isCurrentPanel && panelState.open;
+        return (
+          <RightWorkspacePanel
+            key={sid}
+            ref={(handle) => {
+              if (handle) rightPanelRefs.current.set(sid, handle);
+              else rightPanelRefs.current.delete(sid);
+            }}
+            open={panelState.open}
+            visible={isPanelVisible}
+            mode={panelState.mode}
+            onChangeMode={(nextMode) => updateSessionRightPanel(sid, { mode: nextMode })}
+            width={rightPanelWidth}
+            onChangeWidth={(w) => {
+              setRightPanelWidth(w);
+              localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w));
+            }}
+            docTarget={panelState.docTarget}
+            browserUrl={panelState.browserUrl}
+            onNavigateBrowser={(url) => updateSessionRightPanel(sid, { browserUrl: url })}
+            token={token}
+            pluginTabs={isCurrentPanel ? activePluginRightPanelTabs : []}
+            onClose={() => updateSessionRightPanel(sid, { open: false })}
+            onOpenLocalDoc={(href, label, nodeId) =>
+              updateSessionRightPanel(sid, {
+                docTarget: {
+                  nodeId: nodeId || effectiveDeviceId || "",
+                  filePath: href,
+                  label,
+                },
+                mode: "doc",
+                open: true,
+              })
+            }
+            onOpenExternalUrl={handleOpenExternalUrl}
+            onRevealFile={(filePath, nodeId) => handleDeviceFileAction("reveal", filePath, nodeId)}
+            onOpenFileNative={(filePath, nodeId) => handleDeviceFileAction("open", filePath, nodeId)}
+            onQuoteToInput={handleQuoteToInput}
+            onSendPageToAssistant={(promptText) => {
+              setInputText(promptText);
+              pushToast("已把当前网页内容填入输入框，可直接发送或补充问题", "info");
+            }}
+            onReturnBrowserControl={({ url, title, tabCount }) => {
+              pushToast("已将浏览器控制权交回给智能体", "success");
+              const targetSess = sessionsRef.current.find((s) => s.id === sid) || activeSession;
+              if (targetSess && connected) {
+                const pageDesc = title && url ? `「${title}」(${url})` : url || "当前页面";
+                dispatchChatMessage(
+                  targetSess,
+                  `[浏览器控制权已交回] 我已在右侧浏览器完成操作，现将浏览器控制权交回给你（当前标签页：${pageDesc}，共 ${tabCount} 个标签页），请继续刚才的任务。`,
+                  [],
+                  false
+                );
+              }
+            }}
+          />
+        );
+      })}
 
       {/* Right-Click Context Menu for Files & Web Links */}
       {linkContextMenu && (
@@ -2021,7 +2666,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const clean = cleanFilePathForDisplay(linkContextMenu.info.href);
-                  navigator.clipboard.writeText(clean).catch(() => {});
+                  void copyTextToClipboard(clean);
                   pushToast("已复制文件路径", "info");
                   setLinkContextMenu(null);
                 }}
@@ -2058,7 +2703,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(linkContextMenu.info.href).catch(() => {});
+                  void copyTextToClipboard(linkContextMenu.info.href);
                   pushToast("已复制链接地址", "info");
                   setLinkContextMenu(null);
                 }}
@@ -2072,15 +2717,25 @@ export default function App() {
         </div>
       )}
 
-      {/* Unified Settings Center Dialog */}
+      {/* Unified Settings Center Dialog (Antigravity-aligned) */}
       <SettingsDialog
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+        user={user}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        prefs={prefs}
+        onUpdatePrefs={updatePrefs}
+        models={models}
+        selectedModel={selectedModel}
+        onSelectModel={(id) => {
+          setSelectedModel(id);
+          localStorage.setItem(MODEL_KEY, id);
+        }}
         providers={providers}
         engineStatusByNode={engineStatusByNode}
         nodes={nodes}
+        projectsByNode={projectsByNode}
+        activeDeviceId={effectiveDeviceId}
         testResults={providerTestResults}
         onUpdateProvider={(payload) => sendWs({ type: "update_model_provider", ...payload })}
         onTestProvider={(providerId) => {
@@ -2100,6 +2755,29 @@ export default function App() {
           setDevicesOpen(true);
           if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });
         }}
+        onTestNotification={() => {
+          notifyDesktop({
+            title: "TalkTalk · 测试通知",
+            body: "Mac / Windows 原生通知通道运行正常，任务完成时会第一时间提醒你。",
+            force: true,
+            bypassToggle: true,
+          });
+          pushToast("已发送系统测试通知", "success");
+        }}
+        onToast={pushToast}
+        archivedSessions={archivedSessions}
+        activeSessionId={draftSession ? null : activeSessionId}
+        onSelectSession={(id) => {
+          setMainView("chat");
+          const s = sessions.find((x) => x.id === id);
+          if (s) selectSession(s, true);
+        }}
+        onRestoreSession={(s) => {
+          if (!connected) return;
+          sendWs({ type: "archive_session", sessionId: s.id, archived: false });
+          pushToast(`已恢复会话「${s.title || "未命名会话"}」`, "success");
+        }}
+        onDeleteSession={(s) => setDeleteTarget(s)}
       />
 
       {/* Session Handoff to Assistant Dialog */}
@@ -2118,12 +2796,14 @@ export default function App() {
                   (m) =>
                     (m.role === "user" || m.role === "assistant") &&
                     !m.streaming &&
-                    String(m.text || "").trim().length > 0
+                    (String(m.text || "").trim().length > 0 ||
+                      (Array.isArray(m.attachments) && m.attachments.length > 0))
                 ).length
               : 0
         }
         bots={bots}
         sessions={sessions}
+        currentNodeId={selectedNodeId}
         onConfirm={(payload) => {
           if (!connected) {
             pushToast("当前未连接到中继服务，请稍后重试", "error");
@@ -2167,6 +2847,10 @@ export default function App() {
         }
         onSwitchAccount={(nodeId, accountId) =>
           sendWs({ type: "switch_account", nodeId, accountId })
+        }
+        onAddAccount={(nodeId) => sendWs({ type: "add_agy_account", nodeId })}
+        onRemoveAccount={(nodeId, accountId) =>
+          sendWs({ type: "remove_agy_account", nodeId, accountId })
         }
       />
 
@@ -2238,37 +2922,6 @@ export default function App() {
         </div>
       </Dialog>
 
-      {/* Reset Current Session Dialog */}
-      <Dialog
-        open={resetConfirmOpen}
-        onClose={() => setResetConfirmOpen(false)}
-        title="清空当前对话记录"
-        description={`将清空「${activeSession?.title || ""}」的历史消息并重置上下文，保留当前会话本身。`}
-        maxWidthClass="max-w-sm"
-      >
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setResetConfirmOpen(false)}
-            className="rounded-[12px] px-3.5 py-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (activeSession && connected) {
-                sendWs({ type: "reset_session", sessionId: activeSession.id });
-              }
-              setResetConfirmOpen(false);
-            }}
-            className="rounded-[12px] bg-[var(--bg-bubble-user)] px-4 py-2 text-[13px] font-medium text-[var(--text-bubble-user)] hover:opacity-90"
-          >
-            确认清空
-          </button>
-        </div>
-      </Dialog>
-
       {/* Add Project Dialog */}
       <Dialog
         open={Boolean(addProjectNodeId)}
@@ -2286,34 +2939,85 @@ export default function App() {
             e.preventDefault();
             const name = addProjectName.trim();
             if (!addProjectNodeId || !name || !connected) return;
+            const projPath = addProjectPath.trim();
             sendWs({
               type: "add_project",
               nodeId: addProjectNodeId,
               name,
-              path: addProjectPath.trim(),
+              path: projPath,
+            });
+            setProjectsByNode((prev) => {
+              const list = Array.isArray(prev[addProjectNodeId]) ? prev[addProjectNodeId] : [];
+              const rest = list.filter((p) => p.name !== name);
+              return {
+                ...prev,
+                [addProjectNodeId]: [{ name, path: projPath || undefined, manual: true }, ...rest],
+              };
+            });
+            openDraftSession({
+              kind: "workspace",
+              nodeId: addProjectNodeId,
+              project: name,
+              projectPath: projPath || null,
             });
             setAddProjectNodeId(null);
           }}
           className="space-y-3"
         >
-          <input
-            type="text"
-            value={addProjectName}
-            onChange={(e) => setAddProjectName(e.target.value)}
-            maxLength={64}
-            autoFocus
-            required
-            placeholder="项目名称（例如 TalkTalk、幕间）"
-            className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
-          />
-          <input
-            type="text"
-            value={addProjectPath}
-            onChange={(e) => setAddProjectPath(e.target.value)}
-            maxLength={512}
-            placeholder="可选：项目目录路径（如 ~/Desktop/TalkTalk）"
-            className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
-          />
+          <div className="space-y-2">
+            {Boolean(
+              (window as unknown as { talktalkDesktop?: { pickDirectory?: unknown } })
+                .talktalkDesktop?.pickDirectory
+            ) && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const desktopApi = (
+                    window as unknown as {
+                      talktalkDesktop?: {
+                        pickDirectory?: () => Promise<{
+                          canceled?: boolean;
+                          path?: string;
+                          name?: string;
+                          error?: string;
+                        }>;
+                      };
+                    }
+                  ).talktalkDesktop;
+                  const res = await desktopApi?.pickDirectory?.();
+                  if (!res || res.canceled) return;
+                  if (res.path) {
+                    setAddProjectPath(res.path);
+                    if (!addProjectName.trim() && res.name) {
+                      setAddProjectName(res.name);
+                    }
+                  }
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)]"
+              >
+                <FolderOpen size={15} strokeWidth={1.85} />
+                <span>{addProjectPath ? "重新选择本地文件夹" : "选择本地文件夹…"}</span>
+              </button>
+            )}
+            <input
+              type="text"
+              value={addProjectName}
+              onChange={(e) => setAddProjectName(e.target.value)}
+              maxLength={64}
+              autoFocus
+              required
+              placeholder="项目名称（选完文件夹自动填入，可自定义）"
+              className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
+            />
+            <input
+              type="text"
+              value={addProjectPath}
+              onChange={(e) => setAddProjectPath(e.target.value)}
+              maxLength={512}
+              placeholder="可选：项目目录路径（点击上方按钮选择）"
+              className="w-full rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)] px-3.5 py-2.5 text-[13px] text-[var(--text-secondary)] outline-none focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:ring-4 focus:ring-[var(--ring-focus)]"
+            />
+          </div>
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"

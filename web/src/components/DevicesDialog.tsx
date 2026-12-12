@@ -6,6 +6,8 @@ import {
   ChevronRight,
   KeyRound,
   Laptop,
+  Loader2,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -34,6 +36,8 @@ interface DevicesDialogProps {
   onRevokeDevice: (deviceId: string) => void;
   onRefreshAccounts: (nodeId: string) => void;
   onSwitchAccount: (nodeId: string, accountId: string) => void;
+  onAddAccount: (nodeId: string) => void;
+  onRemoveAccount: (nodeId: string, accountId: string) => void;
 }
 
 function quotaTone(pct: number | null): string {
@@ -57,14 +61,19 @@ export function DevicesDialog({
   onRevokeDevice,
   onRefreshAccounts,
   onSwitchAccount,
+  onAddAccount,
+  onRemoveAccount,
 }: DevicesDialogProps) {
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  // nodeId -> { accountId, prevUpdatedAt } held until real accounts_update confirms switch
+  const [switchingMap, setSwitchingMap] = useState<
+    Record<string, { accountId: string; prevUpdatedAt: number }>
+  >({});
   const [expandedAccountsMap, setExpandedAccountsMap] = useState<Record<string, boolean>>({});
   // nodeId -> previous updatedAt timestamp when refresh was clicked
   const [refreshingMap, setRefreshingMap] = useState<Record<string, number>>({});
 
-  // Auto-clear refreshing spinner once new updatedAt arrives from server
+  // Auto-clear refreshing & switching spinners ONLY when real updated state arrives from server
   useEffect(() => {
     setRefreshingMap((prev) => {
       let changed = false;
@@ -72,6 +81,24 @@ export function DevicesDialog({
       for (const [nodeId, prevTs] of Object.entries(prev)) {
         const curTs = accountsByNode[nodeId]?.updatedAt || 0;
         if (curTs && curTs !== prevTs) {
+          delete next[nodeId];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setSwitchingMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [nodeId, info] of Object.entries(prev)) {
+        const st = accountsByNode[nodeId];
+        if (!st) continue;
+        const targetNowCurrent = st.accounts?.some(
+          (a) => a.id === info.accountId && a.isCurrent
+        );
+        const tsChanged = Boolean(st.updatedAt && st.updatedAt !== info.prevUpdatedAt);
+        if (targetNowCurrent || tsChanged || !st.available) {
           delete next[nodeId];
           changed = true;
         }
@@ -142,11 +169,11 @@ export function DevicesDialog({
       open={open}
       onClose={() => {
         setConfirmRevokeId(null);
-        setSwitchingKey(null);
+        setSwitchingMap({});
         onClose();
       }}
       title="执行机器与账号管理"
-      description="管理已授权设备，或通过本机 Antigravity Tools 远程查看额度并一键切换账号。"
+      description="管理已授权设备，通过本机官方 agy CLI 直接查看实时额度与秒切多账号槽位（无需 Antigravity Tools）。"
       maxWidthClass="max-w-xl"
     >
       <div className="max-h-[70vh] space-y-5 overflow-y-auto pr-1">
@@ -340,32 +367,43 @@ export function DevicesDialog({
                               {accState?.available ? ` (${accState.accounts.length})` : ""}
                             </span>
                           </button>
-                          {(() => {
-                            const isRefreshing = Object.prototype.hasOwnProperty.call(
-                              refreshingMap,
-                              n.nodeId
-                            );
-                            return (
-                              <button
-                                type="button"
-                                disabled={isRefreshing}
-                                onClick={() => handleRefreshClick(n.nodeId)}
-                                className={cn(
-                                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] transition-colors",
-                                  isRefreshing
-                                    ? "cursor-not-allowed text-[var(--text-muted)] opacity-65"
-                                    : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                                )}
-                              >
-                                <RefreshCw
-                                  size={11}
-                                  strokeWidth={1.85}
-                                  className={cn(isRefreshing && "animate-spin")}
-                                />
-                                <span>{isRefreshing ? "刷新中..." : "刷新额度"}</span>
-                              </button>
-                            );
-                          })()}
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => onAddAccount(n.nodeId)}
+                              title="拉起官方 agy login 添加独立多账号槽位"
+                              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                            >
+                              <Plus size={11} strokeWidth={2.1} />
+                              <span>添加账号</span>
+                            </button>
+                            {(() => {
+                              const isRefreshing = Object.prototype.hasOwnProperty.call(
+                                refreshingMap,
+                                n.nodeId
+                              );
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={isRefreshing}
+                                  onClick={() => handleRefreshClick(n.nodeId)}
+                                  className={cn(
+                                    "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] transition-colors",
+                                    isRefreshing
+                                      ? "cursor-not-allowed text-[var(--text-muted)] opacity-65"
+                                      : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                  )}
+                                >
+                                  <RefreshCw
+                                    size={11}
+                                    strokeWidth={1.85}
+                                    className={cn(isRefreshing && "animate-spin")}
+                                  />
+                                  <span>{isRefreshing ? "刷新中..." : "刷新额度"}</span>
+                                </button>
+                              );
+                            })()}
+                          </div>
                         </div>
 
                         {isAccExpanded && (
@@ -385,8 +423,9 @@ export function DevicesDialog({
                         ) : (
                           <div className="space-y-1.5">
                             {accState.accounts.map((acc) => {
-                              const key = `${n.nodeId}::${acc.id}`;
-                              const isSwitching = switchingKey === key;
+                              const nodeSwitch = switchingMap[n.nodeId];
+                              const isSwitchingThis = nodeSwitch?.accountId === acc.id;
+                              const isNodeSwitching = Boolean(nodeSwitch);
                               return (
                                 <div
                                   key={acc.id}
@@ -434,28 +473,58 @@ export function DevicesDialog({
                                       )}
                                     </div>
 
-                                    {acc.isCurrent ? (
-                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                                        <Check size={12} strokeWidth={2.2} />
-                                        <span>当前使用</span>
-                                      </span>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        disabled={isSwitching || acc.disabled}
-                                        onClick={() => {
-                                          setSwitchingKey(key);
-                                          onSwitchAccount(n.nodeId, acc.id);
-                                          window.setTimeout(() => {
-                                            setSwitchingKey((cur) => (cur === key ? null : cur));
-                                          }, 3500);
-                                        }}
-                                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)] disabled:opacity-45"
-                                      >
-                                        <ArrowLeftRight size={11.5} strokeWidth={1.9} />
-                                        <span>{isSwitching ? "切换中..." : "切换"}</span>
-                                      </button>
-                                    )}
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      {acc.isCurrent ? (
+                                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                          <Check size={12} strokeWidth={2.2} />
+                                          <span>当前使用</span>
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={isNodeSwitching || acc.disabled}
+                                          onClick={() => {
+                                            if (switchingMap[n.nodeId]) return;
+                                            const prevTs = accountsByNode[n.nodeId]?.updatedAt || 0;
+                                            setSwitchingMap((prev) => ({
+                                              ...prev,
+                                              [n.nodeId]: { accountId: acc.id, prevUpdatedAt: prevTs },
+                                            }));
+                                            onSwitchAccount(n.nodeId, acc.id);
+                                            // Safety net only if runner drops offline mid-switch
+                                            window.setTimeout(() => {
+                                              setSwitchingMap((cur) =>
+                                                cur[n.nodeId]?.accountId === acc.id
+                                                  ? (() => {
+                                                      const copy = { ...cur };
+                                                      delete copy[n.nodeId];
+                                                      return copy;
+                                                    })()
+                                                  : cur
+                                              );
+                                            }, 25000);
+                                          }}
+                                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-bubble-user)] hover:text-[var(--text-bubble-user)] disabled:cursor-not-allowed disabled:opacity-45"
+                                        >
+                                          {isSwitchingThis ? (
+                                            <Loader2 size={11.5} className="animate-spin" />
+                                          ) : (
+                                            <ArrowLeftRight size={11.5} strokeWidth={1.9} />
+                                          )}
+                                          <span>{isSwitchingThis ? "切换中..." : "切换"}</span>
+                                        </button>
+                                      )}
+                                      {acc.removable && (
+                                        <button
+                                          type="button"
+                                          title="移除此独立账号槽位"
+                                          onClick={() => onRemoveAccount(n.nodeId, acc.id)}
+                                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-500"
+                                        >
+                                          <Trash2 size={12.5} strokeWidth={1.8} />
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                 </div>
                               );

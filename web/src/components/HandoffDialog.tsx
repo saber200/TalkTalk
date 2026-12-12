@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Forward, Layers, MessageSquarePlus, Sparkles } from "lucide-react";
+import { Check, Forward, MessageSquare, MessageSquarePlus, Sparkles } from "lucide-react";
 import { AvatarOrb } from "@/components/AvatarOrb";
 import { Dialog } from "@/components/ui/Dialog";
-import { cn } from "@/lib/utils";
+import { cn, formatShortDate } from "@/lib/utils";
 import type { BotInfo, SessionInfo } from "@/types";
 
 interface HandoffDialogProps {
@@ -12,6 +12,7 @@ interface HandoffDialogProps {
   sourceMessageCount: number;
   bots: BotInfo[];
   sessions: SessionInfo[];
+  currentNodeId?: string | null;
   onConfirm: (payload: {
     sourceSessionId: string;
     targetBotId: string;
@@ -21,6 +22,9 @@ interface HandoffDialogProps {
   }) => void;
 }
 
+const isMainAssistantSession = (s: SessionInfo) =>
+  s.title === "主会话" || /^主会话/.test(s.title || "");
+
 export function HandoffDialog({
   open,
   onClose,
@@ -28,16 +32,17 @@ export function HandoffDialog({
   sourceMessageCount,
   bots,
   sessions,
+  currentNodeId = null,
   onConfirm,
 }: HandoffDialogProps) {
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [mode, setMode] = useState<"existing" | "new">("existing");
+  const [selectedTargetSessionId, setSelectedTargetSessionId] = useState<string | null>(null);
   const [note, setNote] = useState("");
 
   useEffect(() => {
     if (!open) return;
     setNote("");
-    setMode("existing");
     if (bots.length > 0) {
       const preferred =
         (sourceSession?.invokeBotId && bots.find((b) => b.id === sourceSession.invokeBotId)?.id) ||
@@ -52,21 +57,50 @@ export function HandoffDialog({
     [bots, selectedBotId]
   );
 
-  const latestTargetSession = useMemo(() => {
-    if (!selectedBotId) return null;
-    const list = sessions
-      .filter((s) => s.kind === "assistant" && s.botId === selectedBotId && !s.archived)
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    return list[0] || null;
-  }, [sessions, selectedBotId]);
+  const activeTargetSessions = useMemo(() => {
+    if (!selectedBotId) return [];
+    const targetNodeId = currentNodeId || sourceSession?.nodeId || null;
+    return sessions
+      .filter((s) => {
+        if (s.kind !== "assistant" || s.botId !== selectedBotId || s.archived) return false;
+        if (s.id === sourceSession?.id) return false;
+        if (targetNodeId && s.nodeId && s.nodeId !== targetNodeId) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const aMain = isMainAssistantSession(a) ? 1 : 0;
+        const bMain = isMainAssistantSession(b) ? 1 : 0;
+        if (aMain !== bMain) return bMain - aMain;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
+  }, [sessions, selectedBotId, currentNodeId, sourceSession?.id, sourceSession?.nodeId]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeTargetSessions.length > 0) {
+      setMode("existing");
+      setSelectedTargetSessionId((prev) =>
+        prev && activeTargetSessions.some((s) => s.id === prev)
+          ? prev
+          : activeTargetSessions[0].id
+      );
+    } else {
+      setMode("new");
+      setSelectedTargetSessionId(null);
+    }
+  }, [open, selectedBotId, activeTargetSessions]);
 
   const handleSubmit = () => {
     if (!sourceSession || !selectedBotId) return;
+    const chosenId =
+      mode === "existing"
+        ? selectedTargetSessionId || activeTargetSessions[0]?.id || null
+        : null;
     onConfirm({
       sourceSessionId: sourceSession.id,
       targetBotId: selectedBotId,
-      targetSessionMode: mode,
-      targetSessionId: mode === "existing" ? latestTargetSession?.id || null : null,
+      targetSessionMode: chosenId ? "existing" : "new",
+      targetSessionId: chosenId,
       note: note.trim(),
     });
     onClose();
@@ -125,49 +159,95 @@ export function HandoffDialog({
           </div>
         </div>
 
-        {/* Target Session Mode */}
+        {/* Target Session Picker */}
         <div>
-          <label className="mb-2 block text-[12.5px] font-medium text-[var(--text-secondary)]">
-            投递到哪里
-          </label>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setMode("existing")}
-              className={cn(
-                "flex items-center gap-2 rounded-[14px] border px-3 py-2 text-left text-[12.5px] transition-all",
-                mode === "existing"
-                  ? "border-[var(--border-strong)] bg-[var(--bg-surface-soft)] font-medium text-[var(--text-primary)]"
-                  : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
-              )}
-            >
-              <Layers size={14} strokeWidth={1.8} className="shrink-0" />
-              <div className="min-w-0">
-                <div className="truncate">TA 的最近对话</div>
-                {latestTargetSession && (
-                  <div className="truncate text-[11px] font-normal text-[var(--text-muted)]">
-                    {latestTargetSession.title}
+          <div className="mb-2 flex items-center justify-between">
+            <label className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+              投递到哪个会话
+            </label>
+            {activeTargetSessions.length > 0 && (
+              <span className="text-[11px] text-[var(--text-muted)]">
+                共 {activeTargetSessions.length} 个活跃会话
+              </span>
+            )}
+          </div>
+          <div className="max-h-[192px] space-y-1.5 overflow-y-auto pr-0.5">
+            {activeTargetSessions.map((sess) => {
+              const active = mode === "existing" && selectedTargetSessionId === sess.id;
+              const isMain = isMainAssistantSession(sess);
+              return (
+                <button
+                  key={sess.id}
+                  type="button"
+                  onClick={() => {
+                    setMode("existing");
+                    setSelectedTargetSessionId(sess.id);
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-2.5 rounded-[14px] border px-3 py-2 text-left text-[12.5px] transition-all",
+                    active
+                      ? "border-[var(--border-strong)] bg-[var(--bg-surface-soft)] font-medium text-[var(--text-primary)] shadow-xs"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
+                  )}
+                >
+                  <MessageSquare
+                    size={14}
+                    strokeWidth={1.8}
+                    className={cn(
+                      "shrink-0",
+                      active ? "text-violet-600 dark:text-violet-400" : "text-[var(--text-muted)]"
+                    )}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate">{sess.title || "未命名对话"}</span>
+                      {isMain && (
+                        <span className="shrink-0 rounded-full bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
+                          主会话
+                        </span>
+                      )}
+                    </div>
                   </div>
-                )}
-              </div>
-            </button>
+                  <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
+                    {formatShortDate(sess.updatedAt)}
+                  </span>
+                  {active && (
+                    <Check size={13} strokeWidth={2.2} className="shrink-0 text-emerald-500" />
+                  )}
+                </button>
+              );
+            })}
+
             <button
               type="button"
-              onClick={() => setMode("new")}
+              onClick={() => {
+                setMode("new");
+                setSelectedTargetSessionId(null);
+              }}
               className={cn(
-                "flex items-center gap-2 rounded-[14px] border px-3 py-2 text-left text-[12.5px] transition-all",
+                "flex w-full items-center gap-2.5 rounded-[14px] border px-3 py-2 text-left text-[12.5px] transition-all",
                 mode === "new"
-                  ? "border-[var(--border-strong)] bg-[var(--bg-surface-soft)] font-medium text-[var(--text-primary)]"
-                  : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                  ? "border-[var(--border-strong)] bg-[var(--bg-surface-soft)] font-medium text-[var(--text-primary)] shadow-xs"
+                  : "border-dashed border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
               )}
             >
-              <MessageSquarePlus size={14} strokeWidth={1.8} className="shrink-0" />
-              <div className="min-w-0">
+              <MessageSquarePlus
+                size={14}
+                strokeWidth={1.8}
+                className={cn(
+                  "shrink-0",
+                  mode === "new" ? "text-violet-600 dark:text-violet-400" : "text-[var(--text-muted)]"
+                )}
+              />
+              <div className="min-w-0 flex-1">
                 <div className="truncate">新建专属对话</div>
                 <div className="truncate text-[11px] font-normal text-[var(--text-muted)]">
                   独立开一条新线程
                 </div>
               </div>
+              {mode === "new" && (
+                <Check size={13} strokeWidth={2.2} className="shrink-0 text-emerald-500" />
+              )}
             </button>
           </div>
         </div>
@@ -191,7 +271,7 @@ export function HandoffDialog({
         <div className="flex items-start gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/70 px-3 py-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
           <Sparkles size={13.5} strokeWidth={1.8} className="mt-0.5 shrink-0 text-violet-500" />
           <span>
-            发送前会自动压缩长对话并折叠冗长代码块，防爆上下文省 token；生成可追溯移交卡片后，
+            600 字以内将原文无损直传；较长对话由本机 AI 生成 Antigravity 风格结构化交接单（围绕你的附言重点保真），生成可追溯卡片后，
             {selectedBot?.name || "助理"}会自动确认接手。
           </span>
         </div>
