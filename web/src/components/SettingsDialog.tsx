@@ -2248,7 +2248,7 @@ export function SettingsDialog({
 
                     <div className="mt-3 flex flex-wrap items-center gap-2">
                       <a
-                        href="https://www.icloud.com/shortcuts/54917f750d034da7ad7bcf73d83ff12e"
+                        href="https://www.icloud.com/shortcuts/730a185d61a34dfab5c4ef463e110cd0"
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-violet-600 px-4 text-[12.5px] font-medium text-white transition-colors hover:bg-violet-700"
@@ -2261,7 +2261,7 @@ export function SettingsDialog({
                         type="button"
                         onClick={async () => {
                           const ok = await copyTextToClipboard(
-                            "https://www.icloud.com/shortcuts/54917f750d034da7ad7bcf73d83ff12e"
+                            "https://www.icloud.com/shortcuts/730a185d61a34dfab5c4ef463e110cd0"
                           );
                           if (ok) onToast("已复制 iCloud 快捷指令安装链接，可发到 iPhone 打开", "success");
                         }}
