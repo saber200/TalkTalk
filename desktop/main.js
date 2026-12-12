@@ -99,6 +99,36 @@ let keepInTrayPref = desktopCfg.keepInTray !== false;
 let powerSaveBlockerId = null;
 let isQuitting = false;
 
+const ZOOM_MIN = 0.7;
+const ZOOM_MAX = 1.6;
+const ZOOM_STEP = 0.1;
+
+function clampZoomFactor(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 1;
+  const clamped = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+let uiZoomFactor = clampZoomFactor(desktopCfg.zoomFactor ?? 1);
+
+function applyZoomFactor(nextFactor, notifyRenderer = false) {
+  uiZoomFactor = clampZoomFactor(nextFactor);
+  desktopCfg.zoomFactor = uiZoomFactor;
+  saveDesktopConfig(desktopCfg);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setZoomFactor(uiZoomFactor);
+    } catch {}
+    if (notifyRenderer) {
+      try {
+        mainWindow.webContents.send("talktalk:zoom-changed", Math.round(uiZoomFactor * 100));
+      } catch {}
+    }
+  }
+  return Math.round(uiZoomFactor * 100);
+}
+
 function syncPowerSaveBlocker() {
   if (preventSleepPref) {
     if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
@@ -275,6 +305,30 @@ function createWindow() {
       sandbox: true,
       webviewTag: true,
     },
+  });
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    try {
+      mainWindow?.webContents.setZoomFactor(uiZoomFactor);
+    } catch {}
+  });
+
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const mod = process.platform === "darwin" ? input.meta : input.control;
+    if (!mod || input.alt) return;
+    const key = String(input.key || "");
+    const code = String(input.code || "");
+    if (key === "=" || key === "+" || code === "Equal" || code === "NumpadAdd") {
+      event.preventDefault();
+      applyZoomFactor(uiZoomFactor + ZOOM_STEP, true);
+    } else if (key === "-" || key === "_" || code === "Minus" || code === "NumpadSubtract") {
+      event.preventDefault();
+      applyZoomFactor(uiZoomFactor - ZOOM_STEP, true);
+    } else if (key === "0" || code === "Digit0" || code === "Numpad0") {
+      event.preventDefault();
+      applyZoomFactor(1, true);
+    }
   });
 
   if (process.platform === "darwin") {
@@ -468,6 +522,17 @@ ipcMain.handle("talktalk:update-app-prefs", (_event, prefs = {}) => {
   } catch (err) {
     return { ok: false, error: err?.message || "更新桌面设置失败" };
   }
+});
+
+ipcMain.handle("talktalk:get-zoom", () => {
+  return { ok: true, percent: Math.round(uiZoomFactor * 100) };
+});
+
+ipcMain.handle("talktalk:set-zoom", (_event, percent) => {
+  const num = Number(percent);
+  const factor = Number.isFinite(num) ? num / 100 : 1;
+  const appliedPercent = applyZoomFactor(factor, false);
+  return { ok: true, percent: appliedPercent };
 });
 
 ipcMain.on("talktalk:clear-badge", () => {
