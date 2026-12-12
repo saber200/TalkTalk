@@ -274,7 +274,9 @@ export function SettingsDialog({
   const [voiceTestReply, setVoiceTestReply] = useState<string | null>(null);
 
   const authToken =
-    typeof window !== "undefined" ? localStorage.getItem("talktalk_token") || "" : "";
+    typeof window !== "undefined"
+      ? localStorage.getItem("talktalk_session_token_v2") || localStorage.getItem("talktalk_token") || ""
+      : "";
 
   const shortcutVoiceUrl = useMemo(() => {
     if (!voiceCfg?.token) return "";
@@ -2194,33 +2196,37 @@ export function SettingsDialog({
                     </div>
                   </div>
 
-                  {/* Step 3: Foolproof 3-block iPhone Shortcut Guide */}
+                  {/* Step 3: Foolproof iPhone Shortcut Guide */}
                   <div className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface-soft)]/55 px-4 py-3.5">
-                    <div className="mb-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
-                      第 3 步 · iPhone「快捷指令」照抄这 3 个积木（全程 1 分钟）
+                    <div className="mb-2 text-[13.5px] font-medium text-[var(--text-primary)]">
+                      第 3 步 · 绑定到 iPhone 侧面操作按钮
                     </div>
-                    <ol className="space-y-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                      <li>
-                        <span className="font-semibold text-[var(--text-primary)]">1. 打开 iPhone 自带「快捷指令」App</span>
-                        {" "}→ 点右上角 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">+</code> 新建一个快捷指令，改名比如「问伊迪丝」。
-                      </li>
-                      <li>
-                        <span className="font-semibold text-[var(--text-primary)]">2. 添加第 1 个动作：听写文本</span>
-                        {" "}（点开小箭头「展开」→ 停止聆听选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">停顿后</code>，说完自动停）。
-                      </li>
-                      <li>
-                        <span className="font-semibold text-[var(--text-primary)]">3. 添加第 2 个动作：获取 URL 内容</span>
-                        {" "}→ 粘贴上面复制的链接 → 点开「展开」→ 方法选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">POST</code> → 请求体选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">JSON</code> → 点「添加新字段」选「文本」：键填 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">text</code>，值点一下选 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">听写的文本</code>。
-                      </li>
-                      <li>
-                        <span className="font-semibold text-[var(--text-primary)]">4. 添加第 3 个动作：朗读文本</span>
-                        {" "}→ 确认它默认连接了上一步的 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">URL 的内容</code>。
-                      </li>
-                      <li>
-                        <span className="font-semibold text-[var(--text-primary)]">5. 绑定侧面按钮：</span>
-                        去 iPhone <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px]">设置 → 操作按钮 → 快捷指令</code>，选中「问伊迪丝」，搞定！以后熄屏长按就能直接说话。
-                      </li>
-                    </ol>
+                    <p className="mb-2.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      打开 iPhone 自带 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">快捷指令</code> 点右上角 <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">+</code>：
+                    </p>
+                    <div className="space-y-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                      <div className="rounded-[10px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)]/70 p-2.5">
+                        <div className="font-medium text-[var(--text-primary)]">
+                          方法 A（最新 iOS 26/27 苹果智能）：直接让它自动搭
+                        </div>
+                        <div className="mt-1 text-[12px] text-[var(--text-muted)]">
+                          在新建对话框里直接描述：「先听写文本，再用 POST 方法把听写文本作为 JSON 的 text 字段发送获取 URL 内容到上方复制的链接，最后朗读文本结果」。
+                        </div>
+                      </div>
+                      <div className="rounded-[10px] border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)]/70 p-2.5">
+                        <div className="font-medium text-[var(--text-primary)]">
+                          方法 B（手动搜 3 个动作）：
+                        </div>
+                        <ol className="mt-1 space-y-1 text-[12px] text-[var(--text-muted)]">
+                          <li>1. 搜并添加 <code className="text-[var(--text-primary)]">听写文本</code></li>
+                          <li>2. 搜并添加 <code className="text-[var(--text-primary)]">获取 URL 内容</code>（贴入链接 → 展开把方法改 POST、请求体选 JSON、键填 text、值选「听写的文本」）</li>
+                          <li>3. 搜并添加 <code className="text-[var(--text-primary)]">朗读文本</code></li>
+                        </ol>
+                      </div>
+                      <div className="text-[12px] text-[var(--text-muted)]">
+                        最后去 iPhone <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-primary)]">设置 → 操作按钮 → 快捷指令</code> 选中它即可，熄屏长按就能直接说话！
+                      </div>
+                    </div>
                   </div>
                 </>
               )}
