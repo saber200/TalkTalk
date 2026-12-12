@@ -458,6 +458,30 @@ export function createOpenCodeEngine() {
     });
   }
 
+  function uninstall({ onProgress, onDone }) {
+    const npmBin = IS_WIN ? "npm.cmd" : "npm";
+    onProgress?.("正在后台静默卸载可选引擎 OpenCode CLI...");
+    const child = spawn(npmBin, ["uninstall", "-g", "@opencode/cli", "opencode-ai"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: IS_WIN,
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (err += d.toString("utf8")));
+    child.on("error", (e) => {
+      onDone?.({ ok: false, summary: `卸载失败：${e.message}` });
+    });
+    child.on("close", (code) => {
+      const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+      onDone?.({
+        ok: code === 0,
+        summary: summary || (code === 0 ? "OpenCode CLI 已卸载" : `退出码 ${code}`),
+      });
+    });
+  }
+
   return {
     id,
     name,
@@ -470,5 +494,6 @@ export function createOpenCodeEngine() {
     cancel,
     summarize,
     update,
+    uninstall,
   };
 }

@@ -3114,6 +3114,9 @@ export default function App() {
         onUpdateCliEngine={(nodeId, engineId) =>
           sendWs({ type: "update_cli_engine", nodeId, engineId: engineId || "antigravity" })
         }
+        onUninstallCliEngine={(nodeId, engineId) =>
+          sendWs({ type: "uninstall_cli_engine", nodeId, engineId })
+        }
         onOpenDevices={() => {
           setDevicesOpen(true);
           if (connected) sendWs({ type: "refresh_accounts", forceRefresh: false });

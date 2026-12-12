@@ -80,6 +80,7 @@ interface SettingsDialogProps {
   onTestProvider: (providerId: string) => void;
   onCheckCliEngine: (nodeId?: string, engineId?: string) => void;
   onUpdateCliEngine: (nodeId?: string, engineId?: string) => void;
+  onUninstallCliEngine?: (nodeId: string, engineId: string) => void;
   onOpenDevices: () => void;
   onTestNotification: () => void;
   onToast: (text: string, level?: "info" | "success" | "error") => void;
@@ -235,6 +236,7 @@ export function SettingsDialog({
   onTestProvider,
   onCheckCliEngine,
   onUpdateCliEngine,
+  onUninstallCliEngine,
   onOpenDevices,
   onTestNotification,
   onToast,
@@ -1677,28 +1679,46 @@ export function SettingsDialog({
                                           {st?.installed ? st.lastOutput || st.binPath : `可选安装：${cmd}`}
                                         </div>
                                       </div>
-                                      <button
-                                        type="button"
-                                        disabled={Boolean(st?.updating)}
-                                        onClick={() => onUpdateCliEngine(node.nodeId, eid)}
-                                        className={cn(
-                                          "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50",
-                                          st?.installed ? "bg-[#5E92F3]" : "bg-violet-600"
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={Boolean(st?.updating)}
+                                          onClick={() => onUpdateCliEngine(node.nodeId, eid)}
+                                          className={cn(
+                                            "inline-flex h-7 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50",
+                                            st?.installed ? "bg-[#5E92F3]" : "bg-violet-600"
+                                          )}
+                                        >
+                                          {st?.updating ? (
+                                            <Loader2 size={11.5} className="animate-spin" />
+                                          ) : (
+                                            <Download size={11.5} />
+                                          )}
+                                          <span>
+                                            {st?.updating
+                                              ? "处理中..."
+                                              : st?.installed
+                                                ? "静默更新"
+                                                : "下载安装"}
+                                          </span>
+                                        </button>
+                                        {st?.installed && onUninstallCliEngine && (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(st?.updating)}
+                                            onClick={() => {
+                                              if (window.confirm(`确定要在「${cleanNodeName(node.nodeName)}」上卸载可选引擎 ${label} 吗？卸载后可随时重新安装。`)) {
+                                                onUninstallCliEngine(node.nodeId, eid);
+                                              }
+                                            }}
+                                            title={`卸载 ${label}`}
+                                            className="inline-flex h-7 items-center gap-1 rounded-full border border-red-500/30 bg-red-500/8 px-2.5 text-[11.5px] font-medium text-red-600 transition-colors hover:bg-red-500/15 disabled:opacity-50 dark:text-red-400"
+                                          >
+                                            <Trash2 size={11.5} />
+                                            <span>卸载</span>
+                                          </button>
                                         )}
-                                      >
-                                        {st?.updating ? (
-                                          <Loader2 size={11.5} className="animate-spin" />
-                                        ) : (
-                                          <Download size={11.5} />
-                                        )}
-                                        <span>
-                                          {st?.updating
-                                            ? "后台安装中..."
-                                            : st?.installed
-                                              ? "静默更新"
-                                              : "下载安装"}
-                                        </span>
-                                      </button>
+                                      </div>
                                     </div>
                                   );
                                 })}

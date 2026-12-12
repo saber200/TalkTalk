@@ -4111,11 +4111,31 @@ function handleClientEvent(ws, user, msg) {
     engineStatusByNode[targetRunner.nodeId][engineId] = {
       ...(engineStatusByNode[targetRunner.nodeId][engineId] || { engineId }),
       updating: true,
-      lastOutput: "正在后台静默检查并更新官方 Antigravity CLI...",
+      lastOutput: `正在后台静默检查并安装/更新 ${engineId}...`,
       updatedAt: Date.now(),
     };
     broadcastEngineStatus();
     safeSend(targetRunner.ws, { type: "update_cli_engine", engineId });
+    return;
+  }
+
+  if (msg.type === "uninstall_cli_engine") {
+    const targetNodeId = String(msg.nodeId || "").trim();
+    const engineId = String(msg.engineId || "").trim();
+    const targetRunner = targetNodeId ? runners.get(targetNodeId) : pickRunner(null);
+    if (!targetRunner || !engineId) {
+      safeSend(ws, { type: "toast", level: "error", text: "当前没有在线的执行设备，无法卸载引擎" });
+      return;
+    }
+    if (!engineStatusByNode[targetRunner.nodeId]) engineStatusByNode[targetRunner.nodeId] = {};
+    engineStatusByNode[targetRunner.nodeId][engineId] = {
+      ...(engineStatusByNode[targetRunner.nodeId][engineId] || { engineId }),
+      updating: true,
+      lastOutput: `正在后台静默卸载 ${engineId}...`,
+      updatedAt: Date.now(),
+    };
+    broadcastEngineStatus();
+    safeSend(targetRunner.ws, { type: "uninstall_cli_engine", engineId });
     return;
   }
 

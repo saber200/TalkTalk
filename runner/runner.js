@@ -2546,6 +2546,62 @@ function runSilentCliEngineUpdate(engineId = "antigravity") {
   });
 }
 
+function runSilentCliEngineUninstall(engineId) {
+  const eng = engineRegistry.getEngine(engineId);
+  if (!eng || typeof eng.uninstall !== "function") {
+    sendJson({
+      type: "cli_engine_action_result",
+      engineId: String(engineId || ""),
+      ok: false,
+      message: `${NODE_NAME} 该引擎不支持自动卸载`,
+    });
+    return;
+  }
+  sendJson({
+    type: "cli_engine_status",
+    engineId: eng.id,
+    name: eng.name,
+    optional: eng.optional !== false,
+    installCmd: eng.installCmd || "",
+    description: eng.description || "",
+    installed: true,
+    updating: true,
+    lastOutput: `正在后台静默卸载 ${eng.name}...`,
+  });
+  eng.uninstall({
+    onProgress: (msg) => {
+      sendJson({
+        type: "cli_engine_status",
+        engineId: eng.id,
+        name: eng.name,
+        optional: eng.optional !== false,
+        installCmd: eng.installCmd || "",
+        description: eng.description || "",
+        installed: true,
+        updating: true,
+        lastOutput: msg,
+      });
+    },
+    onDone: async ({ ok, summary }) => {
+      const st = await eng.detect();
+      sendJson({
+        type: "cli_engine_status",
+        ...st,
+        updating: false,
+        lastOutput: summary || st.lastOutput,
+      });
+      sendJson({
+        type: "cli_engine_action_result",
+        engineId: eng.id,
+        ok: Boolean(ok),
+        message: ok
+          ? `${NODE_NAME} ${eng.name} 已卸载`
+          : `${NODE_NAME} ${eng.name} 卸载未完成：${summary || "请查看日志"}`,
+      });
+    },
+  });
+}
+
 let reconnectTimer = null;
 
 function scheduleReconnect(delayMs) {
@@ -2708,6 +2764,11 @@ async function connectRelay() {
 
     if (msg.type === "update_cli_engine") {
       runSilentCliEngineUpdate(msg.engineId || "antigravity");
+      return;
+    }
+
+    if (msg.type === "uninstall_cli_engine") {
+      runSilentCliEngineUninstall(msg.engineId || "");
       return;
     }
 

@@ -123,6 +123,33 @@ function createOptionalProbeEngine({ id, name, binName, npmPkg, installCmd, desc
         });
       });
     },
+    uninstall: ({ onProgress, onDone }) => {
+      if (!npmPkg) {
+        onDone?.({ ok: false, summary: `不支持自动卸载 ${name}` });
+        return;
+      }
+      const npmBin = IS_WIN ? "npm.cmd" : "npm";
+      onProgress?.(`正在后台静默卸载可选引擎 ${name} (${npmPkg})...`);
+      const child = spawn(npmBin, ["uninstall", "-g", npmPkg], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: IS_WIN,
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", (e) => {
+        onDone?.({ ok: false, summary: `卸载失败：${e.message}` });
+      });
+      child.on("close", (code) => {
+        const summary = (out || err || "").trim().split(/\r?\n/).slice(-2).join(" | ").slice(0, 160);
+        onDone?.({
+          ok: code === 0,
+          summary: summary || (code === 0 ? `${name} 已卸载` : `退出码 ${code}`),
+        });
+      });
+    },
   };
 }
 
