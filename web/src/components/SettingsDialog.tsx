@@ -1320,7 +1320,7 @@ export function SettingsDialog({
                         options={models.map((m) => ({ value: m.id, label: m.label }))}
                       />
                     </div>
-                    <div className="mt-3.5 flex items-center justify-between gap-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
+                    <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)]/70 px-4 py-3.5">
                       <div className="min-w-0 flex-1">
                         <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                           上下文自动压缩上限
