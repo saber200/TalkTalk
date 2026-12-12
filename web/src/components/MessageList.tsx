@@ -691,13 +691,20 @@ export const MessageList = memo(
                       style={{ boxShadow: "var(--shadow-soft)" }}
                     >
                       {parsedQuote ? (
-                        <div className="space-y-2">
-                          <div className="rounded-[12px] border border-white/15 bg-black/15 px-2.5 py-1.5 text-[12px] leading-snug text-white/85">
-                            <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium text-white/75">
-                              <Reply size={11} strokeWidth={2} />
+                        <div className="space-y-2.5">
+                          <div
+                            className={cn(
+                              "rounded-[12px] border border-current/15 border-l-[3px] px-3 py-2 text-[12.5px] leading-snug text-[var(--text-bubble-user)]",
+                              parsedQuote.quoteSender.includes("报错")
+                                ? "border-l-red-500 bg-red-500/12"
+                                : "border-l-violet-500 bg-current/[0.08]"
+                            )}
+                          >
+                            <div className="mb-1 flex items-center gap-1 text-[11.5px] font-semibold opacity-80">
+                              <Reply size={12} strokeWidth={2.2} className="shrink-0" />
                               <span>引用 {parsedQuote.quoteSender}</span>
                             </div>
-                            <div className="line-clamp-3 break-words opacity-90">
+                            <div className="line-clamp-3 break-words opacity-95">
                               {parsedQuote.quoteBody}
                             </div>
                           </div>

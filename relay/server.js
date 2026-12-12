@@ -2428,6 +2428,9 @@ async function dispatchTurn({ session, nodeId, model, userText, userSeq = null, 
     const systemParts = [];
     if (bot?.systemPrompt) systemParts.push(bot.systemPrompt);
     else systemParts.push("你是老板的智能助手，请全程使用简洁清晰的中文回复。");
+    systemParts.push(
+      "[运行模式硬约束] 你当前运行在「云端官方 API 纯对话模式」，没有本机终端、文件读写、代码修改或服务器部署等任何工具权限。若老板要求你查看/修改本地代码、执行命令或部署上线，请直白提醒老板切换到「Gemini（Antigravity 本机引擎）」执行，严禁输出任何工具调用标签（如 DSML / XML / function_call）或假装已经修改/部署完成。"
+    );
     if (recalledContext) systemParts.push(recalledContext);
 
     const controller = new AbortController();
